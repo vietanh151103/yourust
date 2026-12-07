@@ -25,7 +25,20 @@ serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 toml = "0.8"
 thiserror = "1.0"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
+webview2-com = "0.34"
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 yourust-source = { path = "crates/yourust-source" }
 yourust-player = { path = "crates/yourust-player" }
 yourust-lyrics = { path = "crates/yourust-lyrics" }

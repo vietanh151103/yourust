@@ -12,6 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use yourust_platform::{
+    format_netscape_cookie_file, parse_manual_cookies, SessionStatus, SessionStore, StorageBackend,
+};
 use yourust_player::{
     EndReason, PlaybackState, PlayerConfig, PlayerEvent, PlayerHandle, QueueItem,
 };
@@ -57,6 +60,7 @@ impl NavSection {
 pub struct UiInitConfig {
     pub app_config: AppConfig,
     pub cache_dir: PathBuf,
+    pub data_dir: PathBuf,
     pub yt_dlp_path: Option<PathBuf>,
     pub autoplay_url: Option<String>,
 }
@@ -77,6 +81,12 @@ pub enum Message {
     SeekReleased,
     VolumeChanged(u8),
     PlayerEventReceived(PlayerEvent),
+    StartWebViewLogin,
+    WebViewLoginFinished(Result<StorageBackend, String>),
+    ToggleManualCookiePanel,
+    ManualCookieInputChanged(String),
+    SaveManualCookies,
+    SignOut,
 }
 
 struct YouRustApp {
@@ -87,6 +97,11 @@ struct YouRustApp {
     search_results: Option<SearchResults>,
     status_message: Option<String>,
     source: Arc<YtmClient<WinHttpTransport>>,
+    session_store: Arc<SessionStore>,
+    auth_status: SessionStatus,
+    auth_busy: bool,
+    manual_cookie_open: bool,
+    manual_cookie_input: String,
     thumbnails: HashMap<String, image::Handle>,
     loading_thumbs: HashSet<String>,
     player: Option<PlayerHandle>,
@@ -104,6 +119,8 @@ struct YouRustApp {
 impl YouRustApp {
     fn new(init: UiInitConfig) -> (Self, Task<Message>) {
         let source = Arc::new(YtmClient::new(init.cache_dir));
+        let session_store = Arc::new(SessionStore::new(init.data_dir));
+        let auth_status = session_store.status();
 
         let player_cfg = PlayerConfig {
             initial_volume: init.app_config.playback.volume,
@@ -135,6 +152,11 @@ impl YouRustApp {
             search_results: None,
             status_message: init_status,
             source,
+            session_store,
+            auth_status,
+            auth_busy: false,
+            manual_cookie_open: false,
+            manual_cookie_input: String::new(),
             thumbnails: HashMap::new(),
             loading_thumbs: HashSet::new(),
             player,
@@ -378,6 +400,93 @@ impl YouRustApp {
                 self.handle_player_event(ev);
                 Task::none()
             }
+            Message::StartWebViewLogin => {
+                if self.auth_busy {
+                    return Task::none();
+                }
+                self.auth_busy = true;
+                self.manual_cookie_open = false;
+                self.status_message = Some(
+                    "Đang mở cửa sổ đăng nhập WebView2... Hãy tự đăng nhập tài khoản test."
+                        .to_string(),
+                );
+                let store = Arc::clone(&self.session_store);
+                Task::perform(
+                    async move { run_webview_login_task(store).await },
+                    Message::WebViewLoginFinished,
+                )
+            }
+            Message::WebViewLoginFinished(res) => {
+                self.auth_busy = false;
+                match res {
+                    Ok(backend) => {
+                        self.auth_status = SessionStatus {
+                            signed_in: true,
+                            backend: Some(backend),
+                        };
+                        self.status_message = Some(format!(
+                            "Đã đăng nhập và lưu cookie an toàn ({}).",
+                            backend.label()
+                        ));
+                    }
+                    Err(err) => {
+                        self.auth_status = self.session_store.status();
+                        self.status_message = Some(format!("Đăng nhập chưa hoàn tất: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleManualCookiePanel => {
+                self.manual_cookie_open = !self.manual_cookie_open;
+                if !self.manual_cookie_open {
+                    self.manual_cookie_input.clear();
+                }
+                Task::none()
+            }
+            Message::ManualCookieInputChanged(val) => {
+                self.manual_cookie_input = val;
+                Task::none()
+            }
+            Message::SaveManualCookies => {
+                let res = parse_manual_cookies(&self.manual_cookie_input).and_then(|cookies| {
+                    let netscape = format_netscape_cookie_file(&cookies);
+                    self.session_store.save_netscape_cookies(&netscape)
+                });
+                // Clear pasted secrets from UI memory immediately.
+                self.manual_cookie_input.clear();
+                match res {
+                    Ok(backend) => {
+                        self.manual_cookie_open = false;
+                        self.auth_status = SessionStatus {
+                            signed_in: true,
+                            backend: Some(backend),
+                        };
+                        self.status_message = Some(format!(
+                            "Đã lưu cookie thủ công an toàn ({}).",
+                            backend.label()
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Cookie không hợp lệ: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SignOut => {
+                match self.session_store.clear_session() {
+                    Ok(()) => {
+                        self.auth_status = SessionStatus::default();
+                        self.manual_cookie_input.clear();
+                        self.manual_cookie_open = false;
+                        self.status_message =
+                            Some("Đã đăng xuất và xóa sạch cookie khỏi máy.".to_string());
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi khi đăng xuất: {err}"));
+                    }
+                }
+                Task::none()
+            }
         }
     }
 
@@ -464,7 +573,56 @@ impl YouRustApp {
             items = items.push(btn);
         }
 
-        container(items)
+        let auth_label = if self.auth_status.signed_in {
+            let backend_name = self
+                .auth_status
+                .backend
+                .map(|b| b.label())
+                .unwrap_or("An toàn");
+            format!("Đã đăng nhập\n({backend_name})")
+        } else {
+            "Chưa đăng nhập".to_string()
+        };
+
+        let mut auth_box = column![
+            horizontal_rule(1),
+            Space::with_height(8),
+            text("Tài khoản").size(13),
+            text(auth_label).size(12),
+        ]
+        .spacing(6);
+
+        if self.auth_status.signed_in {
+            auth_box = auth_box.push(
+                button(text("Đăng xuất").size(13))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::SignOut),
+            );
+        } else {
+            let login_text = if self.auth_busy {
+                "Đang đăng nhập..."
+            } else {
+                "Đăng nhập WebView2"
+            };
+            let mut login_btn = button(text(login_text).size(13))
+                .width(Length::Fill)
+                .padding([7, 10]);
+            if !self.auth_busy {
+                login_btn = login_btn.on_press(Message::StartWebViewLogin);
+            }
+            auth_box = auth_box.push(login_btn).push(
+                button(text("Dán cookie").size(13))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::ToggleManualCookiePanel),
+            );
+        }
+
+        let sidebar_col =
+            column![items, Space::with_height(Length::Fill), auth_box].height(Length::Fill);
+
+        container(sidebar_col)
             .width(210)
             .height(Length::Fill)
             .padding(16)
@@ -493,11 +651,58 @@ impl YouRustApp {
             ),
         };
 
-        container(body)
+        let content: Element<'_, Message> = if self.manual_cookie_open {
+            let panel = self.view_manual_cookie_panel();
+            column![panel, Space::with_height(14), body]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            body
+        };
+
+        container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(24)
             .into()
+    }
+
+    fn view_manual_cookie_panel(&self) -> Element<'_, Message> {
+        let input = text_input(
+            "Dán cookie Netscape (cookies.txt) hoặc HTTP Cookie header...",
+            &self.manual_cookie_input,
+        )
+        .on_input(Message::ManualCookieInputChanged)
+        .on_submit(Message::SaveManualCookies)
+        .padding(8)
+        .width(Length::Fill);
+
+        let controls = row![
+            input,
+            button(text("Lưu").size(13))
+                .padding([8, 14])
+                .on_press(Message::SaveManualCookies),
+            button(text("Hủy").size(13))
+                .padding([8, 14])
+                .on_press(Message::ToggleManualCookiePanel),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(
+            column![
+                text("Dán cookie thủ công (dự phòng khi WebView2 bị chặn)").size(14),
+                text("Cookie chỉ lưu cục bộ trong Credential Manager / DPAPI, không ghi vào log.")
+                    .size(12),
+                controls,
+            ]
+            .spacing(8),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(sidebar_container_style)
+        .into()
     }
 
     fn view_placeholder<'a>(&self, title: &'a str, subtitle: &'a str) -> Element<'a, Message> {
@@ -687,6 +892,34 @@ impl YouRustApp {
             .style(player_bar_style)
             .into()
     }
+}
+
+#[cfg(windows)]
+async fn run_webview_login_task(store: Arc<SessionStore>) -> Result<StorageBackend, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawn_res = thread::Builder::new()
+        .name("yourust-webview-login".to_string())
+        .spawn(move || {
+            let outcome = yourust_platform::run_webview2_login(&store.webview_dir())
+                .and_then(|cookies| {
+                    let netscape = format_netscape_cookie_file(&cookies);
+                    store.save_netscape_cookies(&netscape)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(outcome);
+        });
+
+    if let Err(err) = spawn_res {
+        return Err(format!("không thể mở luồng đăng nhập: {err}"));
+    }
+
+    rx.await
+        .unwrap_or_else(|_| Err("luồng đăng nhập kết thúc bất ngờ".to_string()))
+}
+
+#[cfg(not(windows))]
+async fn run_webview_login_task(_store: Arc<SessionStore>) -> Result<StorageBackend, String> {
+    Err("Đăng nhập WebView2 chỉ hỗ trợ trên Windows.".to_string())
 }
 
 fn track_to_queue_item(track: &TrackSummary) -> QueueItem {

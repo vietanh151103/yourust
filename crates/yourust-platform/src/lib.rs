@@ -1,8 +1,21 @@
-//! Platform integration skeleton for YouRust (paths, credentials, SMTC, tray, hotkeys, Discord RPC).
+//! Platform integration for YouRust (paths, WebView2 login, Credential Manager/DPAPI, and future SMTC/tray).
+
+pub mod cookies;
+pub mod credentials;
+#[cfg(windows)]
+pub mod webview_login;
 
 use std::env;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+pub use cookies::{
+    format_netscape_cookie_file, has_youtube_login_cookies, is_relevant_domain,
+    parse_manual_cookies, NetscapeCookie, TempCookieFile,
+};
+pub use credentials::{SessionStatus, SessionStore, StorageBackend, CREDENTIAL_TARGET};
+#[cfg(windows)]
+pub use webview_login::run_webview2_login;
 
 /// Display name of the application.
 pub const APP_NAME: &str = "YouRust";
@@ -14,6 +27,21 @@ pub const APP_SLUG: &str = "yourust";
 pub enum PlatformError {
     #[error("required environment variable `{0}` is not set")]
     MissingEnvVar(&'static str),
+}
+
+/// Errors raised during sign-in, cookie parsing, or secure credential persistence.
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("invalid cookies: {0}")]
+    InvalidCookies(String),
+    #[error("sign-in was closed before authentication completed")]
+    NotCompleted,
+    #[error("WebView2 login error: {0}")]
+    WebView(String),
+    #[error("credential storage error: {0}")]
+    Storage(String),
+    #[error("file I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Standard directories used by YouRust for configuration, app data, and cache.

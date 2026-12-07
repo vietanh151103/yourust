@@ -1,0 +1,538 @@
+//! Isolated, ephemeral WebView2 window used solely during YouTube Music sign-in.
+
+use crate::cookies::{has_youtube_login_cookies, is_relevant_domain, NetscapeCookie};
+use crate::AuthError;
+use log::{debug, warn};
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2CookieList, ICoreWebView2Environment, ICoreWebView2_2,
+};
+use webview2_com::{
+    take_pwstr, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, GetCookiesCompletedHandler,
+};
+use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{UpdateWindow, COLOR_WINDOW, HBRUSH};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_SHOWWINDOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+
+const LOGIN_URL: &str = "https://music.youtube.com/";
+const POLL_TIMER_ID: usize = 1;
+const POLL_INTERVAL_MS: u32 = 1500;
+const CONFIRM_POLLS_REQUIRED: u32 = 2;
+const WM_APP_FINISH: u32 = WM_APP + 1;
+
+#[derive(Default)]
+struct LoginWindowState {
+    hwnd: HWND,
+    controller: Option<ICoreWebView2Controller>,
+    webview: Option<ICoreWebView2>,
+    latest_cookies: Vec<NetscapeCookie>,
+    signed_in_polls: u32,
+    poll_in_flight: bool,
+    closing_after_capture: bool,
+    init_error: Option<String>,
+}
+
+thread_local! {
+    static ACTIVE_STATE: RefCell<Option<Rc<RefCell<LoginWindowState>>>> = const { RefCell::new(None) };
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn post_finish(hwnd: HWND) {
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_APP_FINISH, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn compute_centered_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
+    let sw = if screen_w >= 400 { screen_w } else { 1280 };
+    let sh = if screen_h >= 300 { screen_h } else { 800 };
+    let width = 1100.min(sw - 80).max(480);
+    let height = 760.min(sh - 80).max(400);
+    let x = ((sw - width) / 2).max(20);
+    let y = ((sh - height) / 2).max(20);
+    (x, y, width, height)
+}
+
+fn read_cookie_list(list: &ICoreWebView2CookieList) -> windows::core::Result<Vec<NetscapeCookie>> {
+    let mut count = 0u32;
+    unsafe { list.Count(&mut count)? };
+    let mut cookies = Vec::with_capacity(count as usize);
+
+    for idx in 0..count {
+        let cookie = unsafe { list.GetValueAtIndex(idx)? };
+
+        let mut domain_ptr = PWSTR::null();
+        unsafe { cookie.Domain(&mut domain_ptr)? };
+        let domain = take_pwstr(domain_ptr);
+
+        if !is_relevant_domain(&domain) {
+            continue;
+        }
+
+        let mut name_ptr = PWSTR::null();
+        unsafe { cookie.Name(&mut name_ptr)? };
+        let name = take_pwstr(name_ptr);
+
+        let mut value_ptr = PWSTR::null();
+        unsafe { cookie.Value(&mut value_ptr)? };
+        let value = take_pwstr(value_ptr);
+
+        let mut path_ptr = PWSTR::null();
+        unsafe { cookie.Path(&mut path_ptr)? };
+        let path = take_pwstr(path_ptr);
+
+        let mut is_secure = BOOL::from(false);
+        unsafe { cookie.IsSecure(&mut is_secure)? };
+
+        let mut is_session = BOOL::from(false);
+        unsafe { cookie.IsSession(&mut is_session)? };
+
+        let mut expires_f64 = 0.0f64;
+        unsafe { cookie.Expires(&mut expires_f64)? };
+
+        let expires = if is_session.as_bool() || !expires_f64.is_finite() || expires_f64 <= 0.0 {
+            0
+        } else {
+            expires_f64 as i64
+        };
+
+        let include_subdomains = domain.starts_with('.');
+
+        cookies.push(NetscapeCookie {
+            domain,
+            include_subdomains,
+            path,
+            secure: is_secure.as_bool(),
+            expires,
+            name,
+            value,
+        });
+    }
+
+    Ok(cookies)
+}
+
+fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done: bool) {
+    let (webview, hwnd) = {
+        let mut st = state_rc.borrow_mut();
+        if st.closing_after_capture || (st.poll_in_flight && !close_when_done) {
+            return;
+        }
+        let Some(wv) = st.webview.clone() else {
+            if close_when_done {
+                let h = st.hwnd;
+                drop(st);
+                post_finish(h);
+            }
+            return;
+        };
+        st.poll_in_flight = true;
+        if close_when_done {
+            st.closing_after_capture = true;
+        }
+        (wv, st.hwnd)
+    };
+
+    let current_url = unsafe {
+        let mut src = PWSTR::null();
+        if webview.Source(&mut src).is_ok() {
+            take_pwstr(src)
+        } else {
+            String::new()
+        }
+    };
+    let on_ytm = current_url.starts_with("https://music.youtube.com");
+
+    let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
+        let mut st = state_rc.borrow_mut();
+        st.poll_in_flight = false;
+        if close_when_done {
+            drop(st);
+            post_finish(hwnd);
+        }
+        return;
+    };
+
+    let Ok(cookie_mgr) = (unsafe { webview2.CookieManager() }) else {
+        let mut st = state_rc.borrow_mut();
+        st.poll_in_flight = false;
+        if close_when_done {
+            drop(st);
+            post_finish(hwnd);
+        }
+        return;
+    };
+
+    let state_cb = Rc::clone(&state_rc);
+    let handler = GetCookiesCompletedHandler::create(Box::new(move |result, list| {
+        let mut should_destroy = false;
+        let mut new_title: Option<&str> = None;
+
+        {
+            let mut st = state_cb.borrow_mut();
+            st.poll_in_flight = false;
+
+            if result.is_ok() {
+                if let Some(cookie_list) = list {
+                    if let Ok(cookies) = read_cookie_list(&cookie_list) {
+                        let logged_in = has_youtube_login_cookies(&cookies);
+                        if !cookies.is_empty() {
+                            st.latest_cookies = cookies;
+                        }
+                        if logged_in && on_ytm {
+                            st.signed_in_polls += 1;
+                            new_title =
+                                Some("YouRust — Đã đăng nhập! Đang lưu phiên và đóng cửa sổ...");
+                            if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
+                                st.closing_after_capture = true;
+                                should_destroy = true;
+                            }
+                        } else {
+                            st.signed_in_polls = 0;
+                        }
+                    }
+                }
+            }
+
+            if st.closing_after_capture {
+                should_destroy = true;
+            }
+        }
+
+        if let Some(title) = new_title {
+            let wide = to_wide_null(title);
+            unsafe {
+                let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+            }
+        }
+
+        if should_destroy {
+            post_finish(hwnd);
+        }
+
+        Ok(())
+    }));
+
+    if unsafe { cookie_mgr.GetCookies(PCWSTR::null(), &handler) }.is_err() {
+        let mut st = state_rc.borrow_mut();
+        st.poll_in_flight = false;
+        if close_when_done {
+            drop(st);
+            post_finish(hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            ACTIVE_STATE.with(|slot| {
+                if let Some(state_rc) = slot.borrow().as_ref() {
+                    if let Some(controller) = state_rc.borrow().controller.as_ref() {
+                        let mut rect = RECT::default();
+                        if GetClientRect(hwnd, &mut rect).is_ok() {
+                            let _ = controller.SetBounds(rect);
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == POLL_TIMER_ID {
+                let state_opt = ACTIVE_STATE.with(|slot| slot.borrow().clone());
+                if let Some(state_rc) = state_opt {
+                    trigger_cookie_poll(state_rc, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let state_opt = ACTIVE_STATE.with(|slot| slot.borrow().clone());
+            if let Some(state_rc) = state_opt {
+                let already_closing = state_rc.borrow().closing_after_capture;
+                if !already_closing && state_rc.borrow().webview.is_some() {
+                    trigger_cookie_poll(state_rc, true);
+                    return LRESULT(0);
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_FINISH => {
+            let _ = KillTimer(hwnd, POLL_TIMER_ID);
+            ACTIVE_STATE.with(|slot| {
+                if let Some(state_rc) = slot.borrow().as_ref() {
+                    let mut st = state_rc.borrow_mut();
+                    st.webview = None;
+                    if let Some(ctrl) = st.controller.take() {
+                        let _ = ctrl.Close();
+                    }
+                }
+            });
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, POLL_TIMER_ID);
+            ACTIVE_STATE.with(|slot| {
+                if let Some(state_rc) = slot.borrow().as_ref() {
+                    let mut st = state_rc.borrow_mut();
+                    st.webview = None;
+                    if let Some(ctrl) = st.controller.take() {
+                        let _ = ctrl.Close();
+                    }
+                }
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn remove_dir_with_retries(dir: &Path) {
+    for _ in 0..15 {
+        if !dir.exists() {
+            return;
+        }
+        if fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    if dir.exists() {
+        warn!("WebView2 temporary user data directory still exists after retries");
+    }
+}
+
+/// Opens a dedicated WebView2 window for sign-in, captures cookies, closes WebView2, and removes temp data.
+pub fn run_webview2_login(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
+    if user_data_dir.exists() {
+        remove_dir_with_retries(user_data_dir);
+    }
+    fs::create_dir_all(user_data_dir)?;
+
+    debug!("initializing COM STA for WebView2 login window");
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|e| AuthError::WebView(format!("CoInitializeEx failed: {e}")))?;
+    }
+
+    let result = run_webview2_login_inner(user_data_dir);
+
+    unsafe {
+        CoUninitialize();
+    }
+
+    // Allow msedgewebview2 subprocesses to exit before deleting the temporary profile folder.
+    thread::sleep(Duration::from_millis(600));
+    remove_dir_with_retries(user_data_dir);
+
+    result
+}
+
+fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (x, y, width, height) = compute_centered_rect(screen_w, screen_h);
+
+    let class_name = to_wide_null("YouRustWebViewLoginWindow");
+    let title = to_wide_null("YouRust — Đăng nhập tài khoản nghe nhạc");
+
+    let hinstance = unsafe {
+        GetModuleHandleW(None)
+            .map_err(|e| AuthError::WebView(format!("GetModuleHandleW failed: {e}")))?
+    };
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance.into(),
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            x,
+            y,
+            width,
+            height,
+            HWND::default(),
+            None,
+            hinstance,
+            None,
+        )
+        .map_err(|e| AuthError::WebView(format!("CreateWindowExW failed: {e}")))?
+    };
+
+    let state_rc = Rc::new(RefCell::new(LoginWindowState {
+        hwnd,
+        ..Default::default()
+    }));
+
+    ACTIVE_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::clone(&state_rc));
+    });
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+        let _ = UpdateWindow(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        SetTimer(hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
+    }
+
+    let user_data_hstring = HSTRING::from(user_data_dir.as_os_str());
+    let env_state = Rc::clone(&state_rc);
+    let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |err, env: Option<ICoreWebView2Environment>| {
+            if let Err(e) = err {
+                env_state.borrow_mut().init_error =
+                    Some(format!("WebView2 environment failed: {e}"));
+                post_finish(hwnd);
+                return Ok(());
+            }
+
+            let Some(environment) = env else {
+                env_state.borrow_mut().init_error =
+                    Some("WebView2 environment returned None".to_string());
+                post_finish(hwnd);
+                return Ok(());
+            };
+
+            let ctrl_state = Rc::clone(&env_state);
+            let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |ctrl_err, ctrl: Option<ICoreWebView2Controller>| {
+                    if let Err(e) = ctrl_err {
+                        ctrl_state.borrow_mut().init_error =
+                            Some(format!("WebView2 controller failed: {e}"));
+                        post_finish(hwnd);
+                        return Ok(());
+                    }
+
+                    let Some(controller) = ctrl else {
+                        ctrl_state.borrow_mut().init_error =
+                            Some("WebView2 controller returned None".to_string());
+                        post_finish(hwnd);
+                        return Ok(());
+                    };
+
+                    let mut rect = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let _ = controller.SetBounds(rect);
+                        let _ = controller.SetIsVisible(true);
+                    }
+
+                    match unsafe { controller.CoreWebView2() } {
+                        Ok(webview) => {
+                            let nav_url = HSTRING::from(LOGIN_URL);
+                            let _ = unsafe { webview.Navigate(&nav_url) };
+                            let mut st = ctrl_state.borrow_mut();
+                            st.controller = Some(controller);
+                            st.webview = Some(webview);
+                        }
+                        Err(e) => {
+                            ctrl_state.borrow_mut().init_error =
+                                Some(format!("CoreWebView2 lookup failed: {e}"));
+                            post_finish(hwnd);
+                        }
+                    }
+
+                    Ok(())
+                },
+            ));
+
+            if let Err(e) = unsafe { environment.CreateCoreWebView2Controller(hwnd, &ctrl_handler) }
+            {
+                env_state.borrow_mut().init_error =
+                    Some(format!("CreateCoreWebView2Controller failed: {e}"));
+                post_finish(hwnd);
+            }
+
+            Ok(())
+        },
+    ));
+
+    unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(
+            PCWSTR::null(),
+            PCWSTR(user_data_hstring.as_ptr()),
+            None,
+            &env_handler,
+        )
+        .map_err(|e| {
+            AuthError::WebView(format!(
+                "CreateCoreWebView2EnvironmentWithOptions failed: {e}"
+            ))
+        })?;
+    }
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    ACTIVE_STATE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+
+    let st = state_rc.borrow();
+    if let Some(ref err) = st.init_error {
+        return Err(AuthError::WebView(err.clone()));
+    }
+
+    if !has_youtube_login_cookies(&st.latest_cookies) {
+        return Err(AuthError::NotCompleted);
+    }
+
+    debug!(
+        "captured {} relevant login cookies",
+        st.latest_cookies.len()
+    );
+    Ok(st.latest_cookies.clone())
+}

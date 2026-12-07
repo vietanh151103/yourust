@@ -366,13 +366,16 @@ fn default_cli_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
     })
 }
 
-fn default_gui_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
+fn default_gui_dirs(explicit: Option<PathBuf>) -> (PathBuf, PathBuf) {
     if let Some(dir) = explicit {
-        return dir;
+        return (dir.clone(), dir);
     }
     match AppPaths::from_env() {
-        Ok(paths) => paths.cache_dir,
-        Err(_) => PathBuf::from("target").join("cache"),
+        Ok(paths) => (paths.cache_dir, paths.data_dir),
+        Err(_) => (
+            PathBuf::from("target").join("cache"),
+            PathBuf::from("target").join("data"),
+        ),
     }
 }
 
@@ -498,9 +501,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             } else {
                 let yt_dlp_path = resolve_yt_dlp_path(yt_dlp_override, &config);
+                let (cache_dir, data_dir) = default_gui_dirs(cache_dir);
                 let init = UiInitConfig {
                     app_config: config,
-                    cache_dir: default_gui_cache_dir(cache_dir),
+                    cache_dir,
+                    data_dir,
                     yt_dlp_path,
                     autoplay_url: gui_play_url,
                 };
