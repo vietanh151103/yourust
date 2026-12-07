@@ -12,8 +12,10 @@ name = "yourust"
 path = "src/main.rs"
 
 [dependencies]
+iced.workspace = true
 log.workspace = true
 serde.workspace = true
+tokio.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 yourust-source.workspace = true

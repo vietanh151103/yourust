@@ -1,4 +1,4 @@
-use log::{error, info, warn};
+use log::{error, warn};
 use std::env;
 use std::error::Error;
 use std::io::{self, BufRead};
@@ -8,11 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 use yourust_app::config::AppConfig;
 use yourust_app::logging::init_logging;
+use yourust_app::ui::{run_gui, UiInitConfig};
 use yourust_platform::{AppPaths, APP_NAME};
 use yourust_player::{
     EndReason, PlaybackState, PlayerConfig, PlayerEvent, PlayerHandle, QueueItem,
 };
-use yourust_source::{MusicSource, TrackId, TrackSummary, YtmClient};
+use yourust_source::{MusicSource, TrackId, YtmClient};
 use yourust_translit::ScriptKind;
 
 enum CliAction {
@@ -25,6 +26,8 @@ enum CliAction {
         search_query: Option<String>,
         track_id: Option<String>,
         cache_dir: Option<PathBuf>,
+        gui_play_url: Option<String>,
+        no_gui: bool,
     },
     PrintDefaultConfig,
     WriteDefaultConfig(PathBuf),
@@ -36,7 +39,8 @@ fn print_help() {
     println!(
         "{APP_NAME} ({} v{})\n\
          Usage:\n  \
-           yourust [--config <path>]\n  \
+           yourust [--config <path>] [--cache-dir <dir>]\n  \
+           yourust --gui-play <url> [--volume <0-100>] [--cache-dir <dir>]\n  \
            yourust --play <url> [--play <url>...] [--play-secs <N>] [--volume <0-100>] [--yt-dlp <path>]\n  \
            yourust --search <query> [--cache-dir <dir>]\n  \
            yourust --track <video_id> [--cache-dir <dir>]\n  \
@@ -58,6 +62,8 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
     let mut search_query: Option<String> = None;
     let mut track_id: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut gui_play_url: Option<String> = None;
+    let mut no_gui = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -103,6 +109,13 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
                 let raw = args.next().ok_or("missing path argument for --cache-dir")?;
                 cache_dir = Some(PathBuf::from(raw));
             }
+            "--gui-play" => {
+                let url = args.next().ok_or("missing URL argument for --gui-play")?;
+                gui_play_url = Some(url);
+            }
+            "--no-gui" => {
+                no_gui = true;
+            }
             other => {
                 return Err(format!("unknown argument `{other}`; run with --help").into());
             }
@@ -118,6 +131,8 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
         search_query,
         track_id,
         cache_dir,
+        gui_play_url,
+        no_gui,
     })
 }
 
@@ -351,6 +366,16 @@ fn default_cli_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
     })
 }
 
+fn default_gui_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    match AppPaths::from_env() {
+        Ok(paths) => paths.cache_dir,
+        Err(_) => PathBuf::from("target").join("cache"),
+    }
+}
+
 fn run_cli_search(query: &str, cache_dir: PathBuf) -> Result<(), Box<dyn Error>> {
     let client = YtmClient::new(cache_dir);
 
@@ -442,12 +467,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             search_query,
             track_id,
             cache_dir,
+            gui_play_url,
+            no_gui,
         } => {
-            let config = match config_path {
+            let mut config = match config_path {
                 Some(path) => AppConfig::load_from_path(&path)?,
                 None => AppConfig::default(),
             };
-            let filter = init_logging(config.general.log_level)?;
+            if let Some(v) = volume_override {
+                config.playback.volume = v;
+            }
+            let _filter = init_logging(config.general.log_level)?;
 
             if !play_urls.is_empty() {
                 run_cli_playback(
@@ -461,28 +491,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                 run_cli_search(&query, default_cli_cache_dir(cache_dir))?;
             } else if let Some(id) = track_id {
                 run_cli_track(&id, default_cli_cache_dir(cache_dir))?;
-            } else {
-                let paths_ok = AppPaths::from_env().is_ok();
-                let playback_state = PlaybackState::default();
-                let sample_script = ScriptKind::Latin;
-                let _placeholder_track = TrackSummary {
-                    id: TrackId(String::new()),
-                    title: String::new(),
-                    artists: Vec::new(),
-                    artist_refs: Vec::new(),
-                    album: None,
-                    duration_secs: None,
-                    thumbnails: Vec::new(),
-                };
-
-                info!(
-                    "Initialized {APP_NAME} v{} (log_filter={}, paths_resolved={}, player={:?}, script={:?})",
-                    env!("CARGO_PKG_VERSION"),
-                    filter,
-                    paths_ok,
-                    playback_state,
-                    sample_script
+            } else if no_gui {
+                println!(
+                    "{APP_NAME} CLI ready (default_script={:?})",
+                    ScriptKind::Latin
                 );
+            } else {
+                let yt_dlp_path = resolve_yt_dlp_path(yt_dlp_override, &config);
+                let init = UiInitConfig {
+                    app_config: config,
+                    cache_dir: default_gui_cache_dir(cache_dir),
+                    yt_dlp_path,
+                    autoplay_url: gui_play_url,
+                };
+                run_gui(init)?;
             }
         }
     }

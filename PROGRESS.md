@@ -9,7 +9,7 @@ Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, ch
 | T1 | Khung dự án | Xong | Cargo workspace `yourust` gồm 6 crate `yourust-*`, release profile (`opt-level="s"`, LTO, strip, panic=abort), logger cấp độ, cấu hình TOML (`AppConfig`), `.gitignore`, `README.md`, `Cargo.lock`; `clippy`, `test`, `build --release` sạch |
 | T2 | Module phát nhạc | Xong | `crates/yourust-player` bọc `libmpv2` chạy trên thread OS riêng (`yourust-player`), giao tiếp qua `std::sync::mpsc` (`PlayerHandle`, `PlayQueue`, phát/tạm dừng, seek, âm lượng, repeat, sự kiện vị trí ~2 lần/giây, hết bài, lỗi), tích hợp chế độ test CLI `--play` trong `yourust-app`; test offline WAV + test phát YouTube Music qua CLI đều đạt (`Exit code 0`, `Leaked processes: 0`) |
 | T3 | Dữ liệu YouTube Music | Xong | Trait `MusicSource` + `YtmClient` (InnerTube `WEB_REMIX` qua WinHTTP) trong `crates/yourust-source`: tìm kiếm, chi tiết bài/album/nghệ sĩ, tải ảnh bìa, `DiskCache` (TTL + hash FNV-1a), `RateLimiter` (`1000 ms`) & chặn 429/captcha; test offline (8/8) + test thật `--search` qua CLI trả 14 bài/3 album/6 nghệ sĩ và gọi lại lấy từ cache (`from_cache=true`, `network_requests=1`, `13 ms`) |
-| T4 | Khung giao diện | Chưa làm | |
+| T4 | Khung giao diện | Xong | Khung `iced 0.13.1` (`wgpu` + `image` + `tokio`) trong `crates/yourust-app/src/ui.rs`: sidebar, thanh player dưới, trang Tìm kiếm kèm thumbnail ~120px cache đĩa, bấm phát qua `PlayerHandle`. CPU idle đạt (`0.02%` sys / `0.21%` 1-core), nhưng RAM (`182.8 MB` WS idle, `213.9 MB` WS khi phát) vượt ngân sách `40-80 MB` do `wgpu` Vulkan + `fontdb`; đã báo cáo và đề xuất phương án (không tự đổi framework) |
 | T5 | Hoàn thiện đăng nhập | Chưa làm | |
 | T6 | Thư viện và phát liên tục | Chưa làm | |
 | T7 | Trang "Đang phát" và nền động | Chưa làm | |
@@ -37,6 +37,7 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - 2026-12-07: Ở T1, dùng `log` + custom logger nội bộ siêu nhẹ ghi thẳng ra `stderr` (không giữ buffer RAM) và `serde` + `toml` + `thiserror` cho cấu hình TOML (`config.toml`), không thêm crate nặng không cần thiết.
 - 2026-12-07: Ở T2, dùng `std::sync::mpsc` kết hợp vòng chờ `mpv.wait_event` timeout động (`0.08 s` khi `Playing`/`Buffering`, `0.2 s` khi `Stopped`/`Paused`) trên thread riêng, không thêm crate channel hay async runtime thừa cho module phát nhạc.
 - 2026-12-07: Ở T3, tự viết InnerTube `WEB_REMIX` client sau trait `MusicSource` dùng Windows `WinHTTP` qua `windows 0.58` (kèm `serde_json 1.0`) thay vì `reqwest`/`schannel` để tránh kéo `windows-sys >= 0.60`/`ring` trên toolchain GNU và giữ file thực thi siêu nhẹ.
+- 2026-12-07: Ở T4, dùng `iced 0.13.1` (`wgpu`, `image`, `tokio`) với `Subscription` đọc kênh `PlayerEvent` ngủ hoàn toàn khi idle (không timer polling); ghim `libloading 0.8.6`, `winapi-util 0.1.8`, `parking_lot 0.11.2` trong `Cargo.lock` để không kéo `windows-link` trên toolchain `x86_64-pc-windows-gnu`. Không tự đổi framework UI khi thấy RAM vượt 40–80 MB; chờ quyết định của chủ dự án.
 (Mỗi mục thêm: ngày, quyết định, lý do)
 
 ## Dịch vụ và quyền đã được cấp
@@ -51,3 +52,4 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 | T1 (`yourust`) | - | - | - | - | - | - | `yourust.exe` (release): `519.0 KiB` (`531,456` bytes) |
 | T2 (`yourust` + `libmpv2`) | - | - | - | - | - | - | `yourust.exe` (release): `610.5 KiB` (`625,152` bytes) |
 | T3 (`yourust` + `YtmClient`) | - | - | - | - | - | - | `yourust.exe` (release): `741.0 KiB` (`758,784` bytes) |
+| T4 (`yourust` + `iced` `wgpu`) | `182.8 MB` WS / `149.3 MB` Private (`0.02%` CPU sys / `0.21%` 1-core) | `213.9 MB` WS / `172.6 MB` Private (`0.28%` CPU sys / `3.33%` 1-core) | - | - | - | - | `yourust.exe` (release): `6.88 MiB` (`7,211,520` bytes) |
