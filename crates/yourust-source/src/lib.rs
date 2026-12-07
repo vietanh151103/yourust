@@ -1,18 +1,56 @@
-//! Music source abstractions for YouRust.
-//!
-//! Full `MusicSource` trait and YouTube Music client implementation are scheduled for T3.
+//! Music source trait, metadata models, disk cache, rate limiter, and YouTube Music client.
 
-use serde::{Deserialize, Serialize};
+pub mod cache;
+pub mod http;
+pub mod model;
+pub mod rate_limit;
+pub mod ytm;
 
-/// Opaque track identifier (for example, a YouTube video ID).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TrackId(pub String);
+pub use cache::DiskCache;
+#[cfg(windows)]
+pub use http::WinHttpTransport;
+pub use http::{HttpBytesResponse, HttpResponse, HttpTransport};
+pub use model::{
+    select_thumbnail, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId,
+    ArtistRef, ArtistSummary, SearchResults, Thumbnail, TrackDetail, TrackId, TrackSummary,
+};
+pub use rate_limit::RateLimiter;
+use thiserror::Error;
+pub use ytm::YtmClient;
 
-/// Lightweight metadata summary for a track in lists and search results.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrackSummary {
-    pub id: TrackId,
-    pub title: String,
-    pub artists: Vec<String>,
-    pub duration_secs: Option<u32>,
+/// Errors raised by a [`MusicSource`] implementation.
+#[derive(Debug, Error)]
+pub enum SourceError {
+    #[error("invalid source input: {0}")]
+    InvalidInput(String),
+    #[error("HTTP request error: {0}")]
+    Http(String),
+    #[error("JSON parse/serialize error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("disk cache I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("metadata parse error: {0}")]
+    Parse(String),
+    #[error("rate limited by remote service (HTTP 429)")]
+    RateLimited,
+    #[error("remote service returned verification/block challenge: {0}")]
+    BlockedByChallenge(String),
+}
+
+/// Abstract music catalog provider so YouTube-specific API details stay isolated.
+pub trait MusicSource: Send + Sync {
+    /// Searches for tracks, albums, and artists matching `query`.
+    fn search(&self, query: &str) -> Result<SearchResults, SourceError>;
+
+    /// Fetches detailed metadata for a single track.
+    fn get_track(&self, id: &TrackId) -> Result<TrackDetail, SourceError>;
+
+    /// Fetches album metadata and tracklist.
+    fn get_album(&self, id: &AlbumId) -> Result<AlbumDetail, SourceError>;
+
+    /// Fetches artist profile, top tracks, and albums.
+    fn get_artist(&self, id: &ArtistId) -> Result<ArtistDetail, SourceError>;
+
+    /// Downloads (or loads from disk cache) cover artwork bytes for `url`.
+    fn fetch_cover_art(&self, url: &str) -> Result<Vec<u8>, SourceError>;
 }

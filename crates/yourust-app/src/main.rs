@@ -12,7 +12,7 @@ use yourust_platform::{AppPaths, APP_NAME};
 use yourust_player::{
     EndReason, PlaybackState, PlayerConfig, PlayerEvent, PlayerHandle, QueueItem,
 };
-use yourust_source::{TrackId, TrackSummary};
+use yourust_source::{MusicSource, TrackId, TrackSummary, YtmClient};
 use yourust_translit::ScriptKind;
 
 enum CliAction {
@@ -22,6 +22,9 @@ enum CliAction {
         play_secs: Option<u64>,
         volume_override: Option<u8>,
         yt_dlp_override: Option<PathBuf>,
+        search_query: Option<String>,
+        track_id: Option<String>,
+        cache_dir: Option<PathBuf>,
     },
     PrintDefaultConfig,
     WriteDefaultConfig(PathBuf),
@@ -35,6 +38,8 @@ fn print_help() {
          Usage:\n  \
            yourust [--config <path>]\n  \
            yourust --play <url> [--play <url>...] [--play-secs <N>] [--volume <0-100>] [--yt-dlp <path>]\n  \
+           yourust --search <query> [--cache-dir <dir>]\n  \
+           yourust --track <video_id> [--cache-dir <dir>]\n  \
            yourust --print-default-config\n  \
            yourust --write-default-config <path>\n  \
            yourust --version | --help",
@@ -50,6 +55,9 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
     let mut play_secs: Option<u64> = None;
     let mut volume_override: Option<u8> = None;
     let mut yt_dlp_override: Option<PathBuf> = None;
+    let mut search_query: Option<String> = None;
+    let mut track_id: Option<String> = None;
+    let mut cache_dir: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -83,6 +91,18 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
                 let raw = args.next().ok_or("missing path argument for --yt-dlp")?;
                 yt_dlp_override = Some(PathBuf::from(raw));
             }
+            "--search" => {
+                let query = args.next().ok_or("missing query argument for --search")?;
+                search_query = Some(query);
+            }
+            "--track" => {
+                let id = args.next().ok_or("missing video ID for --track")?;
+                track_id = Some(id);
+            }
+            "--cache-dir" => {
+                let raw = args.next().ok_or("missing path argument for --cache-dir")?;
+                cache_dir = Some(PathBuf::from(raw));
+            }
             other => {
                 return Err(format!("unknown argument `{other}`; run with --help").into());
             }
@@ -95,6 +115,9 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
         play_secs,
         volume_override,
         yt_dlp_override,
+        search_query,
+        track_id,
+        cache_dir,
     })
 }
 
@@ -320,6 +343,80 @@ fn run_cli_playback(
     Ok(())
 }
 
+fn default_cli_cache_dir(explicit: Option<PathBuf>) -> PathBuf {
+    explicit.unwrap_or_else(|| {
+        PathBuf::from("target")
+            .join("test-tmp")
+            .join("cli-source-cache")
+    })
+}
+
+fn run_cli_search(query: &str, cache_dir: PathBuf) -> Result<(), Box<dyn Error>> {
+    let client = YtmClient::new(cache_dir);
+
+    let t1 = Instant::now();
+    let first = client.search(query)?;
+    let d1 = t1.elapsed();
+    println!(
+        "Search #1: tracks={}, albums={}, artists={}, from_cache={}, network_requests={}, elapsed={} ms",
+        first.tracks.len(),
+        first.albums.len(),
+        first.artists.len(),
+        first.from_cache,
+        client.network_requests(),
+        d1.as_millis()
+    );
+    for (idx, tr) in first.tracks.iter().take(5).enumerate() {
+        let artists = if tr.artists.is_empty() {
+            "<unknown>".to_string()
+        } else {
+            tr.artists.join(", ")
+        };
+        let dur = tr
+            .duration_secs
+            .map(|s| format!("{s}s"))
+            .unwrap_or_else(|| "?".to_string());
+        println!(
+            "  {}. {} — {} [id={}, dur={}, thumbs={}]",
+            idx + 1,
+            tr.title,
+            artists,
+            tr.id.0,
+            dur,
+            tr.thumbnails.len()
+        );
+    }
+
+    let t2 = Instant::now();
+    let second = client.search(query)?;
+    let d2 = t2.elapsed();
+    println!(
+        "Search #2 (repeat): tracks={}, from_cache={}, network_requests={}, elapsed={} ms",
+        second.tracks.len(),
+        second.from_cache,
+        client.network_requests(),
+        d2.as_millis()
+    );
+
+    Ok(())
+}
+
+fn run_cli_track(video_id: &str, cache_dir: PathBuf) -> Result<(), Box<dyn Error>> {
+    let client = YtmClient::new(cache_dir);
+    let detail = client.get_track(&TrackId(video_id.to_string()))?;
+    println!(
+        "Track: id={}, title={}, artists={}, duration={:?}s, playable={}, thumbs={}, network_requests={}",
+        detail.id.0,
+        detail.title,
+        detail.artists.join(", "),
+        detail.duration_secs,
+        detail.is_playable,
+        detail.thumbnails.len(),
+        client.network_requests()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     match parse_cli()? {
         CliAction::ShowVersion => {
@@ -342,6 +439,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             play_secs,
             volume_override,
             yt_dlp_override,
+            search_query,
+            track_id,
+            cache_dir,
         } => {
             let config = match config_path {
                 Some(path) => AppConfig::load_from_path(&path)?,
@@ -357,6 +457,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     volume_override,
                     yt_dlp_override,
                 )?;
+            } else if let Some(query) = search_query {
+                run_cli_search(&query, default_cli_cache_dir(cache_dir))?;
+            } else if let Some(id) = track_id {
+                run_cli_track(&id, default_cli_cache_dir(cache_dir))?;
             } else {
                 let paths_ok = AppPaths::from_env().is_ok();
                 let playback_state = PlaybackState::default();
@@ -365,7 +469,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                     id: TrackId(String::new()),
                     title: String::new(),
                     artists: Vec::new(),
+                    artist_refs: Vec::new(),
+                    album: None,
                     duration_secs: None,
+                    thumbnails: Vec::new(),
                 };
 
                 info!(

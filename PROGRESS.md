@@ -8,7 +8,7 @@ Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, ch
 | T0 | Thử nghiệm khả thi (đăng nhập + phát) | Xong | Chốt theo Phương án A: WebView2 + `yt-dlp` (`--js-runtimes node`) + `libmpv2` hoạt động sạch (`Exit code 0`, không quảng cáo, Opus `139.5–166.6 kbps` VBR `itag 251`, RAM đang phát `63.6 MB` WorkingSet / `43.1 MB` Private, trễ `8.37 s`, 0 tiến trình/file cookie sót) |
 | T1 | Khung dự án | Xong | Cargo workspace `yourust` gồm 6 crate `yourust-*`, release profile (`opt-level="s"`, LTO, strip, panic=abort), logger cấp độ, cấu hình TOML (`AppConfig`), `.gitignore`, `README.md`, `Cargo.lock`; `clippy`, `test`, `build --release` sạch |
 | T2 | Module phát nhạc | Xong | `crates/yourust-player` bọc `libmpv2` chạy trên thread OS riêng (`yourust-player`), giao tiếp qua `std::sync::mpsc` (`PlayerHandle`, `PlayQueue`, phát/tạm dừng, seek, âm lượng, repeat, sự kiện vị trí ~2 lần/giây, hết bài, lỗi), tích hợp chế độ test CLI `--play` trong `yourust-app`; test offline WAV + test phát YouTube Music qua CLI đều đạt (`Exit code 0`, `Leaked processes: 0`) |
-| T3 | Dữ liệu YouTube Music | Chưa làm | |
+| T3 | Dữ liệu YouTube Music | Xong | Trait `MusicSource` + `YtmClient` (InnerTube `WEB_REMIX` qua WinHTTP) trong `crates/yourust-source`: tìm kiếm, chi tiết bài/album/nghệ sĩ, tải ảnh bìa, `DiskCache` (TTL + hash FNV-1a), `RateLimiter` (`1000 ms`) & chặn 429/captcha; test offline (8/8) + test thật `--search` qua CLI trả 14 bài/3 album/6 nghệ sĩ và gọi lại lấy từ cache (`from_cache=true`, `network_requests=1`, `13 ms`) |
 | T4 | Khung giao diện | Chưa làm | |
 | T5 | Hoàn thiện đăng nhập | Chưa làm | |
 | T6 | Thư viện và phát liên tục | Chưa làm | |
@@ -36,6 +36,7 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - 2026-12-07: Chốt T0 theo Phương án A (Opus ~140–167 kbps VBR itag `251`, không quảng cáo, RAM đang phát 63.6 MB) và chuyển sang T1.
 - 2026-12-07: Ở T1, dùng `log` + custom logger nội bộ siêu nhẹ ghi thẳng ra `stderr` (không giữ buffer RAM) và `serde` + `toml` + `thiserror` cho cấu hình TOML (`config.toml`), không thêm crate nặng không cần thiết.
 - 2026-12-07: Ở T2, dùng `std::sync::mpsc` kết hợp vòng chờ `mpv.wait_event` timeout động (`0.08 s` khi `Playing`/`Buffering`, `0.2 s` khi `Stopped`/`Paused`) trên thread riêng, không thêm crate channel hay async runtime thừa cho module phát nhạc.
+- 2026-12-07: Ở T3, tự viết InnerTube `WEB_REMIX` client sau trait `MusicSource` dùng Windows `WinHTTP` qua `windows 0.58` (kèm `serde_json 1.0`) thay vì `reqwest`/`schannel` để tránh kéo `windows-sys >= 0.60`/`ring` trên toolchain GNU và giữ file thực thi siêu nhẹ.
 (Mỗi mục thêm: ngày, quyết định, lý do)
 
 ## Dịch vụ và quyền đã được cấp
@@ -49,3 +50,4 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 | T0 (`t0-poc`) | 18.3 MB WorkingSet / 17.4 MB Private | 63.6 MB WorkingSet / 43.1 MB Private | `opus` (`48000 Hz, 2 ch`) | `139.5–166.6 kbps` VBR (`itag 251`, ~137 kbps ABR) | `8.37 s` | Không (`254.0 s / 254 s`) | `yourust-t0-poc.exe`: `2.10 MB` (`2,201,740` bytes) |
 | T1 (`yourust`) | - | - | - | - | - | - | `yourust.exe` (release): `519.0 KiB` (`531,456` bytes) |
 | T2 (`yourust` + `libmpv2`) | - | - | - | - | - | - | `yourust.exe` (release): `610.5 KiB` (`625,152` bytes) |
+| T3 (`yourust` + `YtmClient`) | - | - | - | - | - | - | `yourust.exe` (release): `741.0 KiB` (`758,784` bytes) |
