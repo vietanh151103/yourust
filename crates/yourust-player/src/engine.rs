@@ -91,6 +91,8 @@ pub enum PlayerCommand {
     SetVolume(u8),
     /// Updates queue repeat mode.
     SetRepeat(RepeatMode),
+    /// Updates or clears the Netscape cookie file path passed to yt-dlp.
+    SetCookieFile(Option<PathBuf>),
     /// Gracefully stops mpv and exits the player thread.
     Shutdown,
 }
@@ -256,6 +258,10 @@ impl PlayerHandle {
         self.send(PlayerCommand::SetRepeat(mode))
     }
 
+    pub fn set_cookie_file(&self, path: Option<PathBuf>) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetCookieFile(path))
+    }
+
     /// Signals the player thread to stop `mpv` and waits for it to exit cleanly.
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(PlayerCommand::Shutdown);
@@ -273,6 +279,7 @@ impl Drop for PlayerHandle {
 
 struct PlayerWorker {
     mpv: Mpv,
+    js_runtime: String,
     queue: PlayQueue,
     state: PlaybackState,
     paused: bool,
@@ -314,6 +321,7 @@ impl PlayerWorker {
 
         Ok(Self {
             mpv,
+            js_runtime: config.js_runtime.clone(),
             queue: PlayQueue::new(),
             state: PlaybackState::Stopped,
             paused: false,
@@ -511,6 +519,22 @@ impl PlayerWorker {
             }
             PlayerCommand::SetRepeat(mode) => {
                 self.queue.set_repeat_mode(mode);
+            }
+            PlayerCommand::SetCookieFile(path) => {
+                match build_ytdl_raw_options(&self.js_runtime, path.as_deref()) {
+                    Ok(raw_opts) => {
+                        if let Err(err) =
+                            self.mpv.set_property("ytdl-raw-options", raw_opts.as_str())
+                        {
+                            self.emit(PlayerEvent::Error(format!(
+                                "failed to update ytdl-raw-options: {err}"
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        self.emit(PlayerEvent::Error(err.to_string()));
+                    }
+                }
             }
             PlayerCommand::Shutdown => return true,
         }

@@ -58,6 +58,12 @@ impl DiskCache {
         write_atomic(&path, &bytes)
     }
 
+    /// Removes a cached JSON entry if present.
+    pub fn remove_json(&self, namespace: &str, key: &str) {
+        let path = self.entry_path(namespace, key, "json");
+        let _ = fs::remove_file(path);
+    }
+
     /// Reads raw cached bytes (e.g. cover artwork) if younger than `max_age`.
     pub fn get_bytes(&self, namespace: &str, key: &str, max_age: Duration) -> Option<Vec<u8>> {
         let path = self.entry_path(namespace, key, "bin");

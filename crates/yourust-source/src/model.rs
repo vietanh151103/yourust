@@ -14,6 +14,10 @@ pub struct AlbumId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ArtistId(pub String);
 
+/// Opaque playlist identifier (with or without `VL` prefix).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PlaylistId(pub String);
+
 /// Artwork thumbnail URL with optional pixel dimensions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thumbnail {
@@ -127,6 +131,48 @@ pub struct SearchResults {
     pub albums: Vec<AlbumSummary>,
     pub artists: Vec<ArtistSummary>,
     pub from_cache: bool,
+}
+
+/// Compact playlist entry shown in Library / Playlists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistSummary {
+    pub id: PlaylistId,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub thumbnails: Vec<Thumbnail>,
+}
+
+/// Detailed playlist view with tracklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaylistDetail {
+    pub id: PlaylistId,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub thumbnails: Vec<Thumbnail>,
+    pub tracks: Vec<TrackSummary>,
+}
+
+/// Single shelf/carousel section on Home or Explore pages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeSection {
+    pub title: String,
+    pub tracks: Vec<TrackSummary>,
+    pub albums: Vec<AlbumSummary>,
+    pub playlists: Vec<PlaylistSummary>,
+}
+
+/// Feed returned by `get_home` and `get_explore`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HomeFeed {
+    pub sections: Vec<HomeSection>,
+    pub from_cache: bool,
+}
+
+/// Like state for a YouTube Music track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LikeStatus {
+    Liked,
+    Indifferent,
 }
 
 #[cfg(test)]

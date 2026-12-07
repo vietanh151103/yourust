@@ -10,8 +10,8 @@ Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, ch
 | T2 | Module phát nhạc | Xong | `crates/yourust-player` bọc `libmpv2` chạy trên thread OS riêng (`yourust-player`), giao tiếp qua `std::sync::mpsc` (`PlayerHandle`, `PlayQueue`, phát/tạm dừng, seek, âm lượng, repeat, sự kiện vị trí ~2 lần/giây, hết bài, lỗi), tích hợp chế độ test CLI `--play` trong `yourust-app`; test offline WAV + test phát YouTube Music qua CLI đều đạt (`Exit code 0`, `Leaked processes: 0`) |
 | T3 | Dữ liệu YouTube Music | Xong | Trait `MusicSource` + `YtmClient` (InnerTube `WEB_REMIX` qua WinHTTP) trong `crates/yourust-source`: tìm kiếm, chi tiết bài/album/nghệ sĩ, tải ảnh bìa, `DiskCache` (TTL + hash FNV-1a), `RateLimiter` (`1000 ms`) & chặn 429/captcha; test offline (8/8) + test thật `--search` qua CLI trả 14 bài/3 album/6 nghệ sĩ và gọi lại lấy từ cache (`from_cache=true`, `network_requests=1`, `13 ms`) |
 | T4 | Khung giao diện | Xong | Khung `iced 0.13.1` (`wgpu` + `image` + `tokio`) trong `crates/yourust-app/src/ui.rs`: sidebar, thanh player dưới, trang Tìm kiếm kèm thumbnail ~120px cache đĩa, bấm phát qua `PlayerHandle`. CPU idle đạt (`0.02%` sys / `0.21%` 1-core), nhưng RAM (`182.8 MB` WS idle, `213.9 MB` WS khi phát) vượt ngân sách `40-80 MB` do `wgpu` Vulkan + `fontdb`; đã báo cáo và đề xuất phương án (không tự đổi framework) |
-| T5 | Hoàn thiện đăng nhập | Xong một phần | Đã triển khai `yourust-platform` (`cookies`, `credentials` CredMan + DPAPI fallback, `webview_login` riêng) và UI đăng nhập/dán cookie/đăng xuất trong `yourust-app`; toàn bộ 25 unit test offline và release build đều sạch. Chờ xin phép và chạy kiểm chứng đăng nhập/đăng xuất thật trên desktop |
-| T6 | Thư viện và phát liên tục | Chưa làm | |
+| T5 | Hoàn thiện đăng nhập | Xong | Chủ dự án đã xác nhận chạy thử đăng nhập WebView2 thật thành công, 0 tiến trình `msedgewebview2` sót và nút Đăng xuất xóa sạch cookie |
+| T6 | Thư viện và phát liên tục | Xong một phần | Đã nối cookie vào `YtmClient` (`SAPISIDHASH` SHA-1 pure Rust) + `yourust-player` (`SetCookieFile` + `TempCookieFile`), triển khai Trang chủ/Duyệt/Thư viện (Bài đã thích + Lịch sử)/Playlist/Radio/Hàng chờ/Like-Unlike/Chi tiết Album-Nghệ sĩ-Playlist/Autoplay Radio; `clippy` + `28/28` test + `cargo build` sạch. `cargo build --release` bị khóa file `target/release/yourust.exe` (os error 5) do cửa sổ T5 của người dùng đang mở; chờ đóng cửa sổ, build release và test các màn hình với tài khoản thật |
 | T7 | Trang "Đang phát" và nền động | Chưa làm | |
 | T8 | Lõi lyric | Chưa làm | |
 | T9 | Thêm nguồn lyric và từng từ | Chưa làm | |
@@ -39,12 +39,14 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - 2026-12-07: Ở T3, tự viết InnerTube `WEB_REMIX` client sau trait `MusicSource` dùng Windows `WinHTTP` qua `windows 0.58` (kèm `serde_json 1.0`) thay vì `reqwest`/`schannel` để tránh kéo `windows-sys >= 0.60`/`ring` trên toolchain GNU và giữ file thực thi siêu nhẹ.
 - 2026-12-07: Ở T4, dùng `iced 0.13.1` (`wgpu`, `image`, `tokio`) với `Subscription` đọc kênh `PlayerEvent` ngủ hoàn toàn khi idle (không timer polling); ghim `libloading 0.8.6`, `winapi-util 0.1.8`, `parking_lot 0.11.2` trong `Cargo.lock` để không kéo `windows-link` trên toolchain `x86_64-pc-windows-gnu`. Không tự đổi framework UI khi thấy RAM vượt 40–80 MB; chờ quyết định của chủ dự án.
 - 2026-12-07: Ở T5, lưu phiên cookie theo 2 tầng qua `windows 0.58` (không thêm crate ngoài): Windows Credential Manager (`YouRust:youtube_music_session`) nếu <= 2048 bytes, tự động chuyển sang file mã hóa Windows DPAPI (`%LOCALAPPDATA%\yourust\session.dpapi`) nếu vượt 2048 bytes.
+- 2026-12-07: Ở T6, dùng SHA-1 pure Rust (RFC 3174) cho `SAPISIDHASH` (0 crate ngoài), tải lười dữ liệu từng màn hình khi người dùng mở tab, và gắn vòng đời `TempCookieFile` theo trạng thái đăng nhập/đăng xuất.
 (Mỗi mục thêm: ngày, quyết định, lý do)
 
 ## Dịch vụ và quyền đã được cấp
 - 2026-12-07: Cài Rust toolchain (`Rustlang.Rustup` 1.29.3 -> `rustc 1.100.1`, `cargo 1.100.1`, `stable-x86_64-pc-windows-gnu`).
 - 2026-12-07: Tải `yt-dlp.exe` (`2026.12.06`, 23,634,477 bytes, SHA-256 `ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5`) và `mpv-dev-x86_64-20261207-git-afd386480c.7z` (`libmpv-2.dll`, 123,157,504 bytes, SHA-256 `ec8d6c6c3b3e17386190e096ef37d9e3b8da067ae57f16dea28c2306e4ffcb9e`) vào `bin/`.
 - 2026-12-07: Mở cửa sổ đăng nhập WebView2 và gọi mạng tới YouTube/Google bằng tài khoản test để phát thử `https://music.youtube.com/watch?v=HOxWN893k9k`.
+- 2026-12-07: Đã duyệt chạy đăng nhập thật WebView2 với tài khoản test và kiểm tra Đăng xuất xóa sạch cookie (T5).
 
 ## Số đo
 | Mốc | RAM idle | RAM đang phát | Codec | Bitrate thực tế | Độ trễ | Quảng cáo | Kích thước file |

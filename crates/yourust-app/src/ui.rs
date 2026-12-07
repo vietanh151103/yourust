@@ -14,15 +14,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use yourust_platform::{
     format_netscape_cookie_file, parse_manual_cookies, SessionStatus, SessionStore, StorageBackend,
+    TempCookieFile,
 };
 use yourust_player::{
-    EndReason, PlaybackState, PlayerConfig, PlayerEvent, PlayerHandle, QueueItem,
+    EndReason, PlaybackState, PlayerConfig, PlayerEvent, PlayerHandle, QueueItem, RepeatMode,
 };
 use yourust_source::{
-    select_thumbnail, MusicSource, SearchResults, TrackSummary, WinHttpTransport, YtmClient,
+    select_thumbnail, AlbumDetail, AlbumId, AlbumSummary, ArtistDetail, ArtistId, AuthCookies,
+    HomeFeed, LikeStatus, MusicSource, PlaylistDetail, PlaylistId, PlaylistSummary, SearchResults,
+    TrackId, TrackSummary, WinHttpTransport, YtmClient,
 };
 
-const MAX_SEARCH_THUMBNAILS: usize = 15;
+const MAX_THUMBS_PER_BATCH: usize = 15;
+const MAX_MEM_THUMBNAILS: usize = 60;
 
 /// Navigation items in the left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,15 +37,17 @@ pub enum NavSection {
     Search,
     Library,
     Playlists,
+    Queue,
 }
 
 impl NavSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::ListenNow,
         Self::Browse,
         Self::Search,
         Self::Library,
         Self::Playlists,
+        Self::Queue,
     ];
 
     fn label(self) -> &'static str {
@@ -51,8 +57,26 @@ impl NavSection {
             Self::Search => "Tìm kiếm",
             Self::Library => "Thư viện",
             Self::Playlists => "Playlist",
+            Self::Queue => "Hàng chờ",
         }
     }
+}
+
+/// Active tab inside the Library page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LibraryTab {
+    #[default]
+    Liked,
+    History,
+}
+
+/// Optional drill-down detail page overlaid in the main pane.
+#[derive(Debug, Clone)]
+enum DetailView {
+    None,
+    Album(AlbumDetail),
+    Artist(ArtistDetail),
+    Playlist(PlaylistDetail),
 }
 
 /// Initialization parameters passed from CLI/startup into the GUI.
@@ -69,11 +93,46 @@ pub struct UiInitConfig {
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectSection(NavSection),
+    CloseDetail,
+    RefreshCurrentPage,
+    SelectLibraryTab(LibraryTab),
     SearchInputChanged(String),
     SubmitSearch,
     SearchFinished(Result<SearchResults, String>),
-    ThumbnailLoaded { url: String, bytes: Option<Vec<u8>> },
-    PlayTrackAt(usize),
+    HomeLoaded(Result<HomeFeed, String>),
+    ExploreLoaded(Result<HomeFeed, String>),
+    LikedLoaded(Result<PlaylistDetail, String>),
+    HistoryLoaded(Result<Vec<TrackSummary>, String>),
+    PlaylistsLoaded(Result<Vec<PlaylistSummary>, String>),
+    OpenAlbum(AlbumId),
+    AlbumLoaded(Result<AlbumDetail, String>),
+    OpenArtist(ArtistId),
+    ArtistLoaded(Result<ArtistDetail, String>),
+    OpenPlaylist(PlaylistId),
+    PlaylistLoaded(Result<PlaylistDetail, String>),
+    StartRadio(TrackId),
+    RadioLoaded {
+        auto_append: bool,
+        result: Result<Vec<TrackSummary>, String>,
+    },
+    ToggleLikeCurrent,
+    LikeFinished {
+        track_id: String,
+        target: LikeStatus,
+        result: Result<(), String>,
+    },
+    ThumbnailLoaded {
+        url: String,
+        bytes: Option<Vec<u8>>,
+    },
+    PlayTrackList {
+        tracks: Vec<TrackSummary>,
+        start_index: usize,
+    },
+    EnqueueTrack(TrackSummary),
+    JumpQueueIndex(usize),
+    CycleRepeatMode,
+    ToggleAutoplay,
     TogglePause,
     NextTrack,
     PreviousTrack,
@@ -91,13 +150,24 @@ pub enum Message {
 
 struct YouRustApp {
     section: NavSection,
+    detail: DetailView,
+    library_tab: LibraryTab,
     theme_mode: ThemeMode,
     search_query: String,
     searching: bool,
+    loading_page: bool,
     search_results: Option<SearchResults>,
+    home_feed: Option<HomeFeed>,
+    explore_feed: Option<HomeFeed>,
+    liked_playlist: Option<PlaylistDetail>,
+    history_tracks: Option<Vec<TrackSummary>>,
+    library_playlists: Option<Vec<PlaylistSummary>>,
+    liked_track_ids: HashSet<String>,
     status_message: Option<String>,
     source: Arc<YtmClient<WinHttpTransport>>,
     session_store: Arc<SessionStore>,
+    data_dir: PathBuf,
+    active_temp_cookie: Option<TempCookieFile>,
     auth_status: SessionStatus,
     auth_busy: bool,
     manual_cookie_open: bool,
@@ -107,6 +177,12 @@ struct YouRustApp {
     player: Option<PlayerHandle>,
     event_rx: Arc<Mutex<Option<std::sync::mpsc::Receiver<PlayerEvent>>>>,
     playback_state: PlaybackState,
+    queue_tracks: Vec<TrackSummary>,
+    queue_index: Option<usize>,
+    repeat_mode: RepeatMode,
+    autoplay_enabled: bool,
+    autoplay_pending_seed: Option<String>,
+    current_track_id: Option<String>,
     current_title: String,
     current_artist: String,
     current_thumb_url: Option<String>,
@@ -119,14 +195,18 @@ struct YouRustApp {
 impl YouRustApp {
     fn new(init: UiInitConfig) -> (Self, Task<Message>) {
         let source = Arc::new(YtmClient::new(init.cache_dir));
-        let session_store = Arc::new(SessionStore::new(init.data_dir));
+        let session_store = Arc::new(SessionStore::new(&init.data_dir));
         let auth_status = session_store.status();
+
+        let (loaded_auth, temp_cookie, initial_cookie_path) =
+            load_auth_artifacts(&session_store, &init.data_dir);
+        source.set_auth_cookies(loaded_auth);
 
         let player_cfg = PlayerConfig {
             initial_volume: init.app_config.playback.volume,
             yt_dlp_path: init.yt_dlp_path,
             js_runtime: init.app_config.playback.js_runtime.clone(),
-            cookie_file: None,
+            cookie_file: initial_cookie_path,
             audio_device_null: false,
         };
 
@@ -146,13 +226,24 @@ impl YouRustApp {
 
         let mut app = Self {
             section: NavSection::Search,
+            detail: DetailView::None,
+            library_tab: LibraryTab::Liked,
             theme_mode: init.app_config.general.theme,
             search_query: String::new(),
             searching: false,
+            loading_page: false,
             search_results: None,
+            home_feed: None,
+            explore_feed: None,
+            liked_playlist: None,
+            history_tracks: None,
+            library_playlists: None,
+            liked_track_ids: HashSet::new(),
             status_message: init_status,
             source,
             session_store,
+            data_dir: init.data_dir,
+            active_temp_cookie: temp_cookie,
             auth_status,
             auth_busy: false,
             manual_cookie_open: false,
@@ -162,6 +253,12 @@ impl YouRustApp {
             player,
             event_rx: Arc::new(Mutex::new(rx)),
             playback_state: PlaybackState::Stopped,
+            queue_tracks: Vec::new(),
+            queue_index: None,
+            repeat_mode: RepeatMode::Off,
+            autoplay_enabled: true,
+            autoplay_pending_seed: None,
+            current_track_id: None,
             current_title: "Chưa phát bài nào".to_string(),
             current_artist: "YouRust".to_string(),
             current_thumb_url: None,
@@ -228,11 +325,191 @@ impl YouRustApp {
         )
     }
 
+    fn sync_auth_to_services(&mut self) {
+        let (loaded_auth, temp_cookie, cookie_path) =
+            load_auth_artifacts(&self.session_store, &self.data_dir);
+        self.source.set_auth_cookies(loaded_auth);
+        self.active_temp_cookie = temp_cookie;
+        if let Some(ref player) = self.player {
+            if let Err(err) = player.set_cookie_file(cookie_path) {
+                warn!("failed to sync cookie file to player: {err}");
+            }
+        }
+        // Clear cached personal views when account state changes.
+        self.home_feed = None;
+        self.liked_playlist = None;
+        self.history_tracks = None;
+        self.library_playlists = None;
+        self.liked_track_ids.clear();
+    }
+
+    fn schedule_thumbnails_from_tracks(&mut self, tracks: &[TrackSummary]) -> Task<Message> {
+        let mut urls = Vec::new();
+        for track in tracks.iter().take(MAX_THUMBS_PER_BATCH) {
+            if let Some(t) = select_thumbnail(&track.thumbnails, 120) {
+                urls.push(t.url.clone());
+            }
+        }
+        self.schedule_thumbnail_urls(urls)
+    }
+
+    fn schedule_thumbnail_urls(&mut self, urls: Vec<String>) -> Task<Message> {
+        if self.thumbnails.len() > MAX_MEM_THUMBNAILS {
+            let keep = self.current_thumb_url.clone();
+            self.thumbnails
+                .retain(|k, _| keep.as_deref() == Some(k.as_str()));
+        }
+
+        let mut tasks = Vec::new();
+        for url in urls.into_iter().take(MAX_THUMBS_PER_BATCH) {
+            if !self.thumbnails.contains_key(&url) && self.loading_thumbs.insert(url.clone()) {
+                let source = Arc::clone(&self.source);
+                let req_url = url.clone();
+                tasks.push(Task::perform(
+                    async move {
+                        let bytes = tokio::task::spawn_blocking(move || {
+                            source.fetch_cover_art(&req_url).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        (url, bytes)
+                    },
+                    |(url, bytes)| Message::ThumbnailLoaded { url, bytes },
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn load_section_if_needed(&mut self, force: bool) -> Task<Message> {
+        match self.section {
+            NavSection::ListenNow if force || self.home_feed.is_none() => {
+                self.loading_page = true;
+                self.status_message = Some("Đang tải Trang chủ...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_home()).await },
+                    Message::HomeLoaded,
+                )
+            }
+            NavSection::Browse if force || self.explore_feed.is_none() => {
+                self.loading_page = true;
+                self.status_message = Some("Đang tải Duyệt...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_explore()).await },
+                    Message::ExploreLoaded,
+                )
+            }
+            NavSection::Library => match self.library_tab {
+                LibraryTab::Liked if force || self.liked_playlist.is_none() => {
+                    if !self.auth_status.signed_in {
+                        self.status_message =
+                            Some("Hãy đăng nhập để xem Bài đã thích.".to_string());
+                        return Task::none();
+                    }
+                    self.loading_page = true;
+                    self.status_message = Some("Đang tải Bài đã thích...".to_string());
+                    let source = Arc::clone(&self.source);
+                    Task::perform(
+                        async move { spawn_blocking_source(move || source.get_liked_songs()).await },
+                        Message::LikedLoaded,
+                    )
+                }
+                LibraryTab::History if force || self.history_tracks.is_none() => {
+                    if !self.auth_status.signed_in {
+                        self.status_message =
+                            Some("Hãy đăng nhập để xem Lịch sử nghe.".to_string());
+                        return Task::none();
+                    }
+                    self.loading_page = true;
+                    self.status_message = Some("Đang tải Lịch sử nghe...".to_string());
+                    let source = Arc::clone(&self.source);
+                    Task::perform(
+                        async move { spawn_blocking_source(move || source.get_history()).await },
+                        Message::HistoryLoaded,
+                    )
+                }
+                _ => Task::none(),
+            },
+            NavSection::Playlists if force || self.library_playlists.is_none() => {
+                if !self.auth_status.signed_in {
+                    self.status_message = Some("Hãy đăng nhập để xem Playlist.".to_string());
+                    return Task::none();
+                }
+                self.loading_page = true;
+                self.status_message = Some("Đang tải Playlist...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_library_playlists()).await },
+                    Message::PlaylistsLoaded,
+                )
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn start_queue_playback(
+        &mut self,
+        tracks: Vec<TrackSummary>,
+        start_index: usize,
+    ) -> Task<Message> {
+        if tracks.is_empty() {
+            return Task::none();
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        let selected = &tracks[idx];
+        self.apply_current_track_meta(selected);
+
+        let queue_items: Vec<QueueItem> = tracks.iter().map(track_to_queue_item).collect();
+        self.queue_tracks = tracks;
+        self.queue_index = Some(idx);
+        self.autoplay_pending_seed = None;
+
+        if let Some(ref player) = self.player {
+            if let Err(err) = player.set_queue(queue_items, idx) {
+                self.status_message = Some(format!("Lỗi phát nhạc: {err}"));
+            }
+        } else {
+            self.status_message = Some("Bộ phát nhạc chưa sẵn sàng.".to_string());
+        }
+
+        if let Some(ref url) = self.current_thumb_url {
+            self.schedule_thumbnail_urls(vec![url.clone()])
+        } else {
+            Task::none()
+        }
+    }
+
+    fn apply_current_track_meta(&mut self, track: &TrackSummary) {
+        self.current_track_id = Some(track.id.0.clone());
+        self.current_title = track.title.clone();
+        self.current_artist = format_artists(track);
+        self.current_thumb_url = select_thumbnail(&track.thumbnails, 120).map(|t| t.url.clone());
+        self.position_secs = 0.0;
+        self.duration_secs = track.duration_secs.map(f64::from).unwrap_or(0.0);
+        self.seeking_pos = None;
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectSection(section) => {
                 self.section = section;
+                self.detail = DetailView::None;
+                self.load_section_if_needed(false)
+            }
+            Message::CloseDetail => {
+                self.detail = DetailView::None;
                 Task::none()
+            }
+            Message::RefreshCurrentPage => {
+                self.detail = DetailView::None;
+                self.load_section_if_needed(true)
+            }
+            Message::SelectLibraryTab(tab) => {
+                self.library_tab = tab;
+                self.load_section_if_needed(false)
             }
             Message::SearchInputChanged(val) => {
                 self.search_query = val;
@@ -243,18 +520,13 @@ impl YouRustApp {
                 if query.is_empty() || self.searching {
                     return Task::none();
                 }
+                self.section = NavSection::Search;
+                self.detail = DetailView::None;
                 self.searching = true;
                 self.status_message = Some(format!("Đang tìm \"{query}\"..."));
                 let source = Arc::clone(&self.source);
                 Task::perform(
-                    async move {
-                        let res = tokio::task::spawn_blocking(move || source.search(&query)).await;
-                        match res {
-                            Ok(Ok(results)) => Ok(results),
-                            Ok(Err(err)) => Err(err.to_string()),
-                            Err(err) => Err(format!("tác vụ tìm kiếm bị gián đoạn: {err}")),
-                        }
-                    },
+                    async move { spawn_blocking_source(move || source.search(&query)).await },
                     Message::SearchFinished,
                 )
             }
@@ -273,45 +545,307 @@ impl YouRustApp {
                             results.albums.len(),
                             results.artists.len()
                         ));
-                        // Drop old result handles from RAM while keeping the current track's cover.
-                        let keep_url = self.current_thumb_url.clone();
-                        self.thumbnails
-                            .retain(|k, _| keep_url.as_deref() == Some(k.as_str()));
-                        self.loading_thumbs.clear();
-
-                        let mut thumb_tasks = Vec::new();
-                        for track in results.tracks.iter().take(MAX_SEARCH_THUMBNAILS) {
-                            if let Some(thumb) = select_thumbnail(&track.thumbnails, 120) {
-                                let url = thumb.url.clone();
-                                if !self.thumbnails.contains_key(&url)
-                                    && self.loading_thumbs.insert(url.clone())
-                                {
-                                    let source = Arc::clone(&self.source);
-                                    let req_url = url.clone();
-                                    thumb_tasks.push(Task::perform(
-                                        async move {
-                                            let bytes = tokio::task::spawn_blocking(move || {
-                                                source.fetch_cover_art(&req_url).ok()
-                                            })
-                                            .await
-                                            .ok()
-                                            .flatten();
-                                            (url, bytes)
-                                        },
-                                        |(url, bytes)| Message::ThumbnailLoaded { url, bytes },
-                                    ));
-                                }
-                            }
-                        }
-
+                        let task = self.schedule_thumbnails_from_tracks(&results.tracks);
                         self.search_results = Some(results);
-                        Task::batch(thumb_tasks)
+                        task
                     }
                     Err(err) => {
                         self.status_message = Some(format!("Lỗi tìm kiếm: {err}"));
                         Task::none()
                     }
                 }
+            }
+            Message::HomeLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(feed) => {
+                        let urls = collect_feed_thumb_urls(&feed);
+                        self.status_message = Some(format!(
+                            "Trang chủ: {} mục{}",
+                            feed.sections.len(),
+                            if feed.from_cache { " (từ cache)" } else { "" }
+                        ));
+                        self.home_feed = Some(feed);
+                        self.schedule_thumbnail_urls(urls)
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải Trang chủ: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ExploreLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(feed) => {
+                        let urls = collect_feed_thumb_urls(&feed);
+                        self.status_message = Some(format!(
+                            "Duyệt: {} mục{}",
+                            feed.sections.len(),
+                            if feed.from_cache { " (từ cache)" } else { "" }
+                        ));
+                        self.explore_feed = Some(feed);
+                        self.schedule_thumbnail_urls(urls)
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải Duyệt: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::LikedLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(detail) => {
+                        for tr in &detail.tracks {
+                            self.liked_track_ids.insert(tr.id.0.clone());
+                        }
+                        self.status_message =
+                            Some(format!("Bài đã thích: {} bài", detail.tracks.len()));
+                        let task = self.schedule_thumbnails_from_tracks(&detail.tracks);
+                        self.liked_playlist = Some(detail);
+                        task
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải Bài đã thích: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::HistoryLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(tracks) => {
+                        self.status_message = Some(format!("Lịch sử: {} bài", tracks.len()));
+                        let task = self.schedule_thumbnails_from_tracks(&tracks);
+                        self.history_tracks = Some(tracks);
+                        task
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải Lịch sử: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::PlaylistsLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(playlists) => {
+                        let urls: Vec<String> = playlists
+                            .iter()
+                            .filter_map(|p| {
+                                select_thumbnail(&p.thumbnails, 120).map(|t| t.url.clone())
+                            })
+                            .collect();
+                        self.status_message =
+                            Some(format!("Thư viện: {} playlist", playlists.len()));
+                        self.library_playlists = Some(playlists);
+                        self.schedule_thumbnail_urls(urls)
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải Playlist: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenAlbum(id) => {
+                self.loading_page = true;
+                self.status_message = Some("Đang tải album...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_album(&id)).await },
+                    Message::AlbumLoaded,
+                )
+            }
+            Message::AlbumLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(album) => {
+                        self.status_message = Some(format!(
+                            "Album: {} ({} bài)",
+                            album.title,
+                            album.tracks.len()
+                        ));
+                        let task = self.schedule_thumbnails_from_tracks(&album.tracks);
+                        self.detail = DetailView::Album(album);
+                        task
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải album: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenArtist(id) => {
+                self.loading_page = true;
+                self.status_message = Some("Đang tải nghệ sĩ...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_artist(&id)).await },
+                    Message::ArtistLoaded,
+                )
+            }
+            Message::ArtistLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(artist) => {
+                        self.status_message = Some(format!("Nghệ sĩ: {}", artist.name));
+                        let task = self.schedule_thumbnails_from_tracks(&artist.top_tracks);
+                        self.detail = DetailView::Artist(artist);
+                        task
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải nghệ sĩ: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenPlaylist(id) => {
+                self.loading_page = true;
+                self.status_message = Some("Đang tải playlist...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_playlist(&id)).await },
+                    Message::PlaylistLoaded,
+                )
+            }
+            Message::PlaylistLoaded(res) => {
+                self.loading_page = false;
+                match res {
+                    Ok(pl) => {
+                        self.status_message =
+                            Some(format!("Playlist: {} ({} bài)", pl.title, pl.tracks.len()));
+                        let task = self.schedule_thumbnails_from_tracks(&pl.tracks);
+                        self.detail = DetailView::Playlist(pl);
+                        task
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải playlist: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::StartRadio(seed_id) => {
+                self.status_message = Some("Đang tạo Radio phát tiếp...".to_string());
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move { spawn_blocking_source(move || source.get_radio_queue(&seed_id)).await },
+                    |result| Message::RadioLoaded {
+                        auto_append: false,
+                        result,
+                    },
+                )
+            }
+            Message::RadioLoaded {
+                auto_append,
+                result,
+            } => {
+                self.autoplay_pending_seed = None;
+                match result {
+                    Ok(tracks) if !tracks.is_empty() => {
+                        if auto_append {
+                            let existing: HashSet<String> =
+                                self.queue_tracks.iter().map(|t| t.id.0.clone()).collect();
+                            let fresh: Vec<TrackSummary> = tracks
+                                .into_iter()
+                                .filter(|t| !existing.contains(&t.id.0))
+                                .collect();
+                            if fresh.is_empty() {
+                                return Task::none();
+                            }
+                            let next_idx = self.queue_tracks.len();
+                            for tr in &fresh {
+                                if let Some(ref player) = self.player {
+                                    let _ = player.enqueue(track_to_queue_item(tr));
+                                }
+                            }
+                            self.queue_tracks.extend(fresh);
+                            self.queue_index = Some(next_idx);
+                            if let Some(tr) = self.queue_tracks.get(next_idx).cloned() {
+                                self.apply_current_track_meta(&tr);
+                            }
+                            if let Some(ref player) = self.player {
+                                let _ = player.jump_to(next_idx);
+                            }
+                            self.status_message =
+                                Some("Tự phát bài gợi ý tiếp theo từ Radio.".to_string());
+                            let copy = self.queue_tracks[next_idx..].to_vec();
+                            self.schedule_thumbnails_from_tracks(&copy)
+                        } else {
+                            self.status_message =
+                                Some(format!("Radio: đã nạp {} bài hát.", tracks.len()));
+                            let thumb_task = self.schedule_thumbnails_from_tracks(&tracks);
+                            let play_task = self.start_queue_playback(tracks, 0);
+                            Task::batch([thumb_task, play_task])
+                        }
+                    }
+                    Ok(_) => {
+                        self.status_message = Some("Không có bài gợi ý Radio.".to_string());
+                        Task::none()
+                    }
+                    Err(err) => {
+                        self.status_message = Some(format!("Lỗi tải Radio: {err}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleLikeCurrent => {
+                let Some(ref track_id) = self.current_track_id else {
+                    return Task::none();
+                };
+                if !self.auth_status.signed_in {
+                    self.status_message =
+                        Some("Cần đăng nhập để Thích / Bỏ thích bài hát.".to_string());
+                    return Task::none();
+                }
+                let currently_liked = self.liked_track_ids.contains(track_id);
+                let target = if currently_liked {
+                    LikeStatus::Indifferent
+                } else {
+                    LikeStatus::Liked
+                };
+                let id_str = track_id.clone();
+                let source = Arc::clone(&self.source);
+                Task::perform(
+                    async move {
+                        let id = TrackId(id_str.clone());
+                        let result =
+                            spawn_blocking_source(move || source.set_like_status(&id, target))
+                                .await;
+                        (id_str, target, result)
+                    },
+                    |(track_id, target, result)| Message::LikeFinished {
+                        track_id,
+                        target,
+                        result,
+                    },
+                )
+            }
+            Message::LikeFinished {
+                track_id,
+                target,
+                result,
+            } => {
+                match result {
+                    Ok(()) => {
+                        match target {
+                            LikeStatus::Liked => {
+                                self.liked_track_ids.insert(track_id);
+                                self.status_message = Some("Đã thêm vào Bài đã thích.".to_string());
+                            }
+                            LikeStatus::Indifferent => {
+                                self.liked_track_ids.remove(&track_id);
+                                self.status_message = Some("Đã bỏ thích bài hát.".to_string());
+                            }
+                        }
+                        self.liked_playlist = None;
+                    }
+                    Err(err) => {
+                        self.status_message =
+                            Some(format!("Không cập nhật được trạng thái thích: {err}"));
+                    }
+                }
+                Task::none()
             }
             Message::ThumbnailLoaded { url, bytes } => {
                 self.loading_thumbs.remove(&url);
@@ -320,32 +854,48 @@ impl YouRustApp {
                 }
                 Task::none()
             }
-            Message::PlayTrackAt(idx) => {
-                let Some(ref results) = self.search_results else {
-                    return Task::none();
-                };
-                if idx >= results.tracks.len() {
-                    return Task::none();
-                }
-
-                let selected = &results.tracks[idx];
-                self.current_title = selected.title.clone();
-                self.current_artist = format_artists(selected);
-                self.current_thumb_url =
-                    select_thumbnail(&selected.thumbnails, 120).map(|t| t.url.clone());
-                self.position_secs = 0.0;
-                self.duration_secs = selected.duration_secs.map(f64::from).unwrap_or(0.0);
-                self.seeking_pos = None;
-
-                let queue_items: Vec<QueueItem> =
-                    results.tracks.iter().map(track_to_queue_item).collect();
+            Message::PlayTrackList {
+                tracks,
+                start_index,
+            } => self.start_queue_playback(tracks, start_index),
+            Message::EnqueueTrack(track) => {
+                let title = track.title.clone();
+                let thumb_task = self.schedule_thumbnails_from_tracks(std::slice::from_ref(&track));
                 if let Some(ref player) = self.player {
-                    if let Err(err) = player.set_queue(queue_items, idx) {
-                        self.status_message = Some(format!("Lỗi phát nhạc: {err}"));
+                    if let Err(err) = player.enqueue(track_to_queue_item(&track)) {
+                        self.status_message = Some(format!("Không thêm được vào hàng chờ: {err}"));
+                    } else {
+                        self.queue_tracks.push(track);
+                        self.status_message = Some(format!("Đã thêm \"{title}\" vào hàng chờ."));
                     }
-                } else {
-                    self.status_message = Some("Bộ phát nhạc chưa sẵn sàng.".to_string());
                 }
+                thumb_task
+            }
+            Message::JumpQueueIndex(idx) => {
+                if let Some(tr) = self.queue_tracks.get(idx).cloned() {
+                    self.apply_current_track_meta(&tr);
+                    self.queue_index = Some(idx);
+                    if let Some(ref player) = self.player {
+                        if let Err(err) = player.jump_to(idx) {
+                            warn!("jump_to failed: {err}");
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CycleRepeatMode => {
+                self.repeat_mode = match self.repeat_mode {
+                    RepeatMode::Off => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::Off,
+                };
+                if let Some(ref player) = self.player {
+                    let _ = player.set_repeat(self.repeat_mode);
+                }
+                Task::none()
+            }
+            Message::ToggleAutoplay => {
+                self.autoplay_enabled = !self.autoplay_enabled;
                 Task::none()
             }
             Message::TogglePause => {
@@ -396,10 +946,7 @@ impl YouRustApp {
                 }
                 Task::none()
             }
-            Message::PlayerEventReceived(ev) => {
-                self.handle_player_event(ev);
-                Task::none()
-            }
+            Message::PlayerEventReceived(ev) => self.handle_player_event(ev),
             Message::StartWebViewLogin => {
                 if self.auth_busy {
                     return Task::none();
@@ -424,6 +971,7 @@ impl YouRustApp {
                             signed_in: true,
                             backend: Some(backend),
                         };
+                        self.sync_auth_to_services();
                         self.status_message = Some(format!(
                             "Đã đăng nhập và lưu cookie an toàn ({}).",
                             backend.label()
@@ -452,7 +1000,6 @@ impl YouRustApp {
                     let netscape = format_netscape_cookie_file(&cookies);
                     self.session_store.save_netscape_cookies(&netscape)
                 });
-                // Clear pasted secrets from UI memory immediately.
                 self.manual_cookie_input.clear();
                 match res {
                     Ok(backend) => {
@@ -461,6 +1008,7 @@ impl YouRustApp {
                             signed_in: true,
                             backend: Some(backend),
                         };
+                        self.sync_auth_to_services();
                         self.status_message = Some(format!(
                             "Đã lưu cookie thủ công an toàn ({}).",
                             backend.label()
@@ -478,6 +1026,7 @@ impl YouRustApp {
                         self.auth_status = SessionStatus::default();
                         self.manual_cookie_input.clear();
                         self.manual_cookie_open = false;
+                        self.sync_auth_to_services();
                         self.status_message =
                             Some("Đã đăng xuất và xóa sạch cookie khỏi máy.".to_string());
                     }
@@ -490,7 +1039,7 @@ impl YouRustApp {
         }
     }
 
-    fn handle_player_event(&mut self, ev: PlayerEvent) {
+    fn handle_player_event(&mut self, ev: PlayerEvent) -> Task<Message> {
         match ev {
             PlayerEvent::StateChanged(state) => {
                 self.playback_state = state;
@@ -499,21 +1048,22 @@ impl YouRustApp {
                 item,
                 duration_secs,
             } => {
+                if let Some(ref id) = item.id {
+                    self.current_track_id = Some(id.clone());
+                    if let Some(found) = self.queue_tracks.iter().find(|t| &t.id.0 == id).cloned() {
+                        self.apply_current_track_meta(&found);
+                    } else if let Some(ref results) = self.search_results {
+                        if let Some(found) = results.tracks.iter().find(|t| &t.id.0 == id).cloned()
+                        {
+                            self.apply_current_track_meta(&found);
+                        }
+                    }
+                }
                 if let Some(title) = item.title {
                     self.current_title = title;
                 }
                 if let Some(dur) = duration_secs {
                     self.duration_secs = dur;
-                }
-                if let Some(ref id) = item.id {
-                    if let Some(ref results) = self.search_results {
-                        if let Some(found) = results.tracks.iter().find(|t| &t.id.0 == id) {
-                            self.current_title = found.title.clone();
-                            self.current_artist = format_artists(found);
-                            self.current_thumb_url =
-                                select_thumbnail(&found.thumbnails, 120).map(|t| t.url.clone());
-                        }
-                    }
                 }
                 self.position_secs = 0.0;
                 self.seeking_pos = None;
@@ -532,17 +1082,50 @@ impl YouRustApp {
             PlayerEvent::VolumeChanged(v) => {
                 self.volume = v;
             }
-            PlayerEvent::TrackEnded { reason, .. } => {
+            PlayerEvent::QueueChanged { current_index, .. } => {
+                self.queue_index = current_index;
+            }
+            PlayerEvent::TrackEnded { item, reason } => {
                 debug!("track ended: {reason:?}");
                 if reason == EndReason::Error {
                     self.status_message = Some("Không phát được bài hát hiện tại.".to_string());
+                } else if reason == EndReason::Eof
+                    && self.autoplay_enabled
+                    && self.repeat_mode == RepeatMode::Off
+                {
+                    let at_end = match (self.queue_index, self.queue_tracks.len()) {
+                        (Some(idx), len) => idx + 1 >= len,
+                        (None, _) => true,
+                    };
+                    if at_end {
+                        if let Some(seed) = item
+                            .and_then(|i| i.id)
+                            .or_else(|| self.current_track_id.clone())
+                        {
+                            if self.autoplay_pending_seed.as_deref() != Some(seed.as_str()) {
+                                self.autoplay_pending_seed = Some(seed.clone());
+                                let source = Arc::clone(&self.source);
+                                return Task::perform(
+                                    async move {
+                                        let id = TrackId(seed);
+                                        spawn_blocking_source(move || source.get_radio_queue(&id))
+                                            .await
+                                    },
+                                    |result| Message::RadioLoaded {
+                                        auto_append: true,
+                                        result,
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
             PlayerEvent::Error(msg) => {
                 self.status_message = Some(format!("Lỗi phát: {msg}"));
             }
-            PlayerEvent::QueueChanged { .. } => {}
         }
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -561,11 +1144,16 @@ impl YouRustApp {
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let mut items = column![text("YouRust").size(22), Space::with_height(14),].spacing(6);
+        let mut items = column![text("YouRust").size(22), Space::with_height(14)].spacing(6);
 
         for section in NavSection::ALL {
-            let active = self.section == section;
-            let btn = button(text(section.label()).size(15))
+            let active = self.section == section && matches!(self.detail, DetailView::None);
+            let label = if section == NavSection::Queue && !self.queue_tracks.is_empty() {
+                format!("{} ({})", section.label(), self.queue_tracks.len())
+            } else {
+                section.label().to_string()
+            };
+            let btn = button(text(label).size(15))
                 .width(Length::Fill)
                 .padding([9, 12])
                 .style(move |theme, status| nav_button_style(theme, status, active))
@@ -631,24 +1219,18 @@ impl YouRustApp {
     }
 
     fn view_main_content(&self) -> Element<'_, Message> {
-        let body: Element<'_, Message> = match self.section {
-            NavSection::Search => self.view_search_page(),
-            NavSection::ListenNow => self.view_placeholder(
-                "Nghe ngay",
-                "Trang chủ và đề xuất cá nhân sẽ được triển khai ở nhiệm vụ T6.",
-            ),
-            NavSection::Browse => self.view_placeholder(
-                "Duyệt",
-                "Khám phá bảng xếp hạng và thể loại sẽ được triển khai ở nhiệm vụ T6.",
-            ),
-            NavSection::Library => self.view_placeholder(
-                "Thư viện",
-                "Thư viện bài đã thích và lịch sử nghe (cần đăng nhập T5) sẽ triển khai ở T6.",
-            ),
-            NavSection::Playlists => self.view_placeholder(
-                "Playlist",
-                "Danh sách phát cá nhân (cần đăng nhập T5) sẽ triển khai ở T6.",
-            ),
+        let body: Element<'_, Message> = match self.detail {
+            DetailView::Album(ref album) => self.view_album_detail(album),
+            DetailView::Artist(ref artist) => self.view_artist_detail(artist),
+            DetailView::Playlist(ref pl) => self.view_playlist_detail(pl),
+            DetailView::None => match self.section {
+                NavSection::Search => self.view_search_page(),
+                NavSection::ListenNow => self.view_feed_page("Nghe ngay", self.home_feed.as_ref()),
+                NavSection::Browse => self.view_feed_page("Duyệt", self.explore_feed.as_ref()),
+                NavSection::Library => self.view_library_page(),
+                NavSection::Playlists => self.view_playlists_page(),
+                NavSection::Queue => self.view_queue_page(),
+            },
         };
 
         let content: Element<'_, Message> = if self.manual_cookie_open {
@@ -705,15 +1287,6 @@ impl YouRustApp {
         .into()
     }
 
-    fn view_placeholder<'a>(&self, title: &'a str, subtitle: &'a str) -> Element<'a, Message> {
-        column![
-            text(title).size(26),
-            Space::with_height(10),
-            text(subtitle).size(14),
-        ]
-        .into()
-    }
-
     fn view_search_page(&self) -> Element<'_, Message> {
         let search_input = text_input("Tìm bài hát, ca sĩ, album...", &self.search_query)
             .on_input(Message::SearchInputChanged)
@@ -742,43 +1315,475 @@ impl YouRustApp {
         }
 
         if let Some(ref results) = self.search_results {
-            let mut list = column![].spacing(6);
-            for (idx, track) in results.tracks.iter().enumerate() {
-                let thumb_el = self.view_track_thumb(track, 48.0);
-                let artist_line = format_artists(track);
-                let dur_text = track
-                    .duration_secs
-                    .map(|s| format_mm_ss(f64::from(s)))
-                    .unwrap_or_else(|| "--:--".to_string());
+            let mut list = column![].spacing(10);
 
-                let info_col = column![
-                    text(track.title.as_str()).size(15),
-                    text(artist_line).size(12),
-                ]
-                .spacing(3)
-                .width(Length::Fill);
+            if !results.tracks.is_empty() {
+                list = list.push(text("Bài hát").size(17));
+                list = list.push(self.view_track_list(&results.tracks));
+            }
 
-                let row_content = row![thumb_el, info_col, text(dur_text).size(13)]
-                    .spacing(12)
+            if !results.albums.is_empty() {
+                list = list.push(text("Album").size(17));
+                list = list.push(self.view_album_list(&results.albums));
+            }
+
+            if !results.artists.is_empty() {
+                list = list.push(text("Nghệ sĩ").size(17));
+                for artist in &results.artists {
+                    let sub = artist.subscribers.as_deref().unwrap_or("");
+                    let row_ui = row![
+                        text(artist.name.as_str()).size(15).width(Length::Fill),
+                        text(sub).size(12),
+                    ]
                     .align_y(Alignment::Center);
-
-                let item_btn = button(row_content)
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .style(track_row_style)
-                    .on_press(Message::PlayTrackAt(idx));
-                list = list.push(item_btn);
+                    list = list.push(
+                        button(row_ui)
+                            .width(Length::Fill)
+                            .padding([8, 12])
+                            .style(track_row_style)
+                            .on_press(Message::OpenArtist(artist.id.clone())),
+                    );
+                }
             }
 
             content = content.push(scrollable(list).width(Length::Fill).height(Length::Fill));
         } else {
-            content = content.push(
-                text("Nhập tên bài hát hoặc ca sĩ rồi nhấn Enter để tìm kiếm và bấm vào kết quả để phát.")
-                    .size(14),
-            );
+            content =
+                content.push(text("Nhập tên bài hát, ca sĩ hoặc album rồi nhấn Enter.").size(14));
         }
 
         content.into()
+    }
+
+    fn view_feed_page<'a>(
+        &'a self,
+        title: &'a str,
+        feed: Option<&'a HomeFeed>,
+    ) -> Element<'a, Message> {
+        let header = row![
+            text(title).size(26).width(Length::Fill),
+            button(
+                text(if self.loading_page {
+                    "Đang tải..."
+                } else {
+                    "Làm mới"
+                })
+                .size(13)
+            )
+            .padding([7, 14])
+            .on_press(Message::RefreshCurrentPage),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut content = column![header].spacing(14);
+        if let Some(ref msg) = self.status_message {
+            content = content.push(text(msg.as_str()).size(13));
+        }
+
+        if let Some(feed) = feed {
+            if feed.sections.is_empty() {
+                content = content.push(text("Chưa có mục nào để hiển thị.").size(14));
+            } else {
+                let mut list = column![].spacing(16);
+                for sec in &feed.sections {
+                    list = list.push(text(sec.title.as_str()).size(18));
+                    if !sec.tracks.is_empty() {
+                        list = list.push(self.view_track_list(&sec.tracks));
+                    }
+                    if !sec.albums.is_empty() {
+                        list = list.push(self.view_album_list(&sec.albums));
+                    }
+                    if !sec.playlists.is_empty() {
+                        list = list.push(self.view_playlist_list(&sec.playlists));
+                    }
+                }
+                content = content.push(scrollable(list).width(Length::Fill).height(Length::Fill));
+            }
+        } else if !self.loading_page {
+            content = content.push(text("Đang chờ dữ liệu...").size(14));
+        }
+
+        content.into()
+    }
+
+    fn view_library_page(&self) -> Element<'_, Message> {
+        let liked_active = self.library_tab == LibraryTab::Liked;
+        let hist_active = self.library_tab == LibraryTab::History;
+
+        let header = row![
+            text("Thư viện").size(26).width(Length::Fill),
+            button(text("Bài đã thích").size(13))
+                .padding([7, 14])
+                .style(move |t, s| nav_button_style(t, s, liked_active))
+                .on_press(Message::SelectLibraryTab(LibraryTab::Liked)),
+            button(text("Lịch sử nghe").size(13))
+                .padding([7, 14])
+                .style(move |t, s| nav_button_style(t, s, hist_active))
+                .on_press(Message::SelectLibraryTab(LibraryTab::History)),
+            button(text("Làm mới").size(13))
+                .padding([7, 14])
+                .on_press(Message::RefreshCurrentPage),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut content = column![header].spacing(14);
+        if let Some(ref msg) = self.status_message {
+            content = content.push(text(msg.as_str()).size(13));
+        }
+
+        if !self.auth_status.signed_in {
+            content = content.push(
+                text("Hãy đăng nhập tài khoản ở góc dưới sidebar để xem Bài đã thích và Lịch sử nghe.")
+                    .size(14),
+            );
+            return content.into();
+        }
+
+        let tracks_opt = match self.library_tab {
+            LibraryTab::Liked => self.liked_playlist.as_ref().map(|p| &p.tracks),
+            LibraryTab::History => self.history_tracks.as_ref(),
+        };
+
+        if let Some(tracks) = tracks_opt {
+            if tracks.is_empty() {
+                content = content.push(text("Danh sách trống.").size(14));
+            } else {
+                content = content.push(
+                    scrollable(self.view_track_list(tracks))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                );
+            }
+        }
+
+        content.into()
+    }
+
+    fn view_playlists_page(&self) -> Element<'_, Message> {
+        let header = row![
+            text("Playlist").size(26).width(Length::Fill),
+            button(text("Làm mới").size(13))
+                .padding([7, 14])
+                .on_press(Message::RefreshCurrentPage),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut content = column![header].spacing(14);
+        if let Some(ref msg) = self.status_message {
+            content = content.push(text(msg.as_str()).size(13));
+        }
+
+        if !self.auth_status.signed_in {
+            content = content.push(
+                text("Hãy đăng nhập tài khoản ở góc dưới sidebar để xem Playlist cá nhân.")
+                    .size(14),
+            );
+            return content.into();
+        }
+
+        if let Some(ref playlists) = self.library_playlists {
+            if playlists.is_empty() {
+                content = content.push(text("Chưa tìm thấy playlist nào.").size(14));
+            } else {
+                content = content.push(
+                    scrollable(self.view_playlist_list(playlists))
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                );
+            }
+        }
+
+        content.into()
+    }
+
+    fn view_queue_page(&self) -> Element<'_, Message> {
+        let repeat_label = match self.repeat_mode {
+            RepeatMode::Off => "Lặp: Tắt",
+            RepeatMode::All => "Lặp: Tất cả",
+            RepeatMode::One => "Lặp: 1 bài",
+        };
+        let autoplay_label = if self.autoplay_enabled {
+            "Tự phát tiếp: Bật"
+        } else {
+            "Tự phát tiếp: Tắt"
+        };
+
+        let header = row![
+            text("Hàng chờ").size(26).width(Length::Fill),
+            button(text(repeat_label).size(13))
+                .padding([7, 12])
+                .on_press(Message::CycleRepeatMode),
+            button(text(autoplay_label).size(13))
+                .padding([7, 12])
+                .on_press(Message::ToggleAutoplay),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut content = column![header].spacing(14);
+        if self.queue_tracks.is_empty() {
+            content =
+                content.push(text("Hàng chờ đang trống. Chọn bài hát để bắt đầu phát.").size(14));
+            return content.into();
+        }
+
+        let mut list = column![].spacing(6);
+        for (idx, tr) in self.queue_tracks.iter().enumerate() {
+            let active = self.queue_index == Some(idx);
+            let prefix = if active { "▶ " } else { "" };
+            let title = format!("{prefix}{}", tr.title);
+            let dur = tr
+                .duration_secs
+                .map(|s| format_mm_ss(f64::from(s)))
+                .unwrap_or_else(|| "--:--".to_string());
+            let row_ui = row![
+                column![text(title).size(14), text(format_artists(tr)).size(12)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                text(dur).size(12),
+            ]
+            .align_y(Alignment::Center);
+
+            list = list.push(
+                button(row_ui)
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(move |t, s| nav_button_style(t, s, active))
+                    .on_press(Message::JumpQueueIndex(idx)),
+            );
+        }
+
+        content = content.push(scrollable(list).width(Length::Fill).height(Length::Fill));
+        content.into()
+    }
+
+    fn view_album_detail<'a>(&'a self, album: &'a AlbumDetail) -> Element<'a, Message> {
+        let artists_line = if album.artists.is_empty() {
+            "Nghệ sĩ chưa rõ".to_string()
+        } else {
+            album.artists.join(", ")
+        };
+        let year_note = album
+            .year
+            .as_deref()
+            .map(|y| format!(" • {y}"))
+            .unwrap_or_default();
+
+        let header = row![
+            button(text("← Quay lại").size(13))
+                .padding([7, 12])
+                .on_press(Message::CloseDetail),
+            column![
+                text(album.title.as_str()).size(22),
+                text(format!("{artists_line}{year_note}")).size(13),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(text("Phát album").size(13))
+                .padding([8, 14])
+                .on_press(Message::PlayTrackList {
+                    tracks: album.tracks.clone(),
+                    start_index: 0,
+                }),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        column![
+            header,
+            scrollable(self.view_track_list(&album.tracks))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_artist_detail<'a>(&'a self, artist: &'a ArtistDetail) -> Element<'a, Message> {
+        let sub_note = artist.subscribers.as_deref().unwrap_or("");
+        let header = row![
+            button(text("← Quay lại").size(13))
+                .padding([7, 12])
+                .on_press(Message::CloseDetail),
+            column![text(artist.name.as_str()).size(22), text(sub_note).size(13),]
+                .spacing(2)
+                .width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let mut list = column![].spacing(12);
+        if !artist.top_tracks.is_empty() {
+            list = list.push(text("Bài hát nổi bật").size(17));
+            list = list.push(self.view_track_list(&artist.top_tracks));
+        }
+        if !artist.albums.is_empty() {
+            list = list.push(text("Album & Đĩa đơn").size(17));
+            list = list.push(self.view_album_list(&artist.albums));
+        }
+
+        column![
+            header,
+            scrollable(list).width(Length::Fill).height(Length::Fill),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_playlist_detail<'a>(&'a self, pl: &'a PlaylistDetail) -> Element<'a, Message> {
+        let sub = pl.subtitle.as_deref().unwrap_or("");
+        let header = row![
+            button(text("← Quay lại").size(13))
+                .padding([7, 12])
+                .on_press(Message::CloseDetail),
+            column![text(pl.title.as_str()).size(22), text(sub).size(13)]
+                .spacing(2)
+                .width(Length::Fill),
+            button(text("Phát tất cả").size(13))
+                .padding([8, 14])
+                .on_press(Message::PlayTrackList {
+                    tracks: pl.tracks.clone(),
+                    start_index: 0,
+                }),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        column![
+            header,
+            scrollable(self.view_track_list(&pl.tracks))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_track_list<'a>(&'a self, tracks: &'a [TrackSummary]) -> Element<'a, Message> {
+        let mut list = column![].spacing(6);
+        for (idx, track) in tracks.iter().enumerate() {
+            let thumb_el = self.view_track_thumb(track, 44.0);
+            let artist_line = format_artists(track);
+            let dur_text = track
+                .duration_secs
+                .map(|s| format_mm_ss(f64::from(s)))
+                .unwrap_or_else(|| "--:--".to_string());
+
+            let info_col = column![
+                text(track.title.as_str()).size(14),
+                text(artist_line).size(12),
+            ]
+            .spacing(2)
+            .width(Length::Fill);
+
+            let play_row = row![thumb_el, info_col, text(dur_text).size(12)]
+                .spacing(12)
+                .align_y(Alignment::Center);
+
+            let play_btn = button(play_row)
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(track_row_style)
+                .on_press(Message::PlayTrackList {
+                    tracks: tracks.to_vec(),
+                    start_index: idx,
+                });
+
+            let mut actions = row![play_btn].spacing(6).align_y(Alignment::Center);
+
+            if let Some(first_artist) = track.artist_refs.iter().find_map(|a| a.id.clone()) {
+                actions = actions.push(
+                    button(text("Ca sĩ").size(11))
+                        .padding([6, 8])
+                        .on_press(Message::OpenArtist(first_artist)),
+                );
+            }
+            if let Some(album_id) = track.album.as_ref().and_then(|a| a.id.clone()) {
+                actions = actions.push(
+                    button(text("Album").size(11))
+                        .padding([6, 8])
+                        .on_press(Message::OpenAlbum(album_id)),
+                );
+            }
+            actions = actions
+                .push(
+                    button(text("+ Chờ").size(11))
+                        .padding([6, 8])
+                        .on_press(Message::EnqueueTrack(track.clone())),
+                )
+                .push(
+                    button(text("Radio").size(11))
+                        .padding([6, 8])
+                        .on_press(Message::StartRadio(track.id.clone())),
+                );
+
+            list = list.push(actions);
+        }
+        list.into()
+    }
+
+    fn view_album_list<'a>(&'a self, albums: &'a [AlbumSummary]) -> Element<'a, Message> {
+        let mut list = column![].spacing(6);
+        for alb in albums {
+            let sub = if alb.artists.is_empty() {
+                alb.year.as_deref().unwrap_or("").to_string()
+            } else {
+                let artists = alb.artists.join(", ");
+                match alb.year.as_deref() {
+                    Some(y) => format!("{artists} • {y}"),
+                    None => artists,
+                }
+            };
+            let row_ui = row![
+                text(alb.title.as_str()).size(14).width(Length::Fill),
+                text(sub).size(12),
+            ]
+            .align_y(Alignment::Center);
+            list = list.push(
+                button(row_ui)
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(track_row_style)
+                    .on_press(Message::OpenAlbum(alb.id.clone())),
+            );
+        }
+        list.into()
+    }
+
+    fn view_playlist_list<'a>(&'a self, playlists: &'a [PlaylistSummary]) -> Element<'a, Message> {
+        let mut list = column![].spacing(6);
+        for pl in playlists {
+            let sub = pl.subtitle.as_deref().unwrap_or("");
+            let thumb_el: Element<'_, Message> =
+                if let Some(t) = select_thumbnail(&pl.thumbnails, 120) {
+                    if let Some(handle) = self.thumbnails.get(&t.url) {
+                        image(handle.clone()).width(42.0).height(42.0).into()
+                    } else {
+                        thumb_placeholder(42.0)
+                    }
+                } else {
+                    thumb_placeholder(42.0)
+                };
+
+            let row_ui = row![
+                thumb_el,
+                column![text(pl.title.as_str()).size(14), text(sub).size(12)]
+                    .spacing(2)
+                    .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+
+            list = list.push(
+                button(row_ui)
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(track_row_style)
+                    .on_press(Message::OpenPlaylist(pl.id.clone())),
+            );
+        }
+        list.into()
     }
 
     fn view_track_thumb(&self, track: &TrackSummary, size: f32) -> Element<'_, Message> {
@@ -787,13 +1792,7 @@ impl YouRustApp {
                 return image(handle.clone()).width(size).height(size).into();
             }
         }
-        container(text("♪").size(16))
-            .width(size)
-            .height(size)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(thumb_placeholder_style)
-            .into()
+        thumb_placeholder(size)
     }
 
     fn view_player_bar(&self) -> Element<'_, Message> {
@@ -801,22 +1800,10 @@ impl YouRustApp {
             if let Some(handle) = self.thumbnails.get(url) {
                 image(handle.clone()).width(52.0).height(52.0).into()
             } else {
-                container(text("♪").size(18))
-                    .width(52.0)
-                    .height(52.0)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(thumb_placeholder_style)
-                    .into()
+                thumb_placeholder(52.0)
             }
         } else {
-            container(text("♪").size(18))
-                .width(52.0)
-                .height(52.0)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(thumb_placeholder_style)
-                .into()
+            thumb_placeholder(52.0)
         };
 
         let meta_col = column![
@@ -824,10 +1811,25 @@ impl YouRustApp {
             text(self.current_artist.as_str()).size(12),
         ]
         .spacing(2)
-        .width(240);
+        .width(220);
 
-        let left = row![thumb_el, meta_col]
-            .spacing(12)
+        let is_liked = self
+            .current_track_id
+            .as_ref()
+            .is_some_and(|id| self.liked_track_ids.contains(id));
+        let like_label = if is_liked { "♥" } else { "♡" };
+        let mut like_btn = button(text(like_label).size(15)).padding([6, 10]);
+        if self.current_track_id.is_some() {
+            like_btn = like_btn.on_press(Message::ToggleLikeCurrent);
+        }
+
+        let mut radio_btn = button(text("Radio").size(12)).padding([6, 10]);
+        if let Some(ref id) = self.current_track_id {
+            radio_btn = radio_btn.on_press(Message::StartRadio(TrackId(id.clone())));
+        }
+
+        let left = row![thumb_el, meta_col, like_btn, radio_btn]
+            .spacing(10)
             .align_y(Alignment::Center);
 
         let play_label = match self.playback_state {
@@ -875,14 +1877,14 @@ impl YouRustApp {
             .width(Length::Fill);
 
         let volume_row = row![
-            text(format!("Âm lượng {}%", self.volume)).size(12),
-            slider(0..=100, self.volume, Message::VolumeChanged).width(100),
+            text(format!("{}%", self.volume)).size(12),
+            slider(0..=100, self.volume, Message::VolumeChanged).width(95),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         let bar = row![left, center, volume_row]
-            .spacing(20)
+            .spacing(16)
             .align_y(Alignment::Center);
 
         container(bar)
@@ -892,6 +1894,64 @@ impl YouRustApp {
             .style(player_bar_style)
             .into()
     }
+}
+
+fn load_auth_artifacts(
+    store: &SessionStore,
+    data_dir: &std::path::Path,
+) -> (Option<AuthCookies>, Option<TempCookieFile>, Option<PathBuf>) {
+    let Ok(Some((netscape, _backend))) = store.load_netscape_cookies() else {
+        return (None, None, None);
+    };
+    let auth = AuthCookies::from_netscape_text(&netscape);
+    let temp = TempCookieFile::create(data_dir, &netscape).ok();
+    let path = temp.as_ref().map(|t| t.path().to_path_buf());
+    (auth, temp, path)
+}
+
+async fn spawn_blocking_source<F, T, E>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(format!("tác vụ nền bị gián đoạn: {err}")),
+    }
+}
+
+fn collect_feed_thumb_urls(feed: &HomeFeed) -> Vec<String> {
+    let mut urls = Vec::new();
+    for sec in &feed.sections {
+        for tr in &sec.tracks {
+            if let Some(t) = select_thumbnail(&tr.thumbnails, 120) {
+                urls.push(t.url.clone());
+            }
+        }
+        for alb in &sec.albums {
+            if let Some(t) = select_thumbnail(&alb.thumbnails, 120) {
+                urls.push(t.url.clone());
+            }
+        }
+        for pl in &sec.playlists {
+            if let Some(t) = select_thumbnail(&pl.thumbnails, 120) {
+                urls.push(t.url.clone());
+            }
+        }
+    }
+    urls
+}
+
+fn thumb_placeholder<'a>(size: f32) -> Element<'a, Message> {
+    container(text("♪").size(16))
+        .width(size)
+        .height(size)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(thumb_placeholder_style)
+        .into()
 }
 
 #[cfg(windows)]

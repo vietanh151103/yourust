@@ -1,0 +1,196 @@
+//! Authenticated YouTube Music cookie parsing and `SAPISIDHASH` header generation.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Authenticated cookie header and SAPISID secret used for InnerTube requests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthCookies {
+    cookie_header: String,
+    sapisid: Option<String>,
+}
+
+impl fmt::Debug for AuthCookies {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCookies")
+            .field("cookie_header", &"<redacted>")
+            .field("has_sapisid", &self.sapisid.is_some())
+            .finish()
+    }
+}
+
+impl AuthCookies {
+    /// Extracts YouTube/Google cookies from a Netscape `cookies.txt` payload.
+    pub fn from_netscape_text(netscape: &str) -> Option<Self> {
+        let mut by_name: HashMap<String, String> = HashMap::new();
+
+        for line in netscape.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() != 7 {
+                continue;
+            }
+            let domain = parts[0].trim().trim_start_matches('.').to_ascii_lowercase();
+            let is_yt_or_google = domain == "youtube.com"
+                || domain.ends_with(".youtube.com")
+                || domain == "google.com"
+                || domain.ends_with(".google.com");
+            if !is_yt_or_google {
+                continue;
+            }
+            let name = parts[5].trim();
+            let value = parts[6].trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            // Prefer youtube.com entries when both youtube.com and google.com share a cookie name.
+            if domain == "youtube.com" || !by_name.contains_key(name) {
+                by_name.insert(name.to_string(), value.to_string());
+            }
+        }
+
+        if by_name.is_empty() {
+            return None;
+        }
+
+        let sapisid = by_name
+            .get("SAPISID")
+            .or_else(|| by_name.get("__Secure-3PAPISID"))
+            .or_else(|| by_name.get("__Secure-1PAPISID"))
+            .cloned();
+
+        let mut pairs: Vec<String> = by_name
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        pairs.sort();
+
+        Some(Self {
+            cookie_header: pairs.join("; "),
+            sapisid,
+        })
+    }
+
+    /// Returns the HTTP `Cookie` header value.
+    pub fn cookie_header(&self) -> &str {
+        &self.cookie_header
+    }
+
+    /// Computes `SAPISIDHASH <timestamp>_<sha1>` authorization header for `origin`.
+    pub fn sapisidhash_header(&self, origin: &str, unix_secs: u64) -> Option<String> {
+        let sid = self.sapisid.as_deref()?;
+        let input = format!("{unix_secs} {sid} {origin}");
+        let digest = sha1_hex(input.as_bytes());
+        Some(format!("SAPISIDHASH {unix_secs}_{digest}"))
+    }
+
+    /// Computes `SAPISIDHASH` using the current system timestamp.
+    pub fn current_sapisidhash(&self, origin: &str) -> Option<String> {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.sapisidhash_header(origin, ts)
+    }
+}
+
+/// Pure-Rust SHA-1 digest (RFC 3174) encoded as lowercase hex for `SAPISIDHASH`.
+pub fn sha1_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (chunks, _) = msg.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 80];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *word = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let mut a = h0;
+        let mut b = h1;
+        let mut c = h2;
+        let mut d = h3;
+        let mut e = h4;
+
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08x}{h1:08x}{h2:08x}{h3:08x}{h4:08x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha1_matches_rfc_test_vector() {
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    }
+
+    #[test]
+    fn parses_netscape_cookies_computes_sapisidhash_and_redacts_debug() {
+        let netscape = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSECRET_SAPI_123
+.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tSECRET_LOGIN_456
+";
+        let auth = AuthCookies::from_netscape_text(netscape).expect("parse auth cookies");
+        assert!(auth.cookie_header().contains("SAPISID=SECRET_SAPI_123"));
+        assert!(auth.cookie_header().contains("LOGIN_INFO=SECRET_LOGIN_456"));
+
+        let hdr = auth
+            .sapisidhash_header("https://music.youtube.com", 1_700_000_000)
+            .expect("sapisidhash");
+        assert!(hdr.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(hdr.len(), "SAPISIDHASH 1700000000_".len() + 40);
+
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains("SECRET_SAPI_123"));
+        assert!(!dbg.contains("SECRET_LOGIN_456"));
+        assert!(dbg.contains("<redacted>"));
+    }
+}
