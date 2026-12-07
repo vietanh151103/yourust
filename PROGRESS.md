@@ -1,0 +1,49 @@
+# Tiến độ: YouRust
+
+Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, chỉ thêm.
+
+## Trạng thái nhiệm vụ
+| ID | Nhiệm vụ | Trạng thái | Ghi chú |
+|---|---|---|---|
+| T0 | Thử nghiệm khả thi (đăng nhập + phát) | Xong | Chốt theo Phương án A: WebView2 + `yt-dlp` (`--js-runtimes node`) + `libmpv2` hoạt động sạch (`Exit code 0`, không quảng cáo, Opus `139.5–166.6 kbps` VBR `itag 251`, RAM đang phát `63.6 MB` WorkingSet / `43.1 MB` Private, trễ `8.37 s`, 0 tiến trình/file cookie sót) |
+| T1 | Khung dự án | Xong | Cargo workspace `yourust` gồm 6 crate `yourust-*`, release profile (`opt-level="s"`, LTO, strip, panic=abort), logger cấp độ, cấu hình TOML (`AppConfig`), `.gitignore`, `README.md`, `Cargo.lock`; `clippy`, `test`, `build --release` sạch |
+| T2 | Module phát nhạc | Chưa làm | |
+| T3 | Dữ liệu YouTube Music | Chưa làm | |
+| T4 | Khung giao diện | Chưa làm | |
+| T5 | Hoàn thiện đăng nhập | Chưa làm | |
+| T6 | Thư viện và phát liên tục | Chưa làm | |
+| T7 | Trang "Đang phát" và nền động | Chưa làm | |
+| T8 | Lõi lyric | Chưa làm | |
+| T9 | Thêm nguồn lyric và từng từ | Chưa làm | |
+| T10 | Phiên âm | Chưa làm | |
+| T11 | Hiệu ứng lyric | Chưa làm | |
+| T12 | Tích hợp hệ thống | Chưa làm | |
+| T13 | Tối ưu và đóng gói | Chưa làm | |
+
+Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
+
+## BLOCKED
+(Mỗi mục: nhiệm vụ, lỗi chính xác, 3 cách đã thử, giả thuyết nguyên nhân, đề xuất)
+
+## Quyết định
+- Tên app: YouRust (do chủ dự án chọn). Crate/binary: `yourust`.
+- Đăng nhập: dùng cửa sổ WebView2 riêng của app (chủ dự án đã chọn). KHÔNG làm đăng nhập qua trình duyệt mặc định + tiện ích mở rộng; KHÔNG đọc cookie từ kho trình duyệt (Chrome/Edge mã hóa gắn với trình duyệt nên không đọc được từ ngoài). Dự phòng: dán cookie thủ công.
+- 2026-12-07: Ở T0, thử nghiệm thẳng luồng đăng nhập WebView2 (thay vì file `cookies.txt` ngoài dự án) theo yêu cầu của chủ dự án.
+- 2026-12-07: Máy chưa cài Visual Studio C++ Build Tools nên cài Rust với toolchain `stable-x86_64-pc-windows-gnu` (đi kèm linker MinGW và khớp trực tiếp với `libmpv.dll.a` của `shinchiro/mpv-winbuild-cmake`). Dùng `windows = "0.58"` + `webview2-com = "0.34"` (dùng `windows-targets` import lib có sẵn, tránh lỗi thiếu `as.exe` khi `windows 0.59+` gọi `dlltool.exe`).
+- 2026-12-07: `libmpv2` phải khởi tạo bằng `Mpv::with_initializer` với `load-scripts=yes` và `ytdl=yes` để nạp `ytdl_hook`.
+- 2026-12-07: `yt-dlp 2026.12.06` cần `--js-runtimes node` khi giải stream YouTube kèm cookie.
+- 2026-12-07: Đóng cửa sổ WebView2 phải gửi `PostMessageW` bất đồng bộ, không gọi `DestroyWindow` trực tiếp bên trong COM callback.
+- 2026-12-07: Chốt T0 theo Phương án A (Opus ~140–167 kbps VBR itag `251`, không quảng cáo, RAM đang phát 63.6 MB) và chuyển sang T1.
+- 2026-12-07: Ở T1, dùng `log` + custom logger nội bộ siêu nhẹ ghi thẳng ra `stderr` (không giữ buffer RAM) và `serde` + `toml` + `thiserror` cho cấu hình TOML (`config.toml`), không thêm crate nặng không cần thiết.
+(Mỗi mục thêm: ngày, quyết định, lý do)
+
+## Dịch vụ và quyền đã được cấp
+- 2026-12-07: Cài Rust toolchain (`Rustlang.Rustup` 1.29.3 -> `rustc 1.100.1`, `cargo 1.100.1`, `stable-x86_64-pc-windows-gnu`).
+- 2026-12-07: Tải `yt-dlp.exe` (`2026.12.06`, 23,634,477 bytes, SHA-256 `ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5`) và `mpv-dev-x86_64-20261207-git-afd386480c.7z` (`libmpv-2.dll`, 123,157,504 bytes, SHA-256 `ec8d6c6c3b3e17386190e096ef37d9e3b8da067ae57f16dea28c2306e4ffcb9e`) vào `bin/`.
+- 2026-12-07: Mở cửa sổ đăng nhập WebView2 và gọi mạng tới YouTube/Google bằng tài khoản test để phát thử `https://music.youtube.com/watch?v=HOxWN893k9k`.
+
+## Số đo
+| Mốc | RAM idle | RAM đang phát | Codec | Bitrate thực tế | Độ trễ | Quảng cáo | Kích thước file |
+|---|---|---|---|---|---|---|---|
+| T0 (`t0-poc`) | 18.3 MB WorkingSet / 17.4 MB Private | 63.6 MB WorkingSet / 43.1 MB Private | `opus` (`48000 Hz, 2 ch`) | `139.5–166.6 kbps` VBR (`itag 251`, ~137 kbps ABR) | `8.37 s` | Không (`254.0 s / 254 s`) | `yourust-t0-poc.exe`: `2.10 MB` (`2,201,740` bytes) |
+| T1 (`yourust`) | - | - | - | - | - | - | `yourust.exe` (release): `519.0 KiB` (`531,456` bytes) |

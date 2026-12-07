@@ -1,0 +1,22 @@
+# Sample configuration for YouRust (copy to %APPDATA%\yourust\config.toml)
+
+[general]
+log_level = "info"
+theme = "system"
+
+[playback]
+volume = 80
+js_runtime = "node"
+
+[lyrics]
+effect_preset = "full"
+enable_unofficial_providers = false
+
+[lyrics.layers]
+show_original = true
+show_translit = true
+show_translation = true
+
+[platform]
+close_to_tray = true
+discord_rpc = false

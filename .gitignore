@@ -1,0 +1,36 @@
+# Build artifacts
+/target/
+**/target/
+
+# Secrets & cookies (never commit)
+*cookie*.txt
+*cookie*.json
+*cookie*.dat
+*cookie*.db
+*.cookie
+*.cookies
+*token*.txt
+*token*.json
+*.token
+*.cred
+*.dpapi
+*.key
+*.pem
+*.secret
+.env
+.env.*
+config.local.toml
+
+# Native binaries & archives
+*.dll
+*.exe
+*.lib
+*.pdb
+*.7z
+*.zip
+
+# Local native binaries and mpv-dev headers/libs
+/bin/
+/deps/
+/t0-poc/deps/
+/t0-poc/last-run.log

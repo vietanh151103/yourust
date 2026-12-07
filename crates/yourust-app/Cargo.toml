@@ -1,0 +1,23 @@
+[package]
+name = "yourust-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "yourust"
+path = "src/main.rs"
+
+[dependencies]
+log.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+yourust-source.workspace = true
+yourust-player.workspace = true
+yourust-lyrics.workspace = true
+yourust-translit.workspace = true
+yourust-platform.workspace = true

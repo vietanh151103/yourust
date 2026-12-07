@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/yourust-app",
+    "crates/yourust-source",
+    "crates/yourust-player",
+    "crates/yourust-lyrics",
+    "crates/yourust-translit",
+    "crates/yourust-platform",
+]
+exclude = ["t0-poc"]
+default-members = ["crates/yourust-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+log = { version = "0.4", features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+thiserror = "1.0"
+yourust-source = { path = "crates/yourust-source" }
+yourust-player = { path = "crates/yourust-player" }
+yourust-lyrics = { path = "crates/yourust-lyrics" }
+yourust-translit = { path = "crates/yourust-translit" }
+yourust-platform = { path = "crates/yourust-platform" }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
