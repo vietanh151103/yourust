@@ -27,6 +27,7 @@ enum CliAction {
         track_id: Option<String>,
         cache_dir: Option<PathBuf>,
         gui_play_url: Option<String>,
+        gui_now_playing: bool,
         no_gui: bool,
     },
     PrintDefaultConfig,
@@ -39,8 +40,8 @@ fn print_help() {
     println!(
         "{APP_NAME} ({} v{})\n\
          Usage:\n  \
-           yourust [--config <path>] [--cache-dir <dir>]\n  \
-           yourust --gui-play <url> [--volume <0-100>] [--cache-dir <dir>]\n  \
+           yourust [--config <path>] [--cache-dir <dir>] [--gui-now-playing]\n  \
+           yourust --gui-play <url> [--gui-now-playing] [--volume <0-100>] [--cache-dir <dir>]\n  \
            yourust --play <url> [--play <url>...] [--play-secs <N>] [--volume <0-100>] [--yt-dlp <path>]\n  \
            yourust --search <query> [--cache-dir <dir>]\n  \
            yourust --track <video_id> [--cache-dir <dir>]\n  \
@@ -63,6 +64,7 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
     let mut track_id: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut gui_play_url: Option<String> = None;
+    let mut gui_now_playing = false;
     let mut no_gui = false;
 
     while let Some(arg) = args.next() {
@@ -113,6 +115,9 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
                 let url = args.next().ok_or("missing URL argument for --gui-play")?;
                 gui_play_url = Some(url);
             }
+            "--gui-now-playing" => {
+                gui_now_playing = true;
+            }
             "--no-gui" => {
                 no_gui = true;
             }
@@ -132,6 +137,7 @@ fn parse_cli() -> Result<CliAction, Box<dyn Error>> {
         track_id,
         cache_dir,
         gui_play_url,
+        gui_now_playing,
         no_gui,
     })
 }
@@ -471,6 +477,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             track_id,
             cache_dir,
             gui_play_url,
+            gui_now_playing,
             no_gui,
         } => {
             let mut config = match config_path {
@@ -508,6 +515,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     data_dir,
                     yt_dlp_path,
                     autoplay_url: gui_play_url,
+                    start_in_now_playing: gui_now_playing,
                 };
                 run_gui(init)?;
             }

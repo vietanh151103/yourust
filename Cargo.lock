@@ -3803,6 +3803,7 @@ name = "yourust-app"
 version = "0.1.0"
 dependencies = [
  "iced",
+ "image",
  "log",
  "serde",
  "thiserror 1.0.69",

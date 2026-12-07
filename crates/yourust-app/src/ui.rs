@@ -1,17 +1,23 @@
 //! Lightweight Apple Music-inspired desktop UI built with `iced` (`wgpu` + `tokio`).
 
+use crate::artwork::{prepare_large_cover, upgrade_cover_art_url, DynamicPalette, PreparedCover};
 use crate::config::{AppConfig, ThemeMode};
+use crate::now_playing_bg::GradientBgProgram;
 use iced::futures::SinkExt;
 use iced::widget::{
-    button, column, container, horizontal_rule, image, row, scrollable, slider, text, text_input,
-    Space,
+    button, column, container, horizontal_rule, image, row, scrollable, slider, stack, text,
+    text_input, Shader, Space,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Subscription, Task, Theme};
+use iced::{
+    event, keyboard, window, Alignment, Background, Border, Color, ContentFit, Element, Event,
+    Length, Shadow, Subscription, Task, Theme, Vector,
+};
 use log::{debug, warn};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use yourust_platform::{
     format_netscape_cookie_file, parse_manual_cookies, SessionStatus, SessionStore, StorageBackend,
     TempCookieFile,
@@ -27,6 +33,9 @@ use yourust_source::{
 
 const MAX_THUMBS_PER_BATCH: usize = 15;
 const MAX_MEM_THUMBNAILS: usize = 60;
+const LARGE_COVER_MAX_PX: u32 = 440;
+const PALETTE_TRANSITION_SECS: f32 = 0.55;
+const PAGE_TRANSITION_SECS: f32 = 0.24;
 
 /// Navigation items in the left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +79,20 @@ pub enum LibraryTab {
     History,
 }
 
+/// Active tab inside the right panel of the Now Playing page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowPlayingTab {
+    #[default]
+    Lyrics,
+    UpNext,
+}
+
+#[derive(Debug, Clone)]
+struct LargeCoverArt {
+    url: String,
+    handle: image::Handle,
+}
+
 /// Optional drill-down detail page overlaid in the main pane.
 #[derive(Debug, Clone)]
 enum DetailView {
@@ -87,6 +110,7 @@ pub struct UiInitConfig {
     pub data_dir: PathBuf,
     pub yt_dlp_path: Option<PathBuf>,
     pub autoplay_url: Option<String>,
+    pub start_in_now_playing: bool,
 }
 
 /// UI and background messages processed by [`YouRustApp`].
@@ -146,6 +170,16 @@ pub enum Message {
     ManualCookieInputChanged(String),
     SaveManualCookies,
     SignOut,
+    ToggleNowPlaying,
+    CloseNowPlaying,
+    SelectNowPlayingTab(NowPlayingTab),
+    LargeCoverLoaded {
+        track_id: Option<String>,
+        url: String,
+        cover: Option<PreparedCover>,
+    },
+    AnimationTick(Instant),
+    WindowFocusChanged(bool),
 }
 
 struct YouRustApp {
@@ -185,7 +219,20 @@ struct YouRustApp {
     current_track_id: Option<String>,
     current_title: String,
     current_artist: String,
+    current_album: Option<String>,
     current_thumb_url: Option<String>,
+    current_large_cover_url: Option<String>,
+    current_large_cover_fallback_url: Option<String>,
+    current_large_cover: Option<LargeCoverArt>,
+    loading_large_cover_url: Option<String>,
+    now_playing_open: bool,
+    now_playing_tab: NowPlayingTab,
+    palette_from: DynamicPalette,
+    palette_to: DynamicPalette,
+    palette_anim_start: Option<Instant>,
+    page_anim_start: Option<Instant>,
+    page_anim_opening: bool,
+    window_focused: bool,
     position_secs: f64,
     duration_secs: f64,
     seeking_pos: Option<f64>,
@@ -261,7 +308,20 @@ impl YouRustApp {
             current_track_id: None,
             current_title: "Chưa phát bài nào".to_string(),
             current_artist: "YouRust".to_string(),
+            current_album: None,
             current_thumb_url: None,
+            current_large_cover_url: None,
+            current_large_cover_fallback_url: None,
+            current_large_cover: None,
+            loading_large_cover_url: None,
+            now_playing_open: init.start_in_now_playing,
+            now_playing_tab: NowPlayingTab::Lyrics,
+            palette_from: DynamicPalette::default_dark(),
+            palette_to: DynamicPalette::default_dark(),
+            palette_anim_start: None,
+            page_anim_start: None,
+            page_anim_opening: false,
+            window_focused: true,
             position_secs: 0.0,
             duration_secs: 0.0,
             seeking_pos: None,
@@ -292,7 +352,7 @@ impl YouRustApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let rx_slot = Arc::clone(&self.event_rx);
-        Subscription::run_with_id(
+        let player_sub = Subscription::run_with_id(
             "player-events",
             iced::stream::channel(64, move |mut output| async move {
                 let maybe_rx = match rx_slot.lock() {
@@ -322,6 +382,135 @@ impl YouRustApp {
                     }
                 }
             }),
+        );
+
+        let events_sub = event::listen_with(filter_window_and_escape);
+        let mut subs = vec![player_sub, events_sub];
+        if self.has_active_animation() {
+            subs.push(iced::time::every(Duration::from_millis(33)).map(Message::AnimationTick));
+        }
+        Subscription::batch(subs)
+    }
+
+    fn has_active_animation(&self) -> bool {
+        self.window_focused && (self.palette_anim_start.is_some() || self.page_anim_start.is_some())
+    }
+
+    fn current_palette(&self, now: Instant) -> DynamicPalette {
+        match self.palette_anim_start {
+            Some(start) => {
+                let t = (now.saturating_duration_since(start).as_secs_f32()
+                    / PALETTE_TRANSITION_SECS)
+                    .clamp(0.0, 1.0);
+                self.palette_from.lerp(&self.palette_to, t)
+            }
+            None => self.palette_to,
+        }
+    }
+
+    fn now_playing_reveal(&self, now: Instant) -> f32 {
+        match self.page_anim_start {
+            Some(start) => {
+                let raw = (now.saturating_duration_since(start).as_secs_f32()
+                    / PAGE_TRANSITION_SECS)
+                    .clamp(0.0, 1.0);
+                let eased = raw * raw * (3.0 - 2.0 * raw);
+                if self.page_anim_opening {
+                    eased
+                } else {
+                    1.0 - eased
+                }
+            }
+            None => {
+                if self.now_playing_open {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    fn start_palette_transition(&mut self, next: DynamicPalette) {
+        if next == self.palette_to {
+            return;
+        }
+        let now = Instant::now();
+        if self.window_focused && self.now_playing_open {
+            self.palette_from = self.current_palette(now);
+            self.palette_to = next;
+            self.palette_anim_start = Some(now);
+        } else {
+            self.palette_from = next;
+            self.palette_to = next;
+            self.palette_anim_start = None;
+        }
+    }
+
+    fn settle_animations(&mut self, now: Instant) {
+        if let Some(start) = self.palette_anim_start {
+            if now.saturating_duration_since(start).as_secs_f32() >= PALETTE_TRANSITION_SECS {
+                self.palette_from = self.palette_to;
+                self.palette_anim_start = None;
+            }
+        }
+        if let Some(start) = self.page_anim_start {
+            if now.saturating_duration_since(start).as_secs_f32() >= PAGE_TRANSITION_SECS {
+                self.page_anim_start = None;
+            }
+        }
+    }
+
+    fn ensure_large_cover_loaded(&mut self) -> Task<Message> {
+        if !self.now_playing_open {
+            return Task::none();
+        }
+        let Some(ref target_url) = self.current_large_cover_url else {
+            return Task::none();
+        };
+        if self
+            .current_large_cover
+            .as_ref()
+            .is_some_and(|c| c.url == *target_url)
+        {
+            return Task::none();
+        }
+        if self.loading_large_cover_url.as_deref() == Some(target_url.as_str()) {
+            return Task::none();
+        }
+
+        let url = target_url.clone();
+        let fallback_url = self.current_large_cover_fallback_url.clone();
+        let track_id = self.current_track_id.clone();
+        let source = Arc::clone(&self.source);
+        self.loading_large_cover_url = Some(url.clone());
+
+        Task::perform(
+            async move {
+                let req_url = url.clone();
+                let cover = tokio::task::spawn_blocking(move || {
+                    let bytes = source.fetch_cover_art(&req_url).or_else(|err| {
+                        if let Some(ref fb) = fallback_url {
+                            if fb != &req_url {
+                                return source.fetch_cover_art(fb);
+                            }
+                        }
+                        Err(err)
+                    });
+                    bytes
+                        .ok()
+                        .and_then(|raw| prepare_large_cover(&raw, LARGE_COVER_MAX_PX, 0.055))
+                })
+                .await
+                .ok()
+                .flatten();
+                (track_id, url, cover)
+            },
+            |(track_id, url, cover)| Message::LargeCoverLoaded {
+                track_id,
+                url,
+                cover,
+            },
         )
     }
 
@@ -475,18 +664,35 @@ impl YouRustApp {
             self.status_message = Some("Bộ phát nhạc chưa sẵn sàng.".to_string());
         }
 
-        if let Some(ref url) = self.current_thumb_url {
+        let thumb_task = if let Some(ref url) = self.current_thumb_url {
             self.schedule_thumbnail_urls(vec![url.clone()])
         } else {
             Task::none()
-        }
+        };
+        let large_task = self.ensure_large_cover_loaded();
+        Task::batch([thumb_task, large_task])
     }
 
     fn apply_current_track_meta(&mut self, track: &TrackSummary) {
         self.current_track_id = Some(track.id.0.clone());
         self.current_title = track.title.clone();
         self.current_artist = format_artists(track);
+        self.current_album = track.album.as_ref().map(|a| a.title.clone());
         self.current_thumb_url = select_thumbnail(&track.thumbnails, 120).map(|t| t.url.clone());
+
+        let raw_best = select_thumbnail(&track.thumbnails, 544).map(|t| t.url.clone());
+        let upgraded = raw_best.as_deref().map(|u| upgrade_cover_art_url(u, 544));
+        if upgraded != self.current_large_cover_url {
+            // Release previous track's large cover immediately to avoid retaining unused RGBA memory.
+            self.current_large_cover = None;
+            self.loading_large_cover_url = None;
+            self.current_large_cover_url = upgraded;
+            self.current_large_cover_fallback_url = raw_best;
+            if self.current_large_cover_url.is_none() {
+                self.start_palette_transition(DynamicPalette::default_dark());
+            }
+        }
+
         self.position_secs = 0.0;
         self.duration_secs = track.duration_secs.map(f64::from).unwrap_or(0.0);
         self.seeking_pos = None;
@@ -770,7 +976,9 @@ impl YouRustApp {
                             self.status_message =
                                 Some("Tự phát bài gợi ý tiếp theo từ Radio.".to_string());
                             let copy = self.queue_tracks[next_idx..].to_vec();
-                            self.schedule_thumbnails_from_tracks(&copy)
+                            let thumb_task = self.schedule_thumbnails_from_tracks(&copy);
+                            let large_task = self.ensure_large_cover_loaded();
+                            Task::batch([thumb_task, large_task])
                         } else {
                             self.status_message =
                                 Some(format!("Radio: đã nạp {} bài hát.", tracks.len()));
@@ -880,6 +1088,7 @@ impl YouRustApp {
                             warn!("jump_to failed: {err}");
                         }
                     }
+                    return self.ensure_large_cover_loaded();
                 }
                 Task::none()
             }
@@ -1036,6 +1245,74 @@ impl YouRustApp {
                 }
                 Task::none()
             }
+            Message::ToggleNowPlaying => {
+                self.now_playing_open = !self.now_playing_open;
+                if self.window_focused {
+                    self.page_anim_start = Some(Instant::now());
+                    self.page_anim_opening = self.now_playing_open;
+                } else {
+                    self.page_anim_start = None;
+                }
+                if self.now_playing_open {
+                    self.ensure_large_cover_loaded()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CloseNowPlaying => {
+                if self.now_playing_open {
+                    self.now_playing_open = false;
+                    if self.window_focused {
+                        self.page_anim_start = Some(Instant::now());
+                        self.page_anim_opening = false;
+                    } else {
+                        self.page_anim_start = None;
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectNowPlayingTab(tab) => {
+                self.now_playing_tab = tab;
+                Task::none()
+            }
+            Message::LargeCoverLoaded {
+                track_id,
+                url,
+                cover,
+            } => {
+                if self.loading_large_cover_url.as_deref() == Some(url.as_str()) {
+                    self.loading_large_cover_url = None;
+                }
+                if track_id != self.current_track_id {
+                    return Task::none();
+                }
+                if let Some(prepared) = cover {
+                    self.current_large_cover = Some(LargeCoverArt {
+                        url,
+                        handle: image::Handle::from_rgba(
+                            prepared.width,
+                            prepared.height,
+                            prepared.rgba,
+                        ),
+                    });
+                    self.start_palette_transition(prepared.palette);
+                }
+                Task::none()
+            }
+            Message::AnimationTick(now) => {
+                self.settle_animations(now);
+                Task::none()
+            }
+            Message::WindowFocusChanged(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    // Snap any in-progress transition and stop ticks immediately when unfocused/minimized.
+                    self.palette_from = self.palette_to;
+                    self.palette_anim_start = None;
+                    self.page_anim_start = None;
+                }
+                Task::none()
+            }
         }
     }
 
@@ -1067,6 +1344,7 @@ impl YouRustApp {
                 }
                 self.position_secs = 0.0;
                 self.seeking_pos = None;
+                return self.ensure_large_cover_loaded();
             }
             PlayerEvent::Position {
                 position_secs,
@@ -1129,6 +1407,12 @@ impl YouRustApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let now = Instant::now();
+        let reveal = self.now_playing_reveal(now);
+        if self.now_playing_open && self.page_anim_start.is_none() {
+            return self.view_now_playing_overlay(now, 1.0);
+        }
+
         let sidebar = self.view_sidebar();
         let main_pane = self.view_main_content();
         let top_area = row![sidebar, main_pane]
@@ -1137,7 +1421,336 @@ impl YouRustApp {
 
         let player_bar = self.view_player_bar();
 
-        column![top_area, horizontal_rule(1), player_bar]
+        let base: Element<'_, Message> = column![top_area, horizontal_rule(1), player_bar]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+
+        if self.now_playing_open || reveal > 0.001 {
+            stack![base, self.view_now_playing_overlay(now, reveal)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            base
+        }
+    }
+
+    fn view_now_playing_overlay(&self, now: Instant, reveal: f32) -> Element<'_, Message> {
+        let palette = self.current_palette(now);
+        let dark_mode = !matches!(self.theme_mode, ThemeMode::Light);
+
+        let bg = Shader::new(GradientBgProgram {
+            palette,
+            reveal_alpha: reveal,
+            dark_mode,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let subtle_text = Color::from_rgba(1.0, 1.0, 1.0, 0.76 * reveal);
+        let title_color = Color::from_rgba(1.0, 1.0, 1.0, 0.98 * reveal);
+
+        let top_bar = row![
+            text("YouRust • Đang phát").size(14).color(subtle_text),
+            Space::with_width(Length::Fill),
+            button(text("↓ Thu gọn (Esc)").size(13).color(title_color))
+                .padding([7, 14])
+                .style(move |t, s| glass_pill_style(t, s, false, reveal))
+                .on_press(Message::CloseNowPlaying),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let cover_size = 330.0;
+        let cover_inner: Element<'_, Message> = if let Some(ref art) = self.current_large_cover {
+            image(art.handle.clone())
+                .width(cover_size)
+                .height(cover_size)
+                .content_fit(ContentFit::Cover)
+                .into()
+        } else if let Some(ref url) = self.current_thumb_url {
+            if let Some(handle) = self.thumbnails.get(url) {
+                image(handle.clone())
+                    .width(cover_size)
+                    .height(cover_size)
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            } else {
+                now_playing_cover_placeholder(cover_size, reveal)
+            }
+        } else {
+            now_playing_cover_placeholder(cover_size, reveal)
+        };
+
+        let cover_frame = container(cover_inner)
+            .width(cover_size)
+            .height(cover_size)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.08,
+                    0.08,
+                    0.12,
+                    0.35 * reveal,
+                ))),
+                border: Border {
+                    radius: 20.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14 * reveal),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45 * reveal),
+                    offset: Vector::new(0.0, 16.0),
+                    blur_radius: 36.0,
+                },
+                ..Default::default()
+            });
+
+        let subtitle = match self.current_album.as_deref() {
+            Some(alb) if !alb.is_empty() => format!("{} — {alb}", self.current_artist),
+            _ => self.current_artist.clone(),
+        };
+
+        let meta = column![
+            text(self.current_title.as_str())
+                .size(24)
+                .color(title_color),
+            text(subtitle).size(15).color(subtle_text),
+        ]
+        .spacing(6)
+        .align_x(Alignment::Center);
+
+        let max_dur = if self.duration_secs > 1.0 {
+            self.duration_secs
+        } else {
+            1.0
+        };
+        let display_pos = self.seeking_pos.unwrap_or(self.position_secs).min(max_dur);
+        let seek_row = container(
+            row![
+                text(format_mm_ss(display_pos)).size(12).color(subtle_text),
+                slider(0.0..=max_dur, display_pos, Message::SeekChanged)
+                    .on_release(Message::SeekReleased)
+                    .width(Length::Fill),
+                text(format_mm_ss(self.duration_secs))
+                    .size(12)
+                    .color(subtle_text),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .max_width(420)
+        .width(Length::Fill);
+
+        let play_label = match self.playback_state {
+            PlaybackState::Playing => "Tạm dừng",
+            PlaybackState::Buffering => "Đang tải...",
+            PlaybackState::Paused | PlaybackState::Stopped => "Phát",
+        };
+
+        let is_liked = self
+            .current_track_id
+            .as_ref()
+            .is_some_and(|id| self.liked_track_ids.contains(id));
+        let like_label = if is_liked {
+            "♥ Đã thích"
+        } else {
+            "♡ Thích"
+        };
+        let mut like_btn = button(text(like_label).size(13).color(title_color))
+            .padding([8, 12])
+            .style(move |t, s| glass_pill_style(t, s, is_liked, reveal));
+        if self.current_track_id.is_some() {
+            like_btn = like_btn.on_press(Message::ToggleLikeCurrent);
+        }
+
+        let mut radio_btn = button(text("Radio").size(13).color(title_color))
+            .padding([8, 12])
+            .style(move |t, s| glass_pill_style(t, s, false, reveal));
+        if let Some(ref id) = self.current_track_id {
+            radio_btn = radio_btn.on_press(Message::StartRadio(TrackId(id.clone())));
+        }
+
+        let repeat_label = match self.repeat_mode {
+            RepeatMode::Off => "Lặp: Tắt",
+            RepeatMode::All => "Lặp: Tất cả",
+            RepeatMode::One => "Lặp: 1 bài",
+        };
+        let autoplay_label = if self.autoplay_enabled {
+            "Tự phát: Bật"
+        } else {
+            "Tự phát: Tắt"
+        };
+
+        let transport = row![
+            button(text("Trước").size(14).color(title_color))
+                .padding([9, 16])
+                .style(move |t, s| glass_pill_style(t, s, false, reveal))
+                .on_press(Message::PreviousTrack),
+            button(text(play_label).size(15).color(title_color))
+                .padding([10, 24])
+                .style(move |t, s| glass_pill_style(t, s, true, reveal))
+                .on_press(Message::TogglePause),
+            button(text("Sau").size(14).color(title_color))
+                .padding([9, 16])
+                .style(move |t, s| glass_pill_style(t, s, false, reveal))
+                .on_press(Message::NextTrack),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let extras = row![
+            like_btn,
+            radio_btn,
+            button(text(repeat_label).size(12).color(title_color))
+                .padding([7, 10])
+                .style(move |t, s| glass_pill_style(
+                    t,
+                    s,
+                    self.repeat_mode != RepeatMode::Off,
+                    reveal
+                ))
+                .on_press(Message::CycleRepeatMode),
+            button(text(autoplay_label).size(12).color(title_color))
+                .padding([7, 10])
+                .style(move |t, s| glass_pill_style(t, s, self.autoplay_enabled, reveal))
+                .on_press(Message::ToggleAutoplay),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let volume_row = container(
+            row![
+                text(format!("Âm lượng: {}%", self.volume))
+                    .size(12)
+                    .color(subtle_text),
+                slider(0..=100, self.volume, Message::VolumeChanged).width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .max_width(260)
+        .width(Length::Fill);
+
+        let left_col = column![cover_frame, meta, seek_row, transport, extras, volume_row]
+            .spacing(16)
+            .align_x(Alignment::Center)
+            .width(Length::FillPortion(5));
+
+        let lyrics_active = self.now_playing_tab == NowPlayingTab::Lyrics;
+        let queue_active = self.now_playing_tab == NowPlayingTab::UpNext;
+        let tab_bar = row![
+            button(text("Lời bài hát").size(14).color(title_color))
+                .padding([8, 16])
+                .style(move |t, s| glass_pill_style(t, s, lyrics_active, reveal))
+                .on_press(Message::SelectNowPlayingTab(NowPlayingTab::Lyrics)),
+            button(
+                text(format!("Tiếp theo ({})", self.queue_tracks.len()))
+                    .size(14)
+                    .color(title_color)
+            )
+            .padding([8, 16])
+            .style(move |t, s| glass_pill_style(t, s, queue_active, reveal))
+            .on_press(Message::SelectNowPlayingTab(NowPlayingTab::UpNext)),
+        ]
+        .spacing(8);
+
+        let right_body: Element<'_, Message> =
+            match self.now_playing_tab {
+                NowPlayingTab::Lyrics => column![
+                Space::with_height(Length::Fill),
+                text(self.current_title.as_str())
+                    .size(22)
+                    .color(title_color),
+                text(self.current_artist.as_str())
+                    .size(15)
+                    .color(subtle_text),
+                Space::with_height(12),
+                text("Khung lời bài hát đồng bộ đã sẵn sàng cho nhiệm vụ T8 (LRCLIB / TTML / LRC).")
+                    .size(14)
+                    .color(subtle_text),
+                Space::with_height(Length::Fill),
+            ]
+                .align_x(Alignment::Start)
+                .spacing(6)
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into(),
+                NowPlayingTab::UpNext => {
+                    if self.queue_tracks.is_empty() {
+                        column![
+                            Space::with_height(Length::Fill),
+                            text("Hàng chờ đang trống. Hãy chọn bài hát để phát.")
+                                .size(14)
+                                .color(subtle_text),
+                            Space::with_height(Length::Fill),
+                        ]
+                        .height(Length::Fill)
+                        .into()
+                    } else {
+                        let mut list = column![].spacing(6);
+                        for (idx, tr) in self.queue_tracks.iter().enumerate() {
+                            let active = self.queue_index == Some(idx);
+                            let prefix = if active { "▶ " } else { "" };
+                            let dur = tr
+                                .duration_secs
+                                .map(|s| format_mm_ss(f64::from(s)))
+                                .unwrap_or_else(|| "--:--".to_string());
+                            let row_ui = row![
+                                column![
+                                    text(format!("{prefix}{}", tr.title))
+                                        .size(14)
+                                        .color(title_color),
+                                    text(format_artists(tr)).size(12).color(subtle_text),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                text(dur).size(12).color(subtle_text),
+                            ]
+                            .align_y(Alignment::Center);
+
+                            list = list.push(
+                                button(row_ui)
+                                    .width(Length::Fill)
+                                    .padding([8, 12])
+                                    .style(move |t, s| glass_pill_style(t, s, active, reveal))
+                                    .on_press(Message::JumpQueueIndex(idx)),
+                            );
+                        }
+                        scrollable(list)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into()
+                    }
+                }
+            };
+
+        let right_panel = container(
+            column![tab_bar, horizontal_rule(1), right_body]
+                .spacing(14)
+                .height(Length::Fill),
+        )
+        .padding(22)
+        .width(Length::FillPortion(5))
+        .height(Length::Fill)
+        .style(move |_| glass_panel_style(reveal));
+
+        let split = row![left_col, right_panel]
+            .spacing(36)
+            .align_y(Alignment::Center)
+            .height(Length::Fill);
+
+        let foreground = container(
+            column![top_bar, split]
+                .spacing(20)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding([22, 34])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        stack![bg, foreground]
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -1813,6 +2426,15 @@ impl YouRustApp {
         .spacing(2)
         .width(220);
 
+        let open_now_playing_btn = button(
+            row![thumb_el, meta_col]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        )
+        .padding(4)
+        .style(flat_player_info_style)
+        .on_press(Message::ToggleNowPlaying);
+
         let is_liked = self
             .current_track_id
             .as_ref()
@@ -1828,8 +2450,12 @@ impl YouRustApp {
             radio_btn = radio_btn.on_press(Message::StartRadio(TrackId(id.clone())));
         }
 
-        let left = row![thumb_el, meta_col, like_btn, radio_btn]
-            .spacing(10)
+        let np_btn = button(text("Đang phát").size(12))
+            .padding([6, 10])
+            .on_press(Message::ToggleNowPlaying);
+
+        let left = row![open_now_playing_btn, like_btn, radio_btn, np_btn]
+            .spacing(8)
             .align_y(Alignment::Center);
 
         let play_label = match self.playback_state {
@@ -1998,6 +2624,112 @@ fn format_artists(track: &TrackSummary) -> String {
 }
 
 /// Formats seconds as `MM:SS` (or `H:MM:SS` when >= 1 hour).
+fn filter_window_and_escape(
+    event: Event,
+    _status: event::Status,
+    _id: window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Window(window::Event::Focused) => Some(Message::WindowFocusChanged(true)),
+        Event::Window(window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::CloseNowPlaying),
+        _ => None,
+    }
+}
+
+fn now_playing_cover_placeholder<'a>(size: f32, reveal: f32) -> Element<'a, Message> {
+    container(
+        text("♪")
+            .size(72)
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.55 * reveal)),
+    )
+    .width(size)
+    .height(size)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            1.0,
+            1.0,
+            1.0,
+            0.07 * reveal,
+        ))),
+        border: Border {
+            radius: 20.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn glass_panel_style(reveal: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            1.0,
+            1.0,
+            1.0,
+            0.07 * reveal,
+        ))),
+        border: Border {
+            radius: 18.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * reveal),
+        },
+        ..Default::default()
+    }
+}
+
+fn glass_pill_style(
+    _theme: &Theme,
+    status: button::Status,
+    active: bool,
+    reveal: f32,
+) -> button::Style {
+    let alpha = if active {
+        0.24
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        0.18
+    } else {
+        0.10
+    };
+    button::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            1.0,
+            1.0,
+            1.0,
+            alpha * reveal,
+        ))),
+        text_color: Color::from_rgba(1.0, 1.0, 1.0, 0.96 * reveal),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: Color::from_rgba(1.0, 1.0, 1.0, if active { 0.25 } else { 0.12 } * reveal),
+        },
+        ..Default::default()
+    }
+}
+
+fn flat_player_info_style(theme: &Theme, status: button::Status) -> button::Style {
+    let palette = theme.extended_palette();
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => palette.background.strong.color,
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: palette.background.base.text,
+        border: Border {
+            radius: 8.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 pub fn format_mm_ss(secs: f64) -> String {
     let total = if secs.is_finite() && secs >= 0.0 {
         secs.floor() as u64
@@ -2098,5 +2830,43 @@ mod tests {
         assert_eq!(format_mm_ss(65.4), "01:05");
         assert_eq!(format_mm_ss(3725.0), "1:02:05");
         assert_eq!(format_mm_ss(-3.0), "00:00");
+    }
+
+    #[test]
+    fn animation_flags_settle_and_stop_on_unfocus() {
+        let tmp_dir = PathBuf::from("target").join("test-tmp").join("ui-t7-unit");
+        let (mut app, _) = YouRustApp::new(UiInitConfig {
+            app_config: AppConfig::default(),
+            cache_dir: tmp_dir.join("cache"),
+            data_dir: tmp_dir.join("data"),
+            yt_dlp_path: None,
+            autoplay_url: None,
+            start_in_now_playing: false,
+        });
+
+        assert!(!app.has_active_animation());
+        assert_eq!(app.now_playing_reveal(Instant::now()), 0.0);
+
+        let _ = app.update(Message::ToggleNowPlaying);
+        assert!(app.now_playing_open);
+        assert!(app.has_active_animation());
+
+        let start = app.page_anim_start.expect("opening animation started");
+        app.settle_animations(start + Duration::from_millis(300));
+        assert!(!app.has_active_animation());
+        assert!((app.now_playing_reveal(Instant::now()) - 1.0).abs() < 1e-4);
+
+        let target_palette = DynamicPalette {
+            primary: crate::artwork::RgbColor::new(0.45, 0.22, 0.28),
+            secondary: crate::artwork::RgbColor::new(0.18, 0.35, 0.48),
+            tertiary: crate::artwork::RgbColor::new(0.12, 0.14, 0.20),
+        };
+        app.start_palette_transition(target_palette);
+        assert!(app.has_active_animation());
+
+        let _ = app.update(Message::WindowFocusChanged(false));
+        assert!(!app.window_focused);
+        assert!(!app.has_active_animation());
+        assert_eq!(app.current_palette(Instant::now()), target_palette);
     }
 }
