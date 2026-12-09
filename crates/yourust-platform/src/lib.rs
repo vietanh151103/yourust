@@ -1,7 +1,16 @@
-//! Platform integration for YouRust (paths, WebView2 login, Credential Manager/DPAPI, and future SMTC/tray).
+//! Platform integration for YouRust (paths, WebView2 login, Credential Manager/DPAPI,
+//! SMTC media keys, tray, global hotkeys, single instance, and Discord Rich Presence).
 
 pub mod cookies;
 pub mod credentials;
+pub mod discord;
+#[cfg(windows)]
+pub mod single_instance;
+#[cfg(windows)]
+pub mod system;
+#[cfg(not(windows))]
+#[path = "system_stub.rs"]
+pub mod system;
 #[cfg(windows)]
 pub mod webview_login;
 
@@ -14,6 +23,13 @@ pub use cookies::{
     parse_manual_cookies, NetscapeCookie, TempCookieFile,
 };
 pub use credentials::{SessionStatus, SessionStore, StorageBackend, CREDENTIAL_TARGET};
+pub use discord::{DiscordActivity, DiscordRpcClient};
+#[cfg(windows)]
+pub use single_instance::{acquire_single_instance, InstanceStatus, SingleInstanceGuard};
+pub use system::{
+    MediaMetadata, MediaStatus, SystemEvent, SystemIntegration, SystemIntegrationConfig,
+    SystemIntegrationStatus,
+};
 #[cfg(windows)]
 pub use webview_login::run_webview2_login;
 
