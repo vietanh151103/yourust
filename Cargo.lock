@@ -79,6 +79,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "any_ascii"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90c6333e01ba7235575b6ab53e5af10f1c327927fd97c36462917e289557ea64"
+
+[[package]]
 name = "approx"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2105,6 +2111,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13bee6c73da26345c729282832b60b0363cf3dd9f4bfd81d8551b7a1c889a113"
 
 [[package]]
+name = "pinyin"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e225f595052d9c46045755be4b8d7950b6d9f3c33e0c0b74ba58f11bbfa8c64b"
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3806,9 +3818,11 @@ dependencies = [
  "image",
  "log",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "toml",
+ "windows 0.58.0",
  "yourust-lyrics",
  "yourust-platform",
  "yourust-player",
@@ -3820,7 +3834,14 @@ dependencies = [
 name = "yourust-lyrics"
 version = "0.1.0"
 dependencies = [
+ "log",
+ "miniz_oxide 0.9.1",
+ "roxmltree",
  "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "windows 0.58.0",
+ "yourust-translit",
 ]
 
 [[package]]
@@ -3828,6 +3849,7 @@ name = "yourust-platform"
 version = "0.1.0"
 dependencies = [
  "log",
+ "serde_json",
  "thiserror 1.0.69",
  "webview2-com",
  "windows 0.58.0",
@@ -3857,6 +3879,10 @@ dependencies = [
 [[package]]
 name = "yourust-translit"
 version = "0.1.0"
+dependencies = [
+ "any_ascii",
+ "pinyin",
+]
 
 [[package]]
 name = "zeno"

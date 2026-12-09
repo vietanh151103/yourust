@@ -88,15 +88,84 @@ pub struct PreparedCover {
     pub palette: DynamicPalette,
 }
 
-/// Upgrades small Google/YouTube Music `=wN-hN` artwork URLs to at least `target_px`.
+/// Decoded, center-cropped, Lanczos3-resized, rounded-corner RGBA thumbnail.
+#[derive(Debug, Clone)]
+pub struct PreparedThumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Builds an ordered list of high-resolution artwork candidate URLs (sharpest first, original fallback last).
+pub fn artwork_candidate_urls(url: &str, target_px: u32) -> Vec<String> {
+    if target_px >= 200 {
+        if let Some(video_id) = extract_ytimg_video_id(url) {
+            let mut out = Vec::with_capacity(5);
+            if target_px >= 500 {
+                out.push(format!(
+                    "https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+                ));
+            }
+            out.push(format!("https://i.ytimg.com/vi/{video_id}/hq720.jpg"));
+            out.push(format!("https://i.ytimg.com/vi/{video_id}/sddefault.jpg"));
+            out.push(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"));
+            if !out.iter().any(|u| u == url) {
+                out.push(url.to_string());
+            }
+            return out;
+        }
+    }
+
+    let upgraded = upgrade_google_artwork_url(url, target_px);
+    if upgraded != url {
+        vec![upgraded, url.to_string()]
+    } else {
+        vec![url.to_string()]
+    }
+}
+
+/// Upgrades small Google/YouTube Music `=wN-hN`, `=sN`, or `ytimg` artwork URLs to `target_px`.
 pub fn upgrade_cover_art_url(url: &str, target_px: u32) -> String {
-    if !(url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com")) {
+    artwork_candidate_urls(url, target_px)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| url.to_string())
+}
+
+fn extract_ytimg_video_id(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    if !(trimmed.contains("i.ytimg.com")
+        || trimmed.contains("i9.ytimg.com")
+        || trimmed.contains("img.youtube.com"))
+    {
+        return None;
+    }
+    let path_only = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let marker = if let Some(idx) = path_only.find("/vi/") {
+        &path_only[idx + "/vi/".len()..]
+    } else {
+        let idx = path_only.find("/vi_webp/")?;
+        &path_only[idx + "/vi_webp/".len()..]
+    };
+    let (id, _) = marker.split_once('/')?;
+    let valid = (6..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    valid.then_some(id)
+}
+
+fn upgrade_google_artwork_url(url: &str, target_px: u32) -> String {
+    if !(url.contains("lh3.googleusercontent.com")
+        || url.contains("yt3.ggpht.com")
+        || url.contains("lh3.google.com"))
+    {
         return url.to_string();
     }
 
     let bytes = url.as_bytes();
     let mut i = 0usize;
-    while i + 4 < bytes.len() {
+    while i + 2 < bytes.len() {
         if bytes[i] == b'=' && bytes[i + 1] == b'w' {
             let w_start = i + 2;
             let mut w_end = w_start;
@@ -113,16 +182,63 @@ pub fn upgrade_cover_art_url(url: &str, target_px: u32) -> String {
                     let cur_w = url[w_start..w_end].parse::<u32>().unwrap_or(0);
                     let cur_h = url[h_start..h_end].parse::<u32>().unwrap_or(0);
                     if cur_w < target_px || cur_h < target_px {
-                        return format!("{}=w{target_px}-h{target_px}{}", &url[..i], &url[h_end..]);
+                        return upgrade_google_quality_flag(format!(
+                            "{}=w{target_px}-h{target_px}{}",
+                            &url[..i],
+                            &url[h_end..]
+                        ));
                     }
-                    return url.to_string();
+                    return upgrade_google_quality_flag(url.to_string());
                 }
+            }
+        } else if bytes[i] == b'=' && bytes[i + 1] == b's' {
+            let s_start = i + 2;
+            let mut s_end = s_start;
+            while s_end < bytes.len() && bytes[s_end].is_ascii_digit() {
+                s_end += 1;
+            }
+            if s_end > s_start
+                && (s_end == bytes.len() || bytes[s_end] == b'-' || bytes[s_end] == b'?')
+            {
+                let cur_s = url[s_start..s_end].parse::<u32>().unwrap_or(0);
+                if cur_s < target_px {
+                    return upgrade_google_quality_flag(format!(
+                        "{}=s{target_px}{}",
+                        &url[..i],
+                        &url[s_end..]
+                    ));
+                }
+                return upgrade_google_quality_flag(url.to_string());
             }
         }
         i += 1;
     }
 
-    url.to_string()
+    upgrade_google_quality_flag(url.to_string())
+}
+
+fn upgrade_google_quality_flag(url: String) -> String {
+    let bytes = url.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'l' && bytes[i + 2].is_ascii_digit() {
+            let q_start = i + 2;
+            let mut q_end = q_start;
+            while q_end < bytes.len() && bytes[q_end].is_ascii_digit() {
+                q_end += 1;
+            }
+            if q_end == bytes.len() || bytes[q_end] == b'-' || bytes[q_end] == b'?' {
+                if let Ok(q) = url[q_start..q_end].parse::<u32>() {
+                    if q < 95 {
+                        return format!("{}-l95{}", &url[..i], &url[q_end..]);
+                    }
+                }
+                return url;
+            }
+        }
+        i += 1;
+    }
+    url
 }
 
 #[derive(Default, Clone, Copy)]
@@ -261,7 +377,7 @@ pub fn extract_palette_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Dynami
     }
 }
 
-/// Decodes cover artwork once, extracts its 3-color palette, resizes, and rounds corners.
+/// Decodes cover artwork once, extracts its 3-color palette, trims letterbox bars, crops 1:1, resizes, and rounds corners.
 pub fn prepare_large_cover(
     raw_bytes: &[u8],
     max_size: u32,
@@ -276,24 +392,62 @@ pub fn prepare_large_cover(
     let palette = extract_palette_from_rgba(32, 32, tiny.as_raw());
     drop(tiny);
 
-    let (orig_w, orig_h) = decoded.dimensions();
+    let mut rgba_img = trim_crop_and_resize(decoded, max_size)?;
+    let (w, h) = rgba_img.dimensions();
+    let radius = (w.min(h) as f32 * corner_radius_ratio).clamp(4.0, 64.0);
+    apply_rounded_corners(rgba_img.as_mut(), w, h, radius);
+
+    Some(PreparedCover {
+        width: w,
+        height: h,
+        rgba: rgba_img.into_raw(),
+        palette,
+    })
+}
+
+/// Decodes a list/card thumbnail once, trims letterbox bars, crops it square, resizes with `Lanczos3`, and rounds corners.
+pub fn prepare_thumbnail(
+    raw_bytes: &[u8],
+    target_px: u32,
+    corner_radius_ratio: f32,
+) -> Option<PreparedThumbnail> {
+    if target_px == 0 || raw_bytes.is_empty() {
+        return None;
+    }
+
+    let decoded = image::load_from_memory(raw_bytes).ok()?;
+    let mut rgba_img = trim_crop_and_resize(decoded, target_px)?;
+    let (w, h) = rgba_img.dimensions();
+    let radius = (w.min(h) as f32 * corner_radius_ratio).clamp(4.0, 36.0);
+    apply_rounded_corners(rgba_img.as_mut(), w, h, radius);
+
+    Some(PreparedThumbnail {
+        width: w,
+        height: h,
+        rgba: rgba_img.into_raw(),
+    })
+}
+
+fn trim_crop_and_resize(decoded: image::DynamicImage, target_px: u32) -> Option<image::RgbaImage> {
+    let trimmed = trim_black_letterbox(decoded);
+    let (orig_w, orig_h) = trimmed.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return None;
     }
 
-    let aspect = orig_w as f32 / orig_h as f32;
-    let cropped = if (0.75..=1.35).contains(&aspect) && orig_w != orig_h {
+    let cropped = if orig_w != orig_h {
         let side = orig_w.min(orig_h);
         let x0 = (orig_w - side) / 2;
         let y0 = (orig_h - side) / 2;
-        decoded.crop_imm(x0, y0, side, side)
+        trimmed.crop_imm(x0, y0, side, side)
     } else {
-        decoded
+        trimmed
     };
 
     let (cw, ch) = cropped.dimensions();
-    let fitted = if cw > max_size || ch > max_size {
-        cropped.resize(max_size, max_size, FilterType::Triangle)
+    let downscaled = cw > target_px || ch > target_px;
+    let fitted = if downscaled {
+        cropped.resize(target_px, target_px, FilterType::Lanczos3)
     } else {
         cropped
     };
@@ -303,16 +457,116 @@ pub fn prepare_large_cover(
     if w == 0 || h == 0 {
         return None;
     }
+    if downscaled {
+        apply_subtle_unsharp(&mut rgba_img, 0.28);
+    }
+    Some(rgba_img)
+}
 
-    let radius = (w.min(h) as f32 * corner_radius_ratio).clamp(4.0, 48.0);
-    apply_rounded_corners(rgba_img.as_mut(), w, h, radius);
+fn apply_subtle_unsharp(img: &mut image::RgbaImage, amount: f32) {
+    let (w, h) = img.dimensions();
+    if w < 3 || h < 3 || amount <= 0.0 {
+        return;
+    }
+    let src = img.as_raw().clone();
+    let dst = img.as_mut();
+    let w_us = w as usize;
+    let h_us = h as usize;
 
-    Some(PreparedCover {
-        width: w,
-        height: h,
-        rgba: rgba_img.into_raw(),
-        palette,
-    })
+    for y in 0..h_us {
+        let y0 = y.saturating_sub(1);
+        let y2 = (y + 1).min(h_us - 1);
+        for x in 0..w_us {
+            let x0 = x.saturating_sub(1);
+            let x2 = (x + 1).min(w_us - 1);
+            let center_idx = (y * w_us + x) * 4;
+            for c in 0..3 {
+                let mut sum = 0.0f32;
+                for ny in [y0, y, y2] {
+                    for nx in [x0, x, x2] {
+                        sum += f32::from(src[(ny * w_us + nx) * 4 + c]);
+                    }
+                }
+                let blur = sum / 9.0;
+                let orig = f32::from(src[center_idx + c]);
+                let sharpened = orig + amount * (orig - blur);
+                dst[center_idx + c] = sharpened.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn trim_black_letterbox(img: image::DynamicImage) -> image::DynamicImage {
+    let (w, h) = img.dimensions();
+    if w <= h || h < 32 || w < 16 {
+        return img;
+    }
+
+    let band = (h / 8).clamp(4, 60);
+    let top_avg = range_mean_luma(&img, w, 0, band, 1);
+    let bot_avg = range_mean_luma(&img, w, h - band, h, 1);
+    let mid_avg = range_mean_luma(&img, w, h / 4, (h * 3) / 4, 2);
+    if top_avg >= 14.0 || bot_avg >= 14.0 || mid_avg <= 26.0 {
+        return img;
+    }
+
+    let max_trim = (h / 5).max(1);
+    let mut top_trim = 0u32;
+    while top_trim < max_trim && row_mean_luma(&img, w, top_trim) < 16.0 {
+        top_trim += 1;
+    }
+    let mut bot_trim = 0u32;
+    while bot_trim < max_trim && row_mean_luma(&img, w, h - 1 - bot_trim) < 16.0 {
+        bot_trim += 1;
+    }
+
+    let new_h = h.saturating_sub(top_trim + bot_trim);
+    if top_trim > 0 && bot_trim > 0 && new_h >= h / 2 {
+        img.crop_imm(0, top_trim, w, new_h)
+    } else {
+        img
+    }
+}
+
+fn range_mean_luma(
+    img: &image::DynamicImage,
+    w: u32,
+    y_start: u32,
+    y_end: u32,
+    y_step: u32,
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut y = y_start;
+    while y < y_end {
+        sum += row_mean_luma(img, w, y);
+        count += 1;
+        y += y_step.max(1);
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f32
+    }
+}
+
+fn row_mean_luma(img: &image::DynamicImage, w: u32, y: u32) -> f32 {
+    let x_step = (w / 32).max(1);
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut x = 0u32;
+    while x < w {
+        let px = img.get_pixel(x, y);
+        let luma = 0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+        sum += luma;
+        count += 1;
+        x += x_step;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        sum / count as f32
+    }
 }
 
 fn apply_rounded_corners(rgba: &mut [u8], width: u32, height: u32, radius: f32) {
@@ -442,14 +696,17 @@ mod tests {
         let upgraded = upgrade_cover_art_url(src, 544);
         assert_eq!(
             upgraded,
-            "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj"
+            "https://lh3.googleusercontent.com/abc123=w544-h544-l95-rj"
         );
 
-        let already_large = "https://lh3.googleusercontent.com/abc123=w544-h544-l90-rj";
+        let already_large = "https://lh3.googleusercontent.com/abc123=w544-h544-l95-rj";
         assert_eq!(upgrade_cover_art_url(already_large, 544), already_large);
 
         let ytimg = "https://i.ytimg.com/vi/HOxWN893k9k/hqdefault.jpg";
-        assert_eq!(upgrade_cover_art_url(ytimg, 544), ytimg);
+        assert_eq!(
+            upgrade_cover_art_url(ytimg, 544),
+            "https://i.ytimg.com/vi/HOxWN893k9k/maxresdefault.jpg"
+        );
     }
 
     #[test]
@@ -540,5 +797,113 @@ mod tests {
             ((prepared.height / 2 * prepared.width + prepared.width / 2) * 4 + 3) as usize;
         assert_eq!(prepared.rgba[center_idx], 255);
         assert!(prepared.palette.primary.r > prepared.palette.primary.b);
+    }
+
+    #[test]
+    fn upgrades_google_s_param_and_ytimg_thumbnails() {
+        let s_url = "https://lh3.googleusercontent.com/abc=s120-c-k-c0x00ffffff-no-rj";
+        assert_eq!(
+            upgrade_cover_art_url(s_url, 256),
+            "https://lh3.googleusercontent.com/abc=s256-c-k-c0x00ffffff-no-rj"
+        );
+        let yt_mq = "https://i.ytimg.com/vi/abc123/mqdefault.jpg";
+        assert_eq!(
+            upgrade_cover_art_url(yt_mq, 256),
+            "https://i.ytimg.com/vi/abc123/hq720.jpg"
+        );
+        let q_url = "https://lh3.googleusercontent.com/xyz=w544-h544-l90-rj";
+        assert_eq!(
+            upgrade_cover_art_url(q_url, 720),
+            "https://lh3.googleusercontent.com/xyz=w720-h720-l95-rj"
+        );
+    }
+
+    #[test]
+    fn strips_ytimg_sqp_and_builds_high_res_candidate_chain() {
+        let sqp_url = "https://i.ytimg.com/vi/HOxWN893k9k/sddefault.jpg?sqp=-oaymwE1CKgBEF5IVfKriqkDKAgBFQAAiEIYAXABwAEG8AEB-AH-CYAC0AWKAgwIABABGDkgZShWMA8=&rs=AOn4CLC_example";
+        let cands = artwork_candidate_urls(sqp_url, 1080);
+        assert_eq!(
+            cands,
+            vec![
+                "https://i.ytimg.com/vi/HOxWN893k9k/maxresdefault.jpg",
+                "https://i.ytimg.com/vi/HOxWN893k9k/hq720.jpg",
+                "https://i.ytimg.com/vi/HOxWN893k9k/sddefault.jpg",
+                "https://i.ytimg.com/vi/HOxWN893k9k/hqdefault.jpg",
+                sqp_url,
+            ]
+        );
+        let thumb_cands = artwork_candidate_urls(sqp_url, 384);
+        assert_eq!(
+            thumb_cands,
+            vec![
+                "https://i.ytimg.com/vi/HOxWN893k9k/hq720.jpg",
+                "https://i.ytimg.com/vi/HOxWN893k9k/sddefault.jpg",
+                "https://i.ytimg.com/vi/HOxWN893k9k/hqdefault.jpg",
+                sqp_url,
+            ]
+        );
+    }
+
+    #[test]
+    fn unsharp_preserves_dimensions_alpha_and_enhances_edge_contrast() {
+        let mut img = RgbaImage::new(8, 8);
+        for (x, _y, p) in img.enumerate_pixels_mut() {
+            let v = if x < 4 { 40 } else { 200 };
+            *p = Rgba([v, v, v, 180]);
+        }
+        apply_subtle_unsharp(&mut img, 0.3);
+        assert_eq!(img.dimensions(), (8, 8));
+        assert!(img.get_pixel(3, 4)[0] < 40);
+        assert!(img.get_pixel(4, 4)[0] > 200);
+        assert_eq!(img.get_pixel(3, 4)[3], 180);
+        assert_eq!(img.get_pixel(4, 4)[3], 180);
+    }
+
+    #[test]
+    fn trims_horizontal_black_letterbox_bars_before_square_crop() {
+        let mut img = RgbaImage::new(480, 360);
+        for (x, y, pixel) in img.enumerate_pixels_mut() {
+            if !(45..315).contains(&y) {
+                *pixel = Rgba([0, 0, 0, 255]);
+            } else {
+                let _ = x;
+                *pixel = Rgba([210, 90, 60, 255]);
+            }
+        }
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .expect("encode letterboxed PNG");
+
+        let cover =
+            prepare_large_cover(encoded.get_ref(), 400, 0.055).expect("trim and crop cover");
+        assert_eq!(cover.width, cover.height);
+        let top_mid_idx = ((10 * cover.width + cover.width / 2) * 4) as usize;
+        assert!(
+            cover.rgba[top_mid_idx] > 180,
+            "top bar should be trimmed so artwork color fills top edge (got r={})",
+            cover.rgba[top_mid_idx]
+        );
+    }
+
+    #[test]
+    fn prepares_square_lanczos_thumbnail_from_rectangular_png() {
+        let mut img = RgbaImage::new(480, 270);
+        for pixel in img.pixels_mut() {
+            *pixel = Rgba([60, 140, 240, 255]);
+        }
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut encoded, ImageFormat::Png)
+            .expect("encode test PNG");
+
+        let prepared =
+            prepare_thumbnail(encoded.get_ref(), 256, 0.08).expect("prepare square thumb");
+        assert_eq!(prepared.width, prepared.height);
+        assert!(prepared.width <= 256);
+        assert_eq!(prepared.rgba[3], 0);
+        let center_idx =
+            ((prepared.height / 2 * prepared.width + prepared.width / 2) * 4 + 3) as usize;
+        assert_eq!(prepared.rgba[center_idx], 255);
     }
 }

@@ -1,4 +1,5 @@
-# Sample configuration for YouRust (copy to %APPDATA%\yourust\config.toml)
+# Sample configuration for YouRust
+# Place next to yourust.exe (portable) or at %APPDATA%\yourust\config.toml
 
 [general]
 log_level = "info"
@@ -19,4 +20,9 @@ show_translation = true
 
 [platform]
 close_to_tray = true
+smtc = true
+tray = true
+global_hotkeys = true
+single_instance = true
 discord_rpc = false
+discord_client_id = ""

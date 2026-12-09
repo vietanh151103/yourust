@@ -16,6 +16,7 @@ iced.workspace = true
 image.workspace = true
 log.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 toml.workspace = true
 thiserror.workspace = true
@@ -24,3 +25,6 @@ yourust-player.workspace = true
 yourust-lyrics.workspace = true
 yourust-translit.workspace = true
 yourust-platform.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

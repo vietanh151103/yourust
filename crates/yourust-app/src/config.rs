@@ -17,12 +17,110 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Global UI & lyrics font family selectable at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFont {
+    #[default]
+    SegoeUiVariable,
+    Bahnschrift,
+    SegoeUi,
+    Calibri,
+    Georgia,
+    Consolas,
+}
+
+impl UiFont {
+    /// All selectable fonts exposed in the settings UI.
+    pub const ALL: [Self; 6] = [
+        Self::SegoeUiVariable,
+        Self::Bahnschrift,
+        Self::SegoeUi,
+        Self::Calibri,
+        Self::Georgia,
+        Self::Consolas,
+    ];
+
+    /// Windows system font family name passed to `iced`.
+    pub const fn family_name(self) -> &'static str {
+        match self {
+            Self::SegoeUiVariable => "Segoe UI Variable",
+            Self::Bahnschrift => "Bahnschrift",
+            Self::SegoeUi => "Segoe UI",
+            Self::Calibri => "Calibri",
+            Self::Georgia => "Georgia",
+            Self::Consolas => "Consolas",
+        }
+    }
+
+    /// Full display label in font pickers.
+    pub const fn label(self) -> &'static str {
+        self.family_name()
+    }
+
+    /// Short compact label for sidebar / pill toggles.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::SegoeUiVariable => "Hiện đại",
+            Self::Bahnschrift => "Hình học",
+            Self::SegoeUi => "Cổ điển",
+            Self::Calibri => "Mềm mại",
+            Self::Georgia => "Serif",
+            Self::Consolas => "Mono",
+        }
+    }
+
+    /// Encodes the font choice as a compact `u8` for lock-free global state.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::SegoeUiVariable => 0,
+            Self::Bahnschrift => 1,
+            Self::SegoeUi => 2,
+            Self::Calibri => 3,
+            Self::Georgia => 4,
+            Self::Consolas => 5,
+        }
+    }
+
+    /// Decodes a `u8` index back into a [`UiFont`].
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Bahnschrift,
+            2 => Self::SegoeUi,
+            3 => Self::Calibri,
+            4 => Self::Georgia,
+            5 => Self::Consolas,
+            _ => Self::SegoeUiVariable,
+        }
+    }
+
+    /// Cycles to the next font in [`Self::ALL`].
+    pub fn next(self) -> Self {
+        let idx = Self::ALL
+            .iter()
+            .position(|f| *f == self)
+            .map(|i| (i + 1) % Self::ALL.len())
+            .unwrap_or(0);
+        Self::ALL[idx]
+    }
+
+    /// Builds an [`iced::Font`] with the requested weight.
+    pub fn iced_font(self, weight: iced::font::Weight) -> iced::Font {
+        iced::Font {
+            family: iced::font::Family::Name(self.family_name()),
+            weight,
+            ..iced::Font::DEFAULT
+        }
+    }
+}
+
 /// General application settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub log_level: LogLevel,
     pub theme: ThemeMode,
+    pub font: UiFont,
 }
 
 /// Audio playback settings.
@@ -58,14 +156,25 @@ pub struct LyricsConfig {
 #[serde(default)]
 pub struct PlatformConfig {
     pub close_to_tray: bool,
+    pub smtc: bool,
+    pub tray: bool,
+    pub global_hotkeys: bool,
+    pub single_instance: bool,
     pub discord_rpc: bool,
+    /// Discord application client id (required only when `discord_rpc = true`).
+    pub discord_client_id: String,
 }
 
 impl Default for PlatformConfig {
     fn default() -> Self {
         Self {
             close_to_tray: true,
+            smtc: true,
+            tray: true,
+            global_hotkeys: true,
+            single_instance: true,
             discord_rpc: false,
+            discord_client_id: String::new(),
         }
     }
 }
@@ -102,6 +211,12 @@ impl AppConfig {
         if self.playback.js_runtime.trim().is_empty() {
             self.playback.js_runtime = "node".to_string();
         }
+        self.platform.discord_client_id = self
+            .platform
+            .discord_client_id
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
     }
 
     /// Parses configuration from a TOML string and applies sanitization.
@@ -191,5 +306,26 @@ js_runtime = "   "
         assert_eq!(loaded, original);
 
         let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn ui_font_roundtrips_and_cycles() {
+        assert_eq!(UiFont::default(), UiFont::SegoeUiVariable);
+        let mut cur = UiFont::SegoeUiVariable;
+        for (idx, expected) in UiFont::ALL.iter().enumerate() {
+            assert_eq!(UiFont::from_u8(expected.to_u8()), *expected);
+            assert_eq!(cur, *expected, "cycle mismatch at index {idx}");
+            assert!(!expected.family_name().is_empty());
+            assert!(!expected.short_label().is_empty());
+            cur = cur.next();
+        }
+        assert_eq!(cur, UiFont::SegoeUiVariable);
+
+        let raw = r#"
+[general]
+font = "bahnschrift"
+"#;
+        let parsed = AppConfig::from_toml_str(raw).expect("font TOML should parse");
+        assert_eq!(parsed.general.font, UiFont::Bahnschrift);
     }
 }
