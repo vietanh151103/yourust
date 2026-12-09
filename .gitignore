@@ -1,6 +1,7 @@
 # Build artifacts
 /target/
 **/target/
+/dist/
 
 # Secrets & cookies (never commit)
 *cookie*.txt

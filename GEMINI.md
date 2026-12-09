@@ -84,11 +84,12 @@ Trong lúc chờ, **không làm việc đó**. Hãy làm tiếp các phần khô
 - Tên app là **YouRust** (tên crate/binary: `yourust`). Dùng tên này ở mọi nơi: workspace, crate, cửa sổ, tray, README. Không đưa tên hoặc logo YouTube vào tên app hay giao diện; chỉ ghi "không liên kết với YouTube/Google" ở README.
 
 ## 9. Skill của dự án
-Skill nằm ở `.agent/skills/`. Antigravity tự phát hiện theo mô tả; khi tác vụ khớp mô tả của skill nào thì **đọc SKILL.md của skill đó trước khi làm**. Nếu không thấy skill được nạp, tự đọc thẳng các file này.
+Skill nằm ở `.agents/skills/`. Antigravity tự phát hiện theo mô tả; khi tác vụ khớp mô tả của skill nào thì **đọc SKILL.md của skill đó trước khi làm**. Nếu không thấy skill được nạp, tự đọc thẳng các file này.
 - `yourust-task-runner`: quy trình một nhiệm vụ, giới hạn vòng lặp, mẫu báo cáo, prompt tiếp theo. Dùng ở đầu MỌI prompt.
 - `yourust-permission-gate`: khi nào phải xin phép, mẫu xin phép, quy tắc bí mật, kiểm tra crate.
 - `yourust-auth-playback`: đăng nhập WebView2, cookie, mpv + yt-dlp, kiểm tra chất lượng stream (T0, T2, T5).
 - `yourust-lyrics`: chuỗi fallback, khớp bài, định dạng, hiệu ứng (T8, T9, T11).
 - `yourust-translit`: pinyin và romanization tiếng Hàn, test case (T10).
 - `yourust-lightweight-ui`: ngân sách hiệu năng, quy tắc vẽ, cách đo (T4, T7, T11, T13).
+- `yourust-ui-design`: hệ thống thiết kế (tokens màu, chữ, khoảng cách, chuyển động), danh sách màn hình, checklist rà soát, quy trình chụp ảnh kiểm tra (T4, T7, T11, T12). Đọc TRƯỚC khi viết bất kỳ code giao diện nào.
 Khi skill và GEMINI.md/SPEC.md mâu thuẫn, GEMINI.md và SPEC.md thắng; ghi chỗ mâu thuẫn vào PROGRESS.md.

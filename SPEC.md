@@ -41,16 +41,18 @@ Cargo workspace, các crate tách biệt:
 | Radio, hàng chờ, tự phát bài tiếp | Có |
 | Lịch sử nghe, trang nghệ sĩ, album | Có |
 | Phím media, tray, phím tắt, Discord RPC, mini player | Có |
+| Chuyển Bài hát ↔ Video (cửa sổ video libmpv riêng đồng bộ, giải mã phần cứng GPU) | Có (nâng cấp sau T13) |
 | Podcast | Ưu tiên thấp, làm sau |
 | Tải nhạc offline, lưu audio lâu dài | **KHÔNG** |
 | Chặn quảng cáo | **KHÔNG** (Premium đã không có quảng cáo) |
-| Xem video, upload nhạc cá nhân | **KHÔNG** (ngoài phạm vi) |
+| Upload nhạc cá nhân | **KHÔNG** (ngoài phạm vi) |
 
-## Giao diện (cảm hứng Apple Music)
-- Sidebar trái: Nghe ngay, Duyệt, Thư viện, Playlist. Thanh player cố định phía dưới.
-- Trang "Đang phát": ảnh bìa lớn bo góc đổ bóng, lyric bên phải, chuyển cảnh mượt.
+## Giao diện (cảm hứng Apple Music + Liquid Glass)
+- Thiết kế phong cách Apple Music kết hợp bề mặt Liquid Glass (panel kính nổi bo góc mềm, viền sáng tinh tế, nút capsule, lưới card album/playlist ngang).
+- Sidebar trái: Nghe ngay, Duyệt, Thư viện, Playlist. Thanh player kính nổi phía dưới.
+- Trang "Đang phát": ảnh bìa lớn sắc nét (720px Lanczos3) bo góc đổ bóng, lyric bên phải, chuyển cảnh mượt.
 - Nền động: lấy màu chủ đạo từ ảnh bìa, gradient mờ, đổi mượt khi đổi bài. Về sau nâng lên shader chuyển động chậm, render độ phân giải thấp (khoảng 1/4) rồi phóng lên.
-- Chế độ sáng/tối theo hệ thống. Thumbnail nhỏ (khoảng 120px), cache xuống đĩa, giải mã một lần.
+- Chế độ sáng/tối theo hệ thống. Thumbnail sắc nét (khoảng 256px cho HiDPI, crop vuông + Lanczos3), cache xuống đĩa, giải mã một lần.
 - **Chỉ vẽ lại khi có thay đổi**, thanh tiến trình cập nhật khoảng 2 lần/giây.
 
 ## Lyric
