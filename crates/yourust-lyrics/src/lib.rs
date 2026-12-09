@@ -1,34 +1,43 @@
-//! Lyrics provider, parser, matching, and sync skeleton for YouRust.
-//!
-//! Parsers, providers, matching, and disk cache are scheduled for T8 and T9.
+//! Lyrics providers, LRC/TTML/QRC/KRC/YRC parsers, fuzzy matching, disk cache, and fallback service.
 
-use serde::{Deserialize, Serialize};
+pub mod betterlyrics;
+pub mod binilyrics;
+pub mod cache;
+pub mod http;
+pub mod krc;
+pub mod lrc;
+pub mod lrclib;
+pub mod matching;
+pub mod model;
+pub mod providers;
+pub mod qrc;
+pub mod service;
+pub mod ttml;
+pub mod unison;
+pub mod util;
+pub mod yrc;
 
-/// Animation preset for lyrics display and background rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LyricEffectPreset {
-    #[default]
-    Full,
-    Light,
-    Off,
-}
-
-/// Visibility toggles for the three lyric layers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LyricLayers {
-    pub show_original: bool,
-    pub show_translit: bool,
-    pub show_translation: bool,
-}
-
-impl Default for LyricLayers {
-    fn default() -> Self {
-        Self {
-            show_original: true,
-            show_translit: true,
-            show_translation: true,
-        }
-    }
-}
+pub use betterlyrics::BetterLyricsProvider;
+pub use binilyrics::BiniLyricsProvider;
+pub use cache::LyricsCache;
+pub use http::LyricsHttpClient;
+#[cfg(windows)]
+pub use http::WinHttpLyricsClient;
+pub use krc::{decode_krc_bytes, parse_krc_bytes, parse_krc_text};
+pub use lrc::{parse_lrc, parse_plain_lyrics};
+pub use lrclib::LrclibProvider;
+pub use matching::{
+    detect_variant_tags, normalize_artist, normalize_title, score_candidate, MatchCandidate,
+    MatchScore, VariantFlags,
+};
+pub use model::{
+    LyricEffectPreset, LyricFormat, LyricLayers, LyricLine, LyricWord, LyricsDocument, LyricsError,
+    LyricsProvider, TrackQuery,
+};
+pub use providers::{KugouProvider, NeteaseProvider, PlainLyricsProvider, QqMusicProvider};
+pub use qrc::parse_qrc;
+pub use service::{populate_transliterations, LyricsService};
+pub use ttml::parse_ttml;
+pub use unison::UnisonProvider;
+pub use util::{merge_roman_lrc, merge_translation_lrc};
+pub use yrc::parse_yrc;

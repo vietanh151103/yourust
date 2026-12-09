@@ -6,3 +6,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+any_ascii.workspace = true
+pinyin.workspace = true

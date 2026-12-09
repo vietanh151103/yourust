@@ -1,0 +1,812 @@
+//! Sequential fallback orchestrator combining disk cache, providers, and plain fallback.
+
+use crate::betterlyrics::BetterLyricsProvider;
+use crate::binilyrics::BiniLyricsProvider;
+use crate::cache::LyricsCache;
+use crate::lrclib::LrclibProvider;
+use crate::model::{LyricFormat, LyricsDocument, LyricsError, LyricsProvider, TrackQuery};
+use crate::providers::{KugouProvider, NeteaseProvider, QqMusicProvider};
+use crate::unison::UnisonProvider;
+use log::{debug, info, warn};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use yourust_translit::{
+    is_cantonese_tag, looks_like_cantonese_lyrics, transliterate_line, transliterate_word_tokens,
+};
+
+/// Populates missing line- and word-level transliterations once for the entire document,
+/// preserving provider-supplied romanizations and skipping Cantonese/Japanese/Latin tracks.
+pub fn populate_transliterations(doc: &mut LyricsDocument) -> bool {
+    if doc.lines.is_empty() {
+        return false;
+    }
+
+    let line_refs: Vec<&str> = doc.lines.iter().map(|l| l.text.as_str()).collect();
+    let is_cantonese = doc.language.as_deref().is_some_and(is_cantonese_tag)
+        || looks_like_cantonese_lyrics(&line_refs);
+
+    let mut changed = false;
+    for line in &mut doc.lines {
+        if line.roman.is_some() {
+            continue;
+        }
+        if !line.words.is_empty() {
+            let word_refs: Vec<&str> = line.words.iter().map(|w| w.text.as_str()).collect();
+            let res = transliterate_word_tokens(&line.text, &word_refs, is_cantonese);
+            if let Some(full) = res.line_roman {
+                line.roman = Some(full);
+                changed = true;
+            }
+            for (word, rom) in line.words.iter_mut().zip(res.word_romans) {
+                if word.roman.is_none() && rom.is_some() {
+                    word.roman = rom;
+                    changed = true;
+                }
+            }
+        } else if let Some(full) = transliterate_line(&line.text, is_cantonese) {
+            line.roman = Some(full);
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+/// Resolves lyrics by checking disk cache first, then querying providers sequentially.
+pub struct LyricsService {
+    cache: LyricsCache,
+    providers: Vec<Box<dyn LyricsProvider>>,
+    plain_fallback: Option<Box<dyn LyricsProvider>>,
+    unofficial_enabled: AtomicBool,
+}
+
+impl LyricsService {
+    /// Builds a [`LyricsService`] with an explicit ordered provider chain (unofficial disabled).
+    pub fn new(cache_dir: PathBuf, providers: Vec<Box<dyn LyricsProvider>>) -> Self {
+        Self::with_providers_and_config(cache_dir, providers, false, None)
+    }
+
+    /// Builds a [`LyricsService`] with custom providers, unofficial toggle, and plain fallback.
+    pub fn with_providers_and_config(
+        cache_dir: PathBuf,
+        providers: Vec<Box<dyn LyricsProvider>>,
+        enable_unofficial: bool,
+        plain_fallback: Option<Box<dyn LyricsProvider>>,
+    ) -> Self {
+        Self {
+            cache: LyricsCache::new(cache_dir),
+            providers,
+            plain_fallback,
+            unofficial_enabled: AtomicBool::new(enable_unofficial),
+        }
+    }
+
+    /// Builds the default provider chain (LRCLIB + optional QQ/NetEase/Kugou, OFF by default).
+    pub fn with_default_providers(cache_dir: PathBuf) -> Self {
+        Self::with_default_providers_and_plain(cache_dir, false, None)
+    }
+
+    /// Builds the default provider chain with an explicit unofficial toggle and plain fallback.
+    #[cfg(windows)]
+    pub fn with_default_providers_and_plain(
+        cache_dir: PathBuf,
+        enable_unofficial: bool,
+        plain_fallback: Option<Box<dyn LyricsProvider>>,
+    ) -> Self {
+        use crate::http::WinHttpLyricsClient;
+
+        let providers: Vec<Box<dyn LyricsProvider>> = vec![
+            Box::new(BetterLyricsProvider::new(WinHttpLyricsClient::new())),
+            Box::new(BiniLyricsProvider::new(WinHttpLyricsClient::new())),
+            Box::new(UnisonProvider::new(WinHttpLyricsClient::new())),
+            Box::new(LrclibProvider::new(WinHttpLyricsClient::new())),
+            Box::new(QqMusicProvider::new(WinHttpLyricsClient::new())),
+            Box::new(NeteaseProvider::new(WinHttpLyricsClient::new())),
+            Box::new(KugouProvider::new(WinHttpLyricsClient::new())),
+        ];
+        Self::with_providers_and_config(cache_dir, providers, enable_unofficial, plain_fallback)
+    }
+
+    /// Non-Windows fallback constructor (plain fallback + disk cache only).
+    #[cfg(not(windows))]
+    pub fn with_default_providers_and_plain(
+        cache_dir: PathBuf,
+        enable_unofficial: bool,
+        plain_fallback: Option<Box<dyn LyricsProvider>>,
+    ) -> Self {
+        Self::with_providers_and_config(cache_dir, Vec::new(), enable_unofficial, plain_fallback)
+    }
+
+    /// Returns whether optional unofficial providers (QQ, NetEase, Kugou) are enabled.
+    pub fn unofficial_providers_enabled(&self) -> bool {
+        self.unofficial_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Dynamically enables or disables optional unofficial providers without restart.
+    pub fn set_unofficial_providers_enabled(&self, enabled: bool) {
+        self.unofficial_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Fetches lyrics for `query` sequentially along the SPEC fallback chain and caches hits.
+    pub fn fetch(&self, query: &TrackQuery) -> Result<Option<LyricsDocument>, LyricsError> {
+        let unofficial_on = self.unofficial_providers_enabled();
+        let mut cached_fallback: Option<LyricsDocument> = None;
+
+        if let Some(mut cached) = self.cache.get_lyrics(query) {
+            let use_cache = !unofficial_on || cached.format != LyricFormat::Plain;
+            if use_cache {
+                if populate_transliterations(&mut cached) {
+                    if let Err(err) = self.cache.put_lyrics(query, &cached) {
+                        warn!("failed to persist backfilled transliteration cache: {err}");
+                    }
+                }
+                info!(
+                    "lyrics loaded from disk cache (provider={}, format={:?}, lines={}, offset={}ms)",
+                    cached.provider,
+                    cached.format,
+                    cached.lines.len(),
+                    cached.offset_ms
+                );
+                return Ok(Some(cached));
+            }
+            cached_fallback = Some(cached);
+        }
+
+        let mut best_line_fallback: Option<LyricsDocument> = None;
+        let mut best_plain_fallback: Option<LyricsDocument> = cached_fallback;
+        let mut last_err: Option<LyricsError> = None;
+
+        if unofficial_on {
+            // 1. Word-synced providers first (QQ QRC, NetEase YRC, Kugou KRC) sequentially.
+            for provider in self.providers.iter().filter(|p| p.supports_word_sync()) {
+                match provider.fetch(query) {
+                    Ok(Some(doc)) if doc.format == LyricFormat::WordSynced => {
+                        return Ok(Some(self.finalize_hit(query, doc)));
+                    }
+                    Ok(Some(doc)) if doc.format == LyricFormat::LineSynced => {
+                        if best_line_fallback.is_none() {
+                            best_line_fallback = Some(doc);
+                        }
+                    }
+                    Ok(Some(doc)) => {
+                        if best_plain_fallback.is_none() {
+                            best_plain_fallback = Some(doc);
+                        }
+                    }
+                    Ok(None) => {
+                        debug!("lyrics provider={} returned no match", provider.name());
+                    }
+                    Err(LyricsError::RateLimited) => {
+                        warn!(
+                            "lyrics provider={} returned HTTP 429; skipping it",
+                            provider.name()
+                        );
+                    }
+                    Err(err) => {
+                        warn!("lyrics provider={} failed: {err}", provider.name());
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            // 2. Line-synced official provider (LRCLIB) before unofficial LRC fallbacks.
+            for provider in self
+                .providers
+                .iter()
+                .filter(|p| !p.supports_word_sync() && !p.is_unofficial())
+            {
+                match provider.fetch(query) {
+                    Ok(Some(doc)) if doc.format != LyricFormat::Plain => {
+                        return Ok(Some(self.finalize_hit(query, doc)));
+                    }
+                    Ok(Some(doc)) => {
+                        if best_plain_fallback.is_none() {
+                            best_plain_fallback = Some(doc);
+                        }
+                    }
+                    Ok(None) => {
+                        debug!("lyrics provider={} returned no match", provider.name());
+                    }
+                    Err(LyricsError::RateLimited) => {
+                        warn!(
+                            "lyrics provider={} returned HTTP 429; continuing fallback chain",
+                            provider.name()
+                        );
+                        last_err = Some(LyricsError::RateLimited);
+                    }
+                    Err(err) => {
+                        warn!("lyrics provider={} failed: {err}", provider.name());
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            if let Some(doc) = best_line_fallback {
+                return Ok(Some(self.finalize_hit(query, doc)));
+            }
+        } else {
+            // Unofficial providers OFF: only official providers (Unison, LRCLIB) sequentially.
+            for provider in self.providers.iter().filter(|p| !p.is_unofficial()) {
+                match provider.fetch(query) {
+                    Ok(Some(doc)) if doc.format != LyricFormat::Plain => {
+                        return Ok(Some(self.finalize_hit(query, doc)));
+                    }
+                    Ok(Some(doc)) => {
+                        if best_plain_fallback.is_none() {
+                            best_plain_fallback = Some(doc);
+                        }
+                    }
+                    Ok(None) => {
+                        debug!("lyrics provider={} returned no match", provider.name());
+                    }
+                    Err(LyricsError::RateLimited) => {
+                        warn!(
+                            "lyrics provider={} returned HTTP 429; continuing fallback chain",
+                            provider.name()
+                        );
+                        last_err = Some(LyricsError::RateLimited);
+                    }
+                    Err(err) => {
+                        warn!("lyrics provider={} failed: {err}", provider.name());
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        // 3. Untimed plain lyrics fallback (YouTube Music lyrics sheet if available).
+        if let Some(ref plain_provider) = self.plain_fallback {
+            match plain_provider.fetch(query) {
+                Ok(Some(doc)) => {
+                    return Ok(Some(self.finalize_hit(query, doc)));
+                }
+                Ok(None) => {
+                    debug!(
+                        "plain fallback provider={} returned no match",
+                        plain_provider.name()
+                    );
+                }
+                Err(LyricsError::RateLimited) => {
+                    warn!(
+                        "plain fallback provider={} returned HTTP 429",
+                        plain_provider.name()
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "plain fallback provider={} failed: {err}",
+                        plain_provider.name()
+                    );
+                    if last_err.is_none() {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(doc) = best_plain_fallback {
+            return Ok(Some(self.finalize_hit(query, doc)));
+        }
+
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    fn finalize_hit(&self, query: &TrackQuery, mut doc: LyricsDocument) -> LyricsDocument {
+        if let Some(saved_offset) = self.cache.get_offset_ms(query) {
+            doc.offset_ms = saved_offset;
+        }
+        let _ = populate_transliterations(&mut doc);
+        info!(
+            "lyrics loaded from provider={} format={:?} lines={}",
+            doc.provider,
+            doc.format,
+            doc.lines.len()
+        );
+        if let Err(err) = self.cache.put_lyrics(query, &doc) {
+            warn!("failed to cache lyrics on disk: {err}");
+        }
+        doc
+    }
+
+    /// Saves a manual timing offset (`offset_ms`) for `query` onto disk.
+    pub fn save_offset_ms(&self, query: &TrackQuery, offset_ms: i64) -> Result<(), LyricsError> {
+        self.cache.set_offset_ms(query, offset_ms)
+    }
+
+    /// Queries a single explicitly selected lyrics provider (bypassing stale cache from others).
+    pub fn fetch_from_provider(
+        &self,
+        query: &TrackQuery,
+        provider_name: &str,
+    ) -> Result<Option<LyricsDocument>, LyricsError> {
+        let target = provider_name.trim();
+        if target.is_empty() {
+            return self.fetch(query);
+        }
+
+        if let Some(provider) = self
+            .providers
+            .iter()
+            .find(|p| p.name().eq_ignore_ascii_case(target))
+        {
+            return match provider.fetch(query)? {
+                Some(doc) => Ok(Some(self.finalize_hit(query, doc))),
+                None => Ok(None),
+            };
+        }
+
+        if let Some(ref plain_provider) = self.plain_fallback {
+            if plain_provider.name().eq_ignore_ascii_case(target) {
+                return match plain_provider.fetch(query)? {
+                    Some(doc) => Ok(Some(self.finalize_hit(query, doc))),
+                    None => Ok(None),
+                };
+            }
+        }
+
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{LyricLine, LyricWord};
+    use crate::providers::PlainLyricsProvider;
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    struct CountingProvider {
+        calls: Arc<AtomicUsize>,
+        result: Option<LyricsDocument>,
+        tag: &'static str,
+        unofficial: bool,
+        word_sync: bool,
+    }
+
+    impl LyricsProvider for CountingProvider {
+        fn name(&self) -> &'static str {
+            self.tag
+        }
+
+        fn is_unofficial(&self) -> bool {
+            self.unofficial
+        }
+
+        fn supports_word_sync(&self) -> bool {
+            self.word_sync
+        }
+
+        fn fetch(&self, _query: &TrackQuery) -> Result<Option<LyricsDocument>, LyricsError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.result.clone())
+        }
+    }
+
+    fn line_doc(provider: &str) -> LyricsDocument {
+        LyricsDocument {
+            provider: provider.to_string(),
+            format: LyricFormat::LineSynced,
+            lines: vec![LyricLine {
+                start_ms: 2_000,
+                end_ms: Some(5_000),
+                text: "First synced line".to_string(),
+                words: Vec::new(),
+                roman: None,
+                translation: None,
+            }],
+            offset_ms: 0,
+            matched_title: Some("Song".to_string()),
+            matched_artist: Some("Artist".to_string()),
+            duration_secs: Some(180),
+            language: None,
+            attribution: None,
+        }
+    }
+
+    fn word_doc(provider: &str) -> LyricsDocument {
+        LyricsDocument {
+            provider: provider.to_string(),
+            format: LyricFormat::WordSynced,
+            lines: vec![LyricLine {
+                start_ms: 2_000,
+                end_ms: Some(4_000),
+                text: "Word synced".to_string(),
+                words: vec![LyricWord {
+                    start_ms: 2_000,
+                    end_ms: 3_000,
+                    text: "Word ".to_string(),
+                    roman: None,
+                }],
+                roman: None,
+                translation: Some("Lời dịch".to_string()),
+            }],
+            offset_ms: 0,
+            matched_title: Some("Song".to_string()),
+            matched_artist: Some("Artist".to_string()),
+            duration_secs: Some(180),
+            language: None,
+            attribution: None,
+        }
+    }
+
+    #[test]
+    fn runs_providers_sequentially_caches_hit_and_persists_offset() {
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("lyrics-service-unit");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let service = LyricsService::new(
+            tmp_dir.clone(),
+            vec![
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&first_calls),
+                    result: None,
+                    tag: "mock-first",
+                    unofficial: false,
+                    word_sync: false,
+                }),
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&second_calls),
+                    result: Some(line_doc("mock-second")),
+                    tag: "mock-second",
+                    unofficial: false,
+                    word_sync: false,
+                }),
+            ],
+        );
+
+        let query = TrackQuery {
+            title: "Song (Remastered)".to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_secs: Some(180),
+            track_id: None,
+        };
+
+        let fetched = service
+            .fetch(&query)
+            .expect("first fetch")
+            .expect("lyrics present");
+        assert_eq!(fetched.provider, "mock-second");
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+
+        service.save_offset_ms(&query, 350).expect("save offset");
+
+        let cached = service
+            .fetch(&query)
+            .expect("second fetch")
+            .expect("cached lyrics");
+        assert_eq!(cached.offset_ms, 350);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn skips_unofficial_when_disabled_and_falls_back_through_chain_when_enabled() {
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("lyrics-fallback-chain");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let lrclib_calls = Arc::new(AtomicUsize::new(0));
+        let qq_calls = Arc::new(AtomicUsize::new(0));
+        let netease_calls = Arc::new(AtomicUsize::new(0));
+        let ytm_calls = Arc::new(AtomicUsize::new(0));
+        let ytm_calls_inner = Arc::clone(&ytm_calls);
+
+        let plain = PlainLyricsProvider::new("ytm", move |_q| {
+            ytm_calls_inner.fetch_add(1, Ordering::SeqCst);
+            Ok(Some("Static line one\nStatic line two".to_string()))
+        });
+
+        let service = LyricsService::with_providers_and_config(
+            tmp_dir.clone(),
+            vec![
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&lrclib_calls),
+                    result: None,
+                    tag: "lrclib",
+                    unofficial: false,
+                    word_sync: false,
+                }),
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&qq_calls),
+                    result: None,
+                    tag: "qq_music",
+                    unofficial: true,
+                    word_sync: true,
+                }),
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&netease_calls),
+                    result: Some(word_doc("netease")),
+                    tag: "netease",
+                    unofficial: true,
+                    word_sync: true,
+                }),
+            ],
+            false,
+            Some(Box::new(plain)),
+        );
+
+        let query = TrackQuery {
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_secs: Some(180),
+            track_id: Some("vid1".to_string()),
+        };
+
+        // Unofficial disabled: skips QQ/NetEase, falls back from LRCLIB miss to YTM plain lyrics.
+        let doc1 = service.fetch(&query).expect("fetch 1").expect("plain hit");
+        assert_eq!(doc1.provider, "ytm");
+        assert_eq!(doc1.format, LyricFormat::Plain);
+        assert_eq!(lrclib_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(qq_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(netease_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ytm_calls.load(Ordering::SeqCst), 1);
+
+        // Enable unofficial providers: tries QQ (miss) -> moves to NetEase YRC (word-synced hit).
+        service.set_unofficial_providers_enabled(true);
+        let doc2 = service
+            .fetch(&query)
+            .expect("fetch 2")
+            .expect("netease word hit");
+        assert_eq!(doc2.provider, "netease");
+        assert_eq!(doc2.format, LyricFormat::WordSynced);
+        assert_eq!(doc2.lines[0].translation.as_deref(), Some("Lời dịch"));
+        assert_eq!(qq_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(netease_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn populates_and_caches_transliterations_while_respecting_provider_and_cantonese() {
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("lyrics-translit-cache");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let mut canto_doc = LyricsDocument {
+            provider: "qq_music".to_string(),
+            format: LyricFormat::LineSynced,
+            lines: vec![LyricLine {
+                start_ms: 1_000,
+                end_ms: Some(3_000),
+                text: "喜欢你".to_string(),
+                words: Vec::new(),
+                roman: None,
+                translation: None,
+            }],
+            offset_ms: 0,
+            matched_title: None,
+            matched_artist: None,
+            duration_secs: None,
+            language: Some("yue".to_string()),
+            attribution: None,
+        };
+        assert!(!populate_transliterations(&mut canto_doc));
+        assert_eq!(canto_doc.lines[0].roman, None);
+
+        let ko_calls = Arc::new(AtomicUsize::new(0));
+        let ko_doc = LyricsDocument {
+            provider: "netease".to_string(),
+            format: LyricFormat::WordSynced,
+            lines: vec![
+                LyricLine {
+                    start_ms: 1_000,
+                    end_ms: Some(3_000),
+                    text: "음악".to_string(),
+                    words: vec![
+                        LyricWord {
+                            start_ms: 1_000,
+                            end_ms: 1_500,
+                            text: "음".to_string(),
+                            roman: None,
+                        },
+                        LyricWord {
+                            start_ms: 1_500,
+                            end_ms: 2_500,
+                            text: "악".to_string(),
+                            roman: None,
+                        },
+                    ],
+                    roman: None,
+                    translation: None,
+                },
+                LyricLine {
+                    start_ms: 4_000,
+                    end_ms: Some(6_000),
+                    text: "사랑해".to_string(),
+                    words: Vec::new(),
+                    roman: Some("provider-custom-roman".to_string()),
+                    translation: None,
+                },
+            ],
+            offset_ms: 0,
+            matched_title: Some("Music".to_string()),
+            matched_artist: Some("Tester".to_string()),
+            duration_secs: Some(180),
+            language: None,
+            attribution: None,
+        };
+
+        let service = LyricsService::new(
+            tmp_dir.clone(),
+            vec![Box::new(CountingProvider {
+                calls: Arc::clone(&ko_calls),
+                result: Some(ko_doc),
+                tag: "netease",
+                unofficial: false,
+                word_sync: true,
+            })],
+        );
+
+        let query = TrackQuery {
+            title: "Music".to_string(),
+            artist: "Tester".to_string(),
+            album: None,
+            duration_secs: Some(180),
+            track_id: None,
+        };
+
+        let first = service.fetch(&query).expect("fetch 1").expect("doc 1");
+        assert_eq!(first.lines[0].roman.as_deref(), Some("eumak"));
+        assert_eq!(first.lines[0].words[0].roman.as_deref(), Some("eu"));
+        assert_eq!(first.lines[0].words[1].roman.as_deref(), Some("mak"));
+        assert_eq!(
+            first.lines[1].roman.as_deref(),
+            Some("provider-custom-roman")
+        );
+
+        // Cached copy must preserve computed transliterations with zero extra provider calls.
+        let cached = service.fetch(&query).expect("fetch 2").expect("doc 2");
+        assert_eq!(cached.lines[0].roman.as_deref(), Some("eumak"));
+        assert_eq!(cached.lines[0].words[1].roman.as_deref(), Some("mak"));
+        assert_eq!(ko_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn prefers_unison_word_synced_over_lrclib_and_falls_back_when_missing() {
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("lyrics-unison-priority");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let unison_calls = Arc::new(AtomicUsize::new(0));
+        let lrclib_calls = Arc::new(AtomicUsize::new(0));
+
+        let service_hit = LyricsService::new(
+            tmp_dir.join("hit"),
+            vec![
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&unison_calls),
+                    result: Some(word_doc("unison")),
+                    tag: "unison",
+                    unofficial: false,
+                    word_sync: true,
+                }),
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&lrclib_calls),
+                    result: Some(line_doc("lrclib")),
+                    tag: "lrclib",
+                    unofficial: false,
+                    word_sync: false,
+                }),
+            ],
+        );
+
+        let query = TrackQuery {
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_secs: Some(180),
+            track_id: Some("Ugr4KKK_SqY".to_string()),
+        };
+
+        let first = service_hit
+            .fetch(&query)
+            .expect("unison priority fetch")
+            .expect("unison hit");
+        assert_eq!(first.provider, "unison");
+        assert_eq!(first.format, LyricFormat::WordSynced);
+        assert_eq!(unison_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(lrclib_calls.load(Ordering::SeqCst), 0);
+
+        let unison_miss_calls = Arc::new(AtomicUsize::new(0));
+        let lrclib_fb_calls = Arc::new(AtomicUsize::new(0));
+        let service_miss = LyricsService::new(
+            tmp_dir.join("miss"),
+            vec![
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&unison_miss_calls),
+                    result: None,
+                    tag: "unison",
+                    unofficial: false,
+                    word_sync: true,
+                }),
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&lrclib_fb_calls),
+                    result: Some(line_doc("lrclib")),
+                    tag: "lrclib",
+                    unofficial: false,
+                    word_sync: false,
+                }),
+            ],
+        );
+
+        let second = service_miss
+            .fetch(&query)
+            .expect("lrclib fallback fetch")
+            .expect("lrclib hit");
+        assert_eq!(second.provider, "lrclib");
+        assert_eq!(unison_miss_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(lrclib_fb_calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fetch_from_provider_targets_selected_source() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("yourust_select_svc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let unison_calls = Arc::new(AtomicUsize::new(0));
+        let lrclib_calls = Arc::new(AtomicUsize::new(0));
+        let service = LyricsService::with_providers_and_config(
+            tmp_dir.clone(),
+            vec![
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&unison_calls),
+                    result: Some(word_doc("unison")),
+                    tag: "unison",
+                    unofficial: false,
+                    word_sync: true,
+                }),
+                Box::new(CountingProvider {
+                    calls: Arc::clone(&lrclib_calls),
+                    result: Some(line_doc("lrclib")),
+                    tag: "lrclib",
+                    unofficial: false,
+                    word_sync: false,
+                }),
+            ],
+            false,
+            None,
+        );
+
+        let query = TrackQuery {
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            album: None,
+            duration_secs: Some(180),
+            track_id: Some("J7p4bzqLvCw".to_string()),
+        };
+
+        // Explicit LRCLIB query bypasses Unison directly.
+        let direct = service
+            .fetch_from_provider(&query, "lrclib")
+            .expect("explicit lrclib fetch")
+            .expect("lrclib result");
+        assert_eq!(direct.provider, "lrclib");
+        assert_eq!(lrclib_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(unison_calls.load(Ordering::SeqCst), 0);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}
