@@ -6,12 +6,13 @@ use crate::http::HttpTransport;
 use crate::model::{
     AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistRef, ArtistSummary,
     HomeFeed, HomeSection, LikeStatus, PlaylistDetail, PlaylistId, PlaylistSummary, SearchResults,
-    Thumbnail, TrackDetail, TrackId, TrackSummary,
+    Thumbnail, TrackCounterpart, TrackDetail, TrackId, TrackSummary,
 };
 use crate::rate_limit::RateLimiter;
 use crate::{MusicSource, SourceError};
 use log::{debug, warn};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -37,12 +38,17 @@ const HISTORY_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const RADIO_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const COVER_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const COUNTERPART_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const VIDEO_SEARCH_PARAMS: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
+const SONGS_SEARCH_PARAMS: &str = "EgWKAQIIAWoKEAkQChAFEAMQBA==";
 
 /// YouTube Music client backed by a pluggable [`HttpTransport`], disk cache, and rate limiter.
 pub struct YtmClient<T: HttpTransport> {
     transport: T,
     cache: DiskCache,
     limiter: RateLimiter,
+    cover_limiter: RateLimiter,
+    search_enrich_limiter: RateLimiter,
     auth: RwLock<Option<AuthCookies>>,
 }
 
@@ -69,6 +75,8 @@ impl<T: HttpTransport> YtmClient<T> {
             transport,
             cache: DiskCache::new(cache_dir),
             limiter: RateLimiter::new(min_interval),
+            cover_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(40))),
+            search_enrich_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(350))),
             auth: RwLock::new(None),
         }
     }
@@ -93,7 +101,7 @@ impl<T: HttpTransport> YtmClient<T> {
 
     /// Returns the total number of actual network requests sent so far (cache hits excluded).
     pub fn network_requests(&self) -> u64 {
-        self.limiter.request_count()
+        self.limiter.request_count() + self.search_enrich_limiter.request_count()
     }
 
     fn auth_snapshot(&self) -> Option<AuthCookies> {
@@ -132,7 +140,16 @@ impl<T: HttpTransport> YtmClient<T> {
     }
 
     fn post_innertube(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
-        self.limiter.acquire();
+        self.post_innertube_with_limiter(url, payload, &self.limiter)
+    }
+
+    fn post_innertube_with_limiter(
+        &self,
+        url: &str,
+        payload: &Value,
+        limiter: &RateLimiter,
+    ) -> Result<Value, SourceError> {
+        limiter.acquire();
 
         let mut header_owned: Vec<(&str, String)> = vec![
             ("Origin", ORIGIN.to_string()),
@@ -195,7 +212,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                 "search query cannot be empty".to_string(),
             ));
         }
-        let cache_key = format!("{}:{}", self.auth_scope(), trimmed.to_ascii_lowercase());
+        let cache_key = format!("v2:{}:{}", self.auth_scope(), trimmed.to_ascii_lowercase());
         if let Some(mut cached) = self.cache.get_json::<SearchResults>("search", &cache_key) {
             cached.from_cache = true;
             debug!("search cache hit for `{trimmed}`");
@@ -208,6 +225,33 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         });
         let root = self.post_innertube(SEARCH_URL, &payload)?;
         let mut results = parse_search_results(&root);
+
+        if results.tracks.is_empty() || results.tracks.iter().any(|t| t.duration_secs.is_none()) {
+            let songs_payload = json!({
+                "context": Self::innertube_context(),
+                "query": trimmed,
+                "params": SONGS_SEARCH_PARAMS,
+            });
+            match self.post_innertube_with_limiter(
+                SEARCH_URL,
+                &songs_payload,
+                &self.search_enrich_limiter,
+            ) {
+                Ok(songs_root) => {
+                    let songs_results = parse_search_results(&songs_root);
+                    if !songs_results.tracks.is_empty() {
+                        results.tracks = merge_search_tracks(results.tracks, songs_results.tracks);
+                    }
+                }
+                Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    debug!("songs-filtered search enrichment skipped: {err}");
+                }
+            }
+        }
+
         results.from_cache = false;
         if let Err(err) = self
             .cache
@@ -436,15 +480,33 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": Self::innertube_context(),
             "videoId": trimmed,
             "playlistId": playlist_id,
+            "enablePersistentPlaylistPanel": true,
             "isAudioOnly": true,
         });
         let root = self.post_innertube(NEXT_URL, &payload)?;
-        let tracks = parse_radio_tracks(&root);
-        if let Err(err) = self
-            .cache
-            .put_json("radio", &cache_key, RADIO_CACHE_TTL, &tracks)
-        {
-            warn!("failed to cache radio queue: {err}");
+        let mut tracks = parse_radio_tracks(&root);
+        if tracks.is_empty() || (tracks.len() == 1 && tracks[0].id.0 == trimmed) {
+            let mix_payload = json!({
+                "context": Self::innertube_context(),
+                "videoId": trimmed,
+                "playlistId": format!("RD{trimmed}"),
+                "enablePersistentPlaylistPanel": true,
+                "isAudioOnly": true,
+            });
+            if let Ok(mix_root) = self.post_innertube(NEXT_URL, &mix_payload) {
+                let mix_tracks = parse_radio_tracks(&mix_root);
+                if !mix_tracks.is_empty() {
+                    tracks = mix_tracks;
+                }
+            }
+        }
+        if !tracks.is_empty() {
+            if let Err(err) = self
+                .cache
+                .put_json("radio", &cache_key, RADIO_CACHE_TTL, &tracks)
+            {
+                warn!("failed to cache radio queue: {err}");
+            }
         }
         Ok(tracks)
     }
@@ -485,7 +547,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             return Ok(cached);
         }
 
-        self.limiter.acquire();
+        self.cover_limiter.acquire();
         let resp = self
             .transport
             .get_bytes(trimmed, &[("Referer", "https://music.youtube.com/")])?;
@@ -502,6 +564,437 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             warn!("failed to cache cover bytes: {err}");
         }
         Ok(resp.bytes)
+    }
+
+    fn get_track_lyrics(&self, id: &TrackId) -> Result<Option<String>, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        if let Some(cached) = self.cache.get_json::<Option<String>>("lyrics", trimmed) {
+            debug!("ytm lyrics cache hit for `{trimmed}`");
+            return Ok(cached);
+        }
+
+        let next_payload = json!({
+            "context": Self::innertube_context(),
+            "videoId": trimmed,
+            "isAudioOnly": true,
+        });
+        let next_root = self.post_innertube(NEXT_URL, &next_payload)?;
+        let Some(browse_id) = find_lyrics_browse_id(&next_root) else {
+            let _ = self
+                .cache
+                .put_json("lyrics", trimmed, METADATA_CACHE_TTL, &None::<String>);
+            return Ok(None);
+        };
+
+        let browse_payload = json!({
+            "context": Self::innertube_context(),
+            "browseId": browse_id,
+        });
+        let browse_root = self.post_innertube(BROWSE_URL, &browse_payload)?;
+        let lyrics = extract_description_lyrics(&browse_root);
+        if let Err(err) = self
+            .cache
+            .put_json("lyrics", trimmed, METADATA_CACHE_TTL, &lyrics)
+        {
+            warn!("failed to cache ytm plain lyrics: {err}");
+        }
+        Ok(lyrics)
+    }
+
+    fn resolve_counterpart(
+        &self,
+        id: &TrackId,
+        title: Option<&str>,
+        artist: Option<&str>,
+        duration_secs: Option<u32>,
+    ) -> Result<Option<TrackCounterpart>, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+
+        let cache_key = format!("{}:{trimmed}", self.auth_scope());
+        if let Some(cached) = self
+            .cache
+            .get_json::<Option<TrackCounterpart>>("counterparts", &cache_key)
+        {
+            debug!("counterpart cache hit for `{trimmed}`");
+            return Ok(cached);
+        }
+
+        let playlist_id = format!("RDAMVM{trimmed}");
+        let next_payload = json!({
+            "context": Self::innertube_context(),
+            "videoId": trimmed,
+            "playlistId": playlist_id,
+            "enablePersistentPlaylistPanel": true,
+            "isAudioOnly": true,
+        });
+        let next_root = self.post_innertube(NEXT_URL, &next_payload)?;
+        let mut result = parse_counterpart_from_next(trimmed, &next_root);
+
+        if result.is_none() {
+            if let Some(raw_title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+                let query = match artist.map(str::trim).filter(|a| !a.is_empty()) {
+                    Some(a) => format!("{raw_title} {a}"),
+                    None => raw_title.to_string(),
+                };
+                let search_payload = json!({
+                    "context": Self::innertube_context(),
+                    "query": query,
+                    "params": VIDEO_SEARCH_PARAMS,
+                });
+                let search_root = self.post_innertube(SEARCH_URL, &search_payload)?;
+                let candidates = parse_search_results(&search_root).tracks;
+                if let Some(mv_id) = pick_best_music_video_candidate(
+                    trimmed,
+                    raw_title,
+                    artist,
+                    duration_secs,
+                    &candidates,
+                ) {
+                    result = Some(TrackCounterpart {
+                        source_id: trimmed.to_string(),
+                        video_id: Some(mv_id),
+                        audio_id: Some(trimmed.to_string()),
+                        via: "video_search".to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Err(err) =
+            self.cache
+                .put_json("counterparts", &cache_key, COUNTERPART_CACHE_TTL, &result)
+        {
+            warn!("failed to cache track counterpart: {err}");
+        }
+        Ok(result)
+    }
+}
+
+/// Extracts paired `ATV` <-> `OMV` video IDs from InnerTube `/youtubei/v1/next` `playlistPanelVideoWrapperRenderer`.
+pub fn parse_counterpart_from_next(
+    target_video_id: &str,
+    root: &Value,
+) -> Option<TrackCounterpart> {
+    let trimmed = target_video_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    find_counterpart_wrapper(trimmed, root)
+}
+
+fn find_counterpart_wrapper(target_video_id: &str, val: &Value) -> Option<TrackCounterpart> {
+    match val {
+        Value::Object(map) => {
+            if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                if let Some(cp) = parse_wrapper_renderer(target_video_id, wrapper) {
+                    return Some(cp);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_counterpart_wrapper(target_video_id, child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_counterpart_wrapper(target_video_id, item)),
+        _ => None,
+    }
+}
+
+fn extract_panel_video_id_and_type(renderer: &Value) -> Option<(String, Option<&str>)> {
+    let vid = renderer
+        .get("videoId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mv_type = renderer
+        .get("navigationEndpoint")
+        .and_then(|n| n.get("watchEndpoint"))
+        .and_then(|w| w.get("watchEndpointMusicSupportedConfigs"))
+        .and_then(|c| c.get("watchEndpointMusicConfig"))
+        .and_then(|m| m.get("musicVideoType"))
+        .and_then(Value::as_str);
+    Some((vid.to_string(), mv_type))
+}
+
+fn parse_wrapper_renderer(target_video_id: &str, wrapper: &Value) -> Option<TrackCounterpart> {
+    let primary_renderer = wrapper
+        .get("primaryRenderer")
+        .and_then(|p| p.get("playlistPanelVideoRenderer"))?;
+    let (primary_id, primary_type) = extract_panel_video_id_and_type(primary_renderer)?;
+
+    let counterparts = wrapper.get("counterpart")?.as_array()?;
+    for entry in counterparts {
+        let Some(cp_renderer) = entry
+            .get("counterpartRenderer")
+            .and_then(|c| c.get("playlistPanelVideoRenderer"))
+        else {
+            continue;
+        };
+        let Some((cp_id, cp_type)) = extract_panel_video_id_and_type(cp_renderer) else {
+            continue;
+        };
+        if primary_id == cp_id {
+            continue;
+        }
+        if primary_id != target_video_id && cp_id != target_video_id {
+            continue;
+        }
+
+        let primary_is_video = matches!(
+            primary_type,
+            Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC")
+        );
+        let cp_is_audio = matches!(cp_type, Some("MUSIC_VIDEO_TYPE_ATV"));
+
+        let (audio_id, video_id) = if primary_is_video || cp_is_audio {
+            (Some(cp_id), Some(primary_id))
+        } else {
+            (Some(primary_id), Some(cp_id))
+        };
+
+        return Some(TrackCounterpart {
+            source_id: target_video_id.to_string(),
+            video_id,
+            audio_id,
+            via: "counterpart_renderer".to_string(),
+        });
+    }
+    None
+}
+
+/// Scores YouTube Music `Videos` search candidates to pick the Official Music Video (`OMV`) for a song.
+pub fn pick_best_music_video_candidate(
+    source_id: &str,
+    title: &str,
+    artist: Option<&str>,
+    duration_secs: Option<u32>,
+    candidates: &[TrackSummary],
+) -> Option<String> {
+    let clean_source_title = strip_title_brackets(title);
+    let source_title_lower = clean_source_title.to_lowercase();
+    let raw_source_lower = title.to_lowercase();
+    let source_tokens = normalize_tokens(&clean_source_title);
+    let artist_tokens = artist
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(normalize_tokens)
+        .unwrap_or_default();
+
+    let mut best: Option<(i32, String)> = None;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        let cand_id = cand.id.0.trim();
+        if cand_id.is_empty() || cand_id == source_id {
+            continue;
+        }
+
+        let cand_title_lower = cand.title.to_lowercase();
+        let cand_tokens = normalize_tokens(&cand.title);
+
+        let title_overlap = count_token_overlap(&source_tokens, &cand_tokens);
+        let title_substring = !source_title_lower.is_empty()
+            && (cand_title_lower.contains(&source_title_lower)
+                || source_title_lower.contains(&cand_title_lower));
+
+        if title_overlap == 0 && !title_substring {
+            continue;
+        }
+
+        let mut score: i32 = 0;
+
+        if !source_tokens.is_empty() {
+            let ratio_pts = ((title_overlap * 45) / source_tokens.len()).min(45) as i32;
+            score += ratio_pts;
+        } else if title_substring {
+            score += 35;
+        }
+
+        if !artist_tokens.is_empty() {
+            let cand_artist_text = format!("{} {}", cand.artists.join(" "), cand.title);
+            let cand_artist_tokens = normalize_tokens(&cand_artist_text);
+            let artist_overlap = count_token_overlap(&artist_tokens, &cand_artist_tokens);
+            if artist_overlap > 0 {
+                score += 35;
+            }
+        }
+
+        if cand_title_lower.contains("official music video") {
+            score += 30;
+        } else if cand_title_lower.contains("official video") {
+            score += 24;
+        } else if cand_title_lower.contains("music video")
+            || cand_title_lower.contains(" mv")
+            || cand_title_lower.contains("(mv)")
+            || cand_title_lower.contains("[mv]")
+            || cand_title_lower.contains("m/v")
+        {
+            score += 16;
+        }
+
+        let negative_rules: &[(&[&str], i32)] = &[
+            (&["lyric", "lyrics"], -45),
+            (&["official audio", "audio"], -35),
+            (&["cover"], -30),
+            (
+                &[
+                    "karaoke",
+                    "reaction",
+                    "sped up",
+                    "slowed",
+                    "nightcore",
+                    "shorts",
+                ],
+                -40,
+            ),
+            (&["live"], -25),
+            (&["remix"], -25),
+        ];
+
+        for (keywords, penalty) in negative_rules {
+            let cand_has = keywords.iter().any(|kw| cand_title_lower.contains(kw));
+            let source_has = keywords.iter().any(|kw| raw_source_lower.contains(kw));
+            if cand_has && !source_has {
+                score += *penalty;
+            }
+        }
+
+        if let (Some(src_dur), Some(cand_dur)) = (duration_secs, cand.duration_secs) {
+            let diff = i64::from(cand_dur) - i64::from(src_dur);
+            if (-25..=120).contains(&diff) {
+                score += 20;
+            } else if !(-45..=240).contains(&diff) {
+                score -= 60;
+            }
+        }
+
+        score += 10 - (idx.min(10) as i32);
+
+        if score >= 30 {
+            let replace = match best {
+                Some((best_score, _)) => score > best_score,
+                None => true,
+            };
+            if replace {
+                best = Some((score, cand_id.to_string()));
+            }
+        }
+    }
+
+    best.map(|(_, id)| id)
+}
+
+fn strip_title_brackets(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut paren_depth = 0u32;
+    let mut bracket_depth = 0u32;
+    for ch in title.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            _ if paren_depth == 0 && bracket_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        title.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if !current.is_empty() {
+            if !tokens.contains(&current) {
+                tokens.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if !current.is_empty() && !tokens.contains(&current) {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn count_token_overlap(a: &[String], b: &[String]) -> usize {
+    a.iter().filter(|tok| b.contains(tok)).count()
+}
+
+fn find_lyrics_browse_id(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(browse_id) = map.get("browseId").and_then(Value::as_str) {
+                if browse_id.starts_with("MPLYt") {
+                    return Some(browse_id.to_string());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = find_lyrics_browse_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_lyrics_browse_id),
+        _ => None,
+    }
+}
+
+fn extract_description_lyrics(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
+                if let Some(runs) = shelf
+                    .get("description")
+                    .and_then(|d| d.get("runs"))
+                    .and_then(Value::as_array)
+                {
+                    let mut text = String::new();
+                    for run in runs {
+                        if let Some(part) = run.get("text").and_then(Value::as_str) {
+                            text.push_str(part);
+                        }
+                    }
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = extract_description_lyrics(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(extract_description_lyrics),
+        _ => None,
     }
 }
 
@@ -551,6 +1044,171 @@ pub fn parse_duration_secs(text: &str) -> Option<u32> {
     } else {
         Some(first * 60 + second)
     }
+}
+
+/// Parses spoken durations from accessibility labels (`"3 minutes, 45 seconds"`, `"1 giờ 2 phút 5 giây"`, or embedded `"3:45"`).
+pub fn parse_spoken_duration_secs(label: &str) -> Option<u32> {
+    for token in label.split(|c: char| !c.is_ascii_digit() && c != ':') {
+        if token.contains(':') {
+            if let Some(secs) = parse_duration_secs(token) {
+                return Some(secs);
+            }
+        }
+    }
+
+    let tokens: Vec<String> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    let mut hours = 0u32;
+    let mut mins = 0u32;
+    let mut secs = 0u32;
+    let mut found_unit = false;
+
+    for pair in tokens.windows(2) {
+        let Ok(num) = pair[0].parse::<u32>() else {
+            continue;
+        };
+        let unit = pair[1].as_str();
+        if matches!(unit, "giờ" | "tiếng" | "hour" | "hours" | "hr" | "hrs") {
+            hours = num;
+            found_unit = true;
+        } else if matches!(unit, "phút" | "minute" | "minutes" | "min" | "mins") {
+            mins = num;
+            found_unit = true;
+        } else if matches!(unit, "giây" | "second" | "seconds" | "sec" | "secs") {
+            secs = num;
+            found_unit = true;
+        }
+    }
+
+    found_unit.then_some(hours * 3600 + mins * 60 + secs)
+}
+
+fn extract_accessibility_duration(val: Option<&Value>) -> Option<u32> {
+    let label = val?
+        .get("accessibility")?
+        .get("accessibilityData")?
+        .get("label")?
+        .as_str()?;
+    parse_spoken_duration_secs(label)
+}
+
+fn extract_duration_from_item_fallback(item: &Value) -> Option<u32> {
+    if let Some(overlays) = item.get("thumbnailOverlays").and_then(Value::as_array) {
+        for overlay in overlays {
+            if let Some(renderer) = overlay.get("thumbnailOverlayTimeStatusRenderer") {
+                let text = collect_runs_text(renderer.get("text"));
+                if let Some(secs) = parse_duration_secs(&text) {
+                    return Some(secs);
+                }
+                if let Some(secs) = extract_accessibility_duration(renderer.get("text")) {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+
+    if let Some(cols) = item.get("flexColumns").and_then(Value::as_array) {
+        for col in cols {
+            if let Some(secs) = extract_accessibility_duration(
+                col.get("musicResponsiveListItemFlexColumnRenderer")
+                    .and_then(|r| r.get("text")),
+            ) {
+                return Some(secs);
+            }
+        }
+    }
+
+    if let Some(cols) = item.get("fixedColumns").and_then(Value::as_array) {
+        for col in cols {
+            if let Some(secs) = extract_accessibility_duration(
+                col.get("musicResponsiveListItemFixedColumnRenderer")
+                    .and_then(|r| r.get("text")),
+            ) {
+                return Some(secs);
+            }
+        }
+    }
+
+    extract_accessibility_duration(Some(item))
+}
+
+fn extract_two_row_card_duration(val: Option<&Value>) -> Option<u32> {
+    let val = val?;
+    let joined = collect_runs_text(Some(val));
+    if let Some(secs) = parse_duration_secs(&joined) {
+        return Some(secs);
+    }
+    if let Some(runs) = val.get("runs").and_then(Value::as_array) {
+        for run in runs {
+            if let Some(text) = run.get("text").and_then(Value::as_str) {
+                if let Some(secs) = parse_duration_secs(text) {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Combines top unfiltered search hits with `Songs`-filtered hits so track rows
+/// have complete durations, album refs, and square artwork.
+fn merge_search_tracks(
+    unfiltered: Vec<TrackSummary>,
+    songs_only: Vec<TrackSummary>,
+) -> Vec<TrackSummary> {
+    use std::collections::{HashMap, HashSet};
+
+    let songs_by_id: HashMap<String, &TrackSummary> =
+        songs_only.iter().map(|s| (s.id.0.clone(), s)).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<TrackSummary> = Vec::with_capacity(unfiltered.len() + songs_only.len());
+    let mut deferred_without_duration: Vec<TrackSummary> = Vec::new();
+
+    for mut track in unfiltered {
+        if let Some(song_meta) = songs_by_id.get(&track.id.0) {
+            if track.duration_secs.is_none() {
+                track.duration_secs = song_meta.duration_secs;
+            }
+            if track.album.is_none() {
+                track.album = song_meta.album.clone();
+            }
+            if track.artists.is_empty() && !song_meta.artists.is_empty() {
+                track.artists = song_meta.artists.clone();
+                track.artist_refs = song_meta.artist_refs.clone();
+            }
+            if song_meta.thumbnails.len() > track.thumbnails.len() {
+                track.thumbnails = song_meta.thumbnails.clone();
+            }
+        }
+        if track.duration_secs.is_some() {
+            if seen.insert(track.id.0.clone()) {
+                merged.push(track);
+            }
+        } else {
+            deferred_without_duration.push(track);
+        }
+    }
+
+    for song in songs_only {
+        if seen.insert(song.id.0.clone()) {
+            merged.push(song);
+        }
+    }
+
+    if merged.len() < 8 {
+        for track in deferred_without_duration {
+            if seen.insert(track.id.0.clone()) {
+                merged.push(track);
+            }
+        }
+    }
+
+    merged
 }
 
 fn collect_runs_text(val: Option<&Value>) -> String {
@@ -644,6 +1302,85 @@ fn extract_video_id_from_item(item: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn extract_artist_runs(
+    runs: &[Value],
+    artists: &mut Vec<String>,
+    artist_refs: &mut Vec<ArtistRef>,
+    album: &mut Option<AlbumRef>,
+    duration_secs: &mut Option<u32>,
+    allow_unlinked_artist: bool,
+) {
+    for run in runs {
+        let text = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() || text == "•" || text == "," || text == "&" {
+            continue;
+        }
+        if let Some(secs) = parse_duration_secs(text) {
+            if duration_secs.is_none() {
+                *duration_secs = Some(secs);
+            }
+            continue;
+        }
+        if let Some(browse_id) = extract_browse_id_from_run(run) {
+            if browse_id.starts_with("MPREb_") {
+                if album.is_none() {
+                    *album = Some(AlbumRef {
+                        id: Some(AlbumId(browse_id)),
+                        title: text.to_string(),
+                    });
+                }
+            } else if is_artist_browse_id(&browse_id) && !artists.iter().any(|a| a == text) {
+                artists.push(text.to_string());
+                artist_refs.push(ArtistRef {
+                    id: Some(ArtistId(browse_id)),
+                    name: text.to_string(),
+                });
+            }
+        } else if allow_unlinked_artist && is_likely_artist_label(text) && artists.is_empty() {
+            artists.push(text.to_string());
+            artist_refs.push(ArtistRef {
+                id: None,
+                name: text.to_string(),
+            });
+        }
+    }
+}
+
+fn is_artist_browse_id(id: &str) -> bool {
+    id.starts_with("UC") || id.starts_with("MPLAUC")
+}
+
+fn is_likely_artist_label(text: &str) -> bool {
+    if matches!(
+        text,
+        "Song"
+            | "Video"
+            | "Single"
+            | "EP"
+            | "Album"
+            | "Artist"
+            | "Playlist"
+            | "Episode"
+            | "Podcast"
+            | "Profile"
+            | "Bài hát"
+            | "Nghệ sĩ"
+            | "Đĩa đơn"
+            | "Danh sách phát"
+    ) {
+        return false;
+    }
+    if text.len() == 4 && text.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    !(lower.ends_with("plays")
+        || lower.ends_with("views")
+        || lower.ends_with("subscribers")
+        || text.ends_with("lượt xem")
+        || text.ends_with("lượt phát"))
+}
+
 fn parse_list_item_metadata(
     item: &Value,
 ) -> (Vec<String>, Vec<ArtistRef>, Option<AlbumRef>, Option<u32>) {
@@ -652,41 +1389,34 @@ fn parse_list_item_metadata(
     let mut album = None;
     let mut duration_secs = None;
 
-    if let Some(runs) = parse_flex_column_runs(item, 1) {
-        for run in runs {
-            let text = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
-            if text.is_empty() || text == "•" || text == "," || text == "&" {
-                continue;
-            }
-            if let Some(secs) = parse_duration_secs(text) {
-                duration_secs = Some(secs);
-                continue;
-            }
-            if let Some(browse_id) = extract_browse_id_from_run(run) {
-                if browse_id.starts_with("MPREb_") {
-                    album = Some(AlbumRef {
-                        id: Some(AlbumId(browse_id)),
-                        title: text.to_string(),
-                    });
-                } else if browse_id.starts_with("UC") {
-                    artists.push(text.to_string());
-                    artist_refs.push(ArtistRef {
-                        id: Some(ArtistId(browse_id)),
-                        name: text.to_string(),
-                    });
-                }
-            } else if !matches!(
-                text,
-                "Song" | "Video" | "Single" | "EP" | "Album" | "Artist"
-            ) && artists.is_empty()
-                && !text.ends_with("plays")
-                && !text.ends_with("views")
-            {
-                artists.push(text.to_string());
-                artist_refs.push(ArtistRef {
-                    id: None,
-                    name: text.to_string(),
-                });
+    let flex_len = item
+        .get("flexColumns")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+
+    for idx in 1..flex_len {
+        if let Some(runs) = parse_flex_column_runs(item, idx) {
+            if artists.is_empty() {
+                extract_artist_runs(
+                    runs,
+                    &mut artists,
+                    &mut artist_refs,
+                    &mut album,
+                    &mut duration_secs,
+                    idx == 1,
+                );
+            } else {
+                let mut ignored_names = Vec::new();
+                let mut ignored_refs = Vec::new();
+                extract_artist_runs(
+                    runs,
+                    &mut ignored_names,
+                    &mut ignored_refs,
+                    &mut album,
+                    &mut duration_secs,
+                    false,
+                );
             }
         }
     }
@@ -706,11 +1436,25 @@ fn parse_list_item_metadata(
         }
     }
 
+    if duration_secs.is_none() {
+        duration_secs = extract_duration_from_item_fallback(item);
+    }
+
     (artists, artist_refs, album, duration_secs)
 }
 
 fn classify_list_item(
     item: &Value,
+    tracks: &mut Vec<TrackSummary>,
+    albums: &mut Vec<AlbumSummary>,
+    artists: &mut Vec<ArtistSummary>,
+) {
+    classify_list_item_with_context(item, None, tracks, albums, artists);
+}
+
+fn classify_list_item_with_context(
+    item: &Value,
+    inherited_artist: Option<&ArtistRef>,
     tracks: &mut Vec<TrackSummary>,
     albums: &mut Vec<AlbumSummary>,
     artists: &mut Vec<ArtistSummary>,
@@ -729,7 +1473,14 @@ fn classify_list_item(
     let thumbnails = parse_thumbnails(item.get("thumbnail"));
 
     if let Some(video_id) = extract_video_id_from_item(item) {
-        let (artist_names, artist_refs, album, duration_secs) = parse_list_item_metadata(item);
+        let (mut artist_names, mut artist_refs, album, duration_secs) =
+            parse_list_item_metadata(item);
+        if artist_names.is_empty() {
+            if let Some(inherited) = inherited_artist {
+                artist_names.push(inherited.name.clone());
+                artist_refs.push(inherited.clone());
+            }
+        }
         tracks.push(TrackSummary {
             id: TrackId(video_id),
             title,
@@ -753,7 +1504,12 @@ fn classify_list_item(
     };
 
     if browse_id.starts_with("MPREb_") {
-        let (artist_names, _, _, _) = parse_list_item_metadata(item);
+        let (mut artist_names, _, _, _) = parse_list_item_metadata(item);
+        if artist_names.is_empty() {
+            if let Some(inherited) = inherited_artist {
+                artist_names.push(inherited.name.clone());
+            }
+        }
         let year = parse_flex_column_runs(item, 1).and_then(|runs| {
             runs.iter()
                 .filter_map(|r| r.get("text").and_then(Value::as_str))
@@ -768,7 +1524,7 @@ fn classify_list_item(
             year,
             thumbnails,
         });
-    } else if browse_id.starts_with("UC") {
+    } else if is_artist_browse_id(browse_id) {
         let subscribers = parse_flex_column_runs(item, 1).and_then(|runs| {
             runs.iter()
                 .filter_map(|r| r.get("text").and_then(Value::as_str))
@@ -782,6 +1538,70 @@ fn classify_list_item(
             subscribers,
             thumbnails,
         });
+    }
+}
+
+fn extract_card_shelf_artist(card: &Value) -> Option<ArtistRef> {
+    let title_runs = card.get("title")?.get("runs")?.as_array()?;
+    let title_text: String = title_runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect();
+    let clean_name = title_text.trim();
+    if clean_name.is_empty() {
+        return None;
+    }
+
+    let title_browse_id = title_runs
+        .iter()
+        .find_map(extract_browse_id_from_run)
+        .filter(|id| is_artist_browse_id(id));
+
+    let subtitle_lower = collect_runs_text(card.get("subtitle")).to_lowercase();
+    let looks_like_artist = title_browse_id.is_some()
+        || subtitle_lower.contains("artist")
+        || subtitle_lower.contains("monthly")
+        || subtitle_lower.contains("subscriber")
+        || subtitle_lower.contains("nghệ sĩ");
+
+    looks_like_artist.then(|| ArtistRef {
+        id: title_browse_id.map(ArtistId),
+        name: clean_name.to_string(),
+    })
+}
+
+fn walk_search_items<'a>(
+    val: &'a Value,
+    inherited_artist: Option<ArtistRef>,
+    out: &mut Vec<(&'a Value, Option<ArtistRef>)>,
+) {
+    match val {
+        Value::Object(map) => {
+            if let Some(card) = map.get("musicCardShelfRenderer") {
+                let card_artist = extract_card_shelf_artist(card).or(inherited_artist.clone());
+                if let Some(contents) = card.get("contents") {
+                    walk_search_items(contents, card_artist, out);
+                }
+                for (k, child) in map {
+                    if k != "musicCardShelfRenderer" {
+                        walk_search_items(child, inherited_artist.clone(), out);
+                    }
+                }
+                return;
+            }
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                out.push((item, inherited_artist.clone()));
+            }
+            for child in map.values() {
+                walk_search_items(child, inherited_artist.clone(), out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                walk_search_items(child, inherited_artist.clone(), out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -877,13 +1697,14 @@ fn classify_two_row_card(
             .as_deref()
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
+        let duration_secs = extract_two_row_card_duration(card.get("subtitle"));
         tracks.push(TrackSummary {
             id: TrackId(video_id.to_string()),
             title,
             artists,
             artist_refs: Vec::new(),
             album: None,
-            duration_secs: None,
+            duration_secs,
             thumbnails,
         });
         return;
@@ -1045,8 +1866,15 @@ fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) 
 fn walk_panel_videos<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
     match val {
         Value::Object(map) => {
+            if let Some(wrapper) = map.get("playlistPanelVideoWrapperRenderer") {
+                if let Some(primary) = wrapper.get("primaryRenderer") {
+                    walk_panel_videos(primary, out);
+                }
+                return;
+            }
             if let Some(item) = map.get("playlistPanelVideoRenderer") {
                 out.push(item);
+                return;
             }
             for child in map.values() {
                 walk_panel_videos(child, out);
@@ -1066,6 +1894,7 @@ fn parse_radio_tracks(root: &Value) -> Vec<TrackSummary> {
     walk_panel_videos(root, &mut raw_panels);
 
     let mut tracks = Vec::new();
+    let mut seen_ids = HashSet::new();
     for item in raw_panels {
         let Some(video_id) = item.get("videoId").and_then(Value::as_str).or_else(|| {
             item.get("navigationEndpoint")
@@ -1075,6 +1904,9 @@ fn parse_radio_tracks(root: &Value) -> Vec<TrackSummary> {
         }) else {
             continue;
         };
+        if !seen_ids.insert(video_id.to_string()) {
+            continue;
+        }
         let title = collect_runs_text(item.get("title"));
         if title.is_empty() {
             continue;
@@ -1137,12 +1969,13 @@ fn parse_radio_tracks(root: &Value) -> Vec<TrackSummary> {
 
 fn parse_search_results(root: &Value) -> SearchResults {
     let mut raw_items = Vec::new();
-    walk_list_items(root, &mut raw_items);
+    walk_search_items(root, None, &mut raw_items);
 
     let mut results = SearchResults::default();
-    for item in raw_items {
-        classify_list_item(
+    for (item, inherited_artist) in raw_items {
+        classify_list_item_with_context(
             item,
+            inherited_artist.as_ref(),
             &mut results.tracks,
             &mut results.albums,
             &mut results.artists,
@@ -1821,6 +2654,703 @@ mod tests {
 
         let err = client.search("test").expect_err("expected 429 error");
         assert!(matches!(err, SourceError::RateLimited));
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn fetches_and_caches_plain_lyrics_from_innertube_next_and_browse() {
+        let cache_dir = temp_cache_dir("ytm-lyrics-cache");
+        let next_body = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [
+                                {
+                                    "tabRenderer": {
+                                        "title": "Lyrics",
+                                        "endpoint": {
+                                            "browseEndpoint": { "browseId": "MPLYt_ABC123" }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let browse_body = json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        {
+                            "musicDescriptionShelfRenderer": {
+                                "description": {
+                                    "runs": [
+                                        { "text": "First plain line\n" },
+                                        { "text": "Second plain line" }
+                                    ]
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: next_body,
+            },
+            HttpResponse {
+                status: 200,
+                body: browse_body,
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let id = TrackId("VID_LYR_1".to_string());
+        let first = client
+            .get_track_lyrics(&id)
+            .expect("first lyrics call")
+            .expect("lyrics found");
+        assert_eq!(first, "First plain line\nSecond plain line");
+        assert_eq!(client.network_requests(), 2);
+
+        let second = client
+            .get_track_lyrics(&id)
+            .expect("cached lyrics call")
+            .expect("cached lyrics found");
+        assert_eq!(second, first);
+        assert_eq!(client.network_requests(), 2);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parses_counterpart_renderer_atv_to_omv_and_omv_to_atv() {
+        let atv_next = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoWrapperRenderer": {
+                                                            "primaryRenderer": {
+                                                                "playlistPanelVideoRenderer": {
+                                                                    "videoId": "J7p4bzqLvCw",
+                                                                    "navigationEndpoint": {
+                                                                        "watchEndpoint": {
+                                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                                "watchEndpointMusicConfig": {
+                                                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "counterpart": [{
+                                                                "counterpartRenderer": {
+                                                                    "playlistPanelVideoRenderer": {
+                                                                        "videoId": "4NRXx6U8ABQ",
+                                                                        "navigationEndpoint": {
+                                                                            "watchEndpoint": {
+                                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                                    "watchEndpointMusicConfig": {
+                                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let from_atv =
+            parse_counterpart_from_next("J7p4bzqLvCw", &atv_next).expect("ATV -> OMV counterpart");
+        assert_eq!(from_atv.audio_id.as_deref(), Some("J7p4bzqLvCw"));
+        assert_eq!(from_atv.video_id.as_deref(), Some("4NRXx6U8ABQ"));
+        assert_eq!(from_atv.via, "counterpart_renderer");
+
+        let from_omv =
+            parse_counterpart_from_next("4NRXx6U8ABQ", &atv_next).expect("OMV -> ATV counterpart");
+        assert_eq!(from_omv.audio_id.as_deref(), Some("J7p4bzqLvCw"));
+        assert_eq!(from_omv.video_id.as_deref(), Some("4NRXx6U8ABQ"));
+    }
+
+    #[test]
+    fn picks_official_music_video_over_lyrics_audio_and_live() {
+        let mk = |id: &str, title: &str, artist: &str, dur: u32| TrackSummary {
+            id: TrackId(id.to_string()),
+            title: title.to_string(),
+            artists: vec![artist.to_string()],
+            artist_refs: Vec::new(),
+            album: None,
+            duration_secs: Some(dur),
+            thumbnails: Vec::new(),
+        };
+        let candidates = vec![
+            mk("LYRICS_0001", "Blinding Lights (Lyrics)", "The Weeknd", 200),
+            mk(
+                "AUDIO_00002",
+                "Blinding Lights (Official Audio)",
+                "The Weeknd",
+                202,
+            ),
+            mk(
+                "LIVE_000003",
+                "Blinding Lights (Live at Super Bowl)",
+                "The Weeknd",
+                210,
+            ),
+            mk(
+                "4NRXx6U8ABQ",
+                "Blinding Lights (Official Video)",
+                "The Weeknd",
+                263,
+            ),
+        ];
+
+        let picked = pick_best_music_video_candidate(
+            "J7p4bzqLvCw",
+            "Blinding Lights",
+            Some("The Weeknd"),
+            Some(200),
+            &candidates,
+        );
+        assert_eq!(picked.as_deref(), Some("4NRXx6U8ABQ"));
+    }
+
+    #[test]
+    fn resolves_counterpart_via_next_and_falls_back_to_video_search_with_cache() {
+        let cache_dir = temp_cache_dir("ytm-counterpart-cache");
+        let empty_next = json!({ "contents": {} }).to_string();
+        let video_search = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Videos" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "4NRXx6U8ABQ" },
+                                                    "flexColumns": [
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [{ "text": "Blinding Lights (Official Music Video)" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [
+                                                                    { "text": "The Weeknd" },
+                                                                    { "text": " • " },
+                                                                    { "text": "4:23" }
+                                                                ]}
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string();
+
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: empty_next,
+            },
+            HttpResponse {
+                status: 200,
+                body: video_search,
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let first = client
+            .resolve_counterpart(
+                &TrackId("J7p4bzqLvCw".to_string()),
+                Some("Blinding Lights"),
+                Some("The Weeknd"),
+                Some(200),
+            )
+            .expect("first counterpart lookup")
+            .expect("found OMV via video search");
+        assert_eq!(first.video_id.as_deref(), Some("4NRXx6U8ABQ"));
+        assert_eq!(first.audio_id.as_deref(), Some("J7p4bzqLvCw"));
+        assert_eq!(first.via, "video_search");
+        assert_eq!(client.network_requests(), 2);
+
+        let second = client
+            .resolve_counterpart(
+                &TrackId("J7p4bzqLvCw".to_string()),
+                Some("Blinding Lights"),
+                Some("The Weeknd"),
+                Some(200),
+            )
+            .expect("cached counterpart lookup")
+            .expect("cached OMV");
+        assert_eq!(second, first);
+        assert_eq!(client.network_requests(), 2);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn inherits_artist_from_music_card_shelf_for_top_result_songs() {
+        let search_body = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCardShelfRenderer": {
+                                            "title": {
+                                                "runs": [{
+                                                    "text": "Sơn Tùng M-TP",
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "UC3muIvzjhubNpJ4Pn_0kCQw" }
+                                                    }
+                                                }]
+                                            },
+                                            "subtitle": {
+                                                "runs": [{ "text": "Artist • 1.2M monthly audience" }]
+                                            },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "TOP_SONG_11" },
+                                                    "flexColumns": [
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [{ "text": "SUPERCAR" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [
+                                                                    { "text": "Song" },
+                                                                    { "text": " • " },
+                                                                    { "text": "2:35" }
+                                                                ]}
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [{ "text": "7.8M plays" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let parsed = parse_search_results(&search_body);
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].title, "SUPERCAR");
+        assert_eq!(parsed.tracks[0].artists, vec!["Sơn Tùng M-TP"]);
+        assert_eq!(
+            parsed.tracks[0].artist_refs[0]
+                .id
+                .as_ref()
+                .map(|i| i.0.as_str()),
+            Some("UC3muIvzjhubNpJ4Pn_0kCQw")
+        );
+    }
+
+    #[test]
+    fn parses_duration_from_flex_column_2_even_when_artist_present_and_from_accessibility() {
+        let search_body = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicShelfRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "FLEX2_DUR" },
+                                                            "flexColumns": [
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": { "runs": [{ "text": "Nơi Này Có Anh" }] }
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": {
+                                                                            "runs": [{
+                                                                                "text": "Sơn Tùng M-TP",
+                                                                                "navigationEndpoint": {
+                                                                                    "browseEndpoint": { "browseId": "UC3muIvzjhubNpJ4Pn_0kCQw" }
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": { "runs": [{ "text": "m-tp M-TP" }, { "text": " • " }, { "text": "4:21" }] }
+                                                                    }
+                                                                }
+                                                            ]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "A11Y_DUR" },
+                                                            "flexColumns": [
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": { "runs": [{ "text": "Hãy Trao Cho Anh" }] }
+                                                                    }
+                                                                },
+                                                                {
+                                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                                        "text": {
+                                                                            "runs": [{ "text": "Sơn Tùng M-TP Official" }]
+                                                                        }
+                                                                    }
+                                                                }
+                                                            ],
+                                                            "accessibility": {
+                                                                "accessibilityData": {
+                                                                    "label": "Hãy Trao Cho Anh, Sơn Tùng M-TP Official, 4 phút, 6 giây"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let parsed = parse_search_results(&search_body);
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].duration_secs, Some(261));
+        assert_eq!(parsed.tracks[0].artists, vec!["Sơn Tùng M-TP"]);
+        assert_eq!(parsed.tracks[1].duration_secs, Some(246));
+        assert_eq!(parsed.tracks[1].artists, vec!["Sơn Tùng M-TP Official"]);
+    }
+
+    #[test]
+    fn parses_spoken_duration_english_and_vietnamese() {
+        assert_eq!(
+            parse_spoken_duration_secs("3 minutes, 45 seconds"),
+            Some(225)
+        );
+        assert_eq!(
+            parse_spoken_duration_secs("1 hour, 2 minutes, 5 seconds"),
+            Some(3725)
+        );
+        assert_eq!(parse_spoken_duration_secs("4 phút 21 giây"), Some(261));
+        assert_eq!(parse_spoken_duration_secs("Live • 3:45 • Audio"), Some(225));
+        assert_eq!(parse_spoken_duration_secs("Sơn Tùng M-TP Official"), None);
+    }
+
+    #[test]
+    fn enriches_unfiltered_search_with_songs_filter_for_durations_and_albums() {
+        let unfiltered_body = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Songs" }] },
+                                            "contents": [
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "TOP_OK" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "SUPERCAR" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Sơn Tùng M-TP" }, { "text": " • " }, { "text": "2:35" }] } } }
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "NO_DUR_1" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Cơn Mưa Xa Dần" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song" }, { "text": " • " }, { "text": "Sơn Tùng M-TP" }] } } }
+                                                        ]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let songs_body = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Songs" }] },
+                                            "contents": [
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "NO_DUR_1" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Cơn Mưa Xa Dần" }] } } },
+                                                            {
+                                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                                    "text": {
+                                                                        "runs": [
+                                                                            { "text": "Sơn Tùng M-TP" },
+                                                                            { "text": " • " },
+                                                                            { "text": "3:51" }
+                                                                        ]
+                                                                    }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "SONG_2" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Nơi Này Có Anh" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Sơn Tùng M-TP" }, { "text": " • " }, { "text": "4:21" }] } } }
+                                                        ]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("yourust_search_enrich_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: unfiltered_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: songs_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let res = client.search("Son Tung MTP").expect("enriched search");
+        assert!(!res.from_cache);
+        assert_eq!(client.network_requests(), 2);
+        assert_eq!(res.tracks.len(), 3);
+        assert_eq!(res.tracks[0].duration_secs, Some(155));
+        assert_eq!(res.tracks[1].id.0, "NO_DUR_1");
+        assert_eq!(res.tracks[1].duration_secs, Some(231));
+        assert_eq!(res.tracks[2].id.0, "SONG_2");
+        assert_eq!(res.tracks[2].duration_secs, Some(261));
+
+        let cached = client.search("Son Tung MTP").expect("cached enriched");
+        assert!(cached.from_cache);
+        assert_eq!(client.network_requests(), 2);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn radio_queue_skips_wrapper_counterpart_dedups_and_falls_back_to_rd_mix() {
+        let rdamvm_only_seed = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoRenderer": {
+                                                            "videoId": "SEED_1",
+                                                            "title": { "runs": [{ "text": "Seed Song" }] },
+                                                            "longBylineText": { "runs": [{ "text": "Artist A" }] },
+                                                            "lengthText": { "runs": [{ "text": "3:20" }] }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let rd_mix_body = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistPanelVideoWrapperRenderer": {
+                                                                "primaryRenderer": {
+                                                                    "playlistPanelVideoRenderer": {
+                                                                        "videoId": "REC_1",
+                                                                        "title": { "runs": [{ "text": "Recommended One" }] },
+                                                                        "longBylineText": { "runs": [{ "text": "Artist B" }] },
+                                                                        "lengthText": { "runs": [{ "text": "3:45" }] }
+                                                                    }
+                                                                },
+                                                                "counterpart": [{
+                                                                    "counterpartRenderer": {
+                                                                        "playlistPanelVideoRenderer": {
+                                                                            "videoId": "COUNTERPART_MV",
+                                                                            "title": { "runs": [{ "text": "Recommended One MV" }] },
+                                                                            "longBylineText": { "runs": [{ "text": "Artist B" }] },
+                                                                            "lengthText": { "runs": [{ "text": "4:00" }] }
+                                                                        }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "REC_1",
+                                                                "title": { "runs": [{ "text": "Duplicate Recommended One" }] },
+                                                                "longBylineText": { "runs": [{ "text": "Artist B" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:45" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "REC_2",
+                                                                "title": { "runs": [{ "text": "Recommended Two" }] },
+                                                                "longBylineText": { "runs": [{ "text": "Artist C" }] },
+                                                                "lengthText": { "runs": [{ "text": "4:10" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("yourust_radio_fallback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: rdamvm_only_seed.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: rd_mix_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let tracks = client
+            .get_radio_queue(&TrackId("SEED_1".to_string()))
+            .expect("radio fallback");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id.0, "REC_1");
+        assert_eq!(tracks[1].id.0, "REC_2");
+
+        let captured = client.transport.captured();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].url.contains("/youtubei/v1/next"));
+        assert!(captured[1].url.contains("/youtubei/v1/next"));
+
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }

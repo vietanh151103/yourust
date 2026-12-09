@@ -3,8 +3,10 @@
 /// Single playable item in the playback queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueItem {
-    /// Stream URL or local file path passed to mpv `loadfile`.
+    /// Stream URL or local file path passed to mpv `loadfile` for audio mode.
     pub url: String,
+    /// Optional paired Official Music Video (`OMV`) watch URL for video mode.
+    pub video_url: Option<String>,
     /// Optional human-readable track title.
     pub title: Option<String>,
     /// Optional opaque track ID (e.g. YouTube video ID).
@@ -16,8 +18,23 @@ impl QueueItem {
     pub fn from_url(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            video_url: None,
             title: None,
             id: None,
+        }
+    }
+
+    /// Attaches an optional paired Music Video watch URL for video mode.
+    pub fn with_video_url(mut self, video_url: impl Into<String>) -> Self {
+        self.video_url = Some(video_url.into());
+        self
+    }
+
+    /// Returns the active URL for `mode` (paired `video_url` in Video mode if set, else `url`).
+    pub fn active_url(&self, mode: crate::MediaMode) -> &str {
+        match mode {
+            crate::MediaMode::Audio => &self.url,
+            crate::MediaMode::Video => self.video_url.as_deref().unwrap_or(&self.url),
         }
     }
 
@@ -109,6 +126,11 @@ impl PlayQueue {
     /// Returns the currently selected item, if any.
     pub fn current(&self) -> Option<&QueueItem> {
         self.current.and_then(|idx| self.items.get(idx))
+    }
+
+    /// Returns a mutable reference to the currently selected item, if any.
+    pub fn current_mut(&mut self) -> Option<&mut QueueItem> {
+        self.current.and_then(|idx| self.items.get_mut(idx))
     }
 
     /// Returns the current cursor index.

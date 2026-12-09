@@ -175,6 +175,15 @@ pub enum LikeStatus {
     Indifferent,
 }
 
+/// Paired Audio Track (`ATV`) and Official Music Video (`OMV`) identifiers for a song.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackCounterpart {
+    pub source_id: String,
+    pub video_id: Option<String>,
+    pub audio_id: Option<String>,
+    pub via: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,7 @@ pub mod cache;
 pub mod http;
 pub mod model;
 pub mod rate_limit;
+pub mod stream;
 pub mod ytm;
 
 pub use auth::AuthCookies;
@@ -15,11 +16,16 @@ pub use http::{HttpBytesResponse, HttpResponse, HttpTransport};
 pub use model::{
     select_thumbnail, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId,
     ArtistRef, ArtistSummary, HomeFeed, HomeSection, LikeStatus, PlaylistDetail, PlaylistId,
-    PlaylistSummary, SearchResults, Thumbnail, TrackDetail, TrackId, TrackSummary,
+    PlaylistSummary, SearchResults, Thumbnail, TrackCounterpart, TrackDetail, TrackId,
+    TrackSummary,
 };
 pub use rate_limit::RateLimiter;
+pub use stream::{
+    parse_innertube_player_response, select_hls_media_variant, DirectStream, InnerTubeStreamClient,
+    StreamMediaKind,
+};
 use thiserror::Error;
-pub use ytm::YtmClient;
+pub use ytm::{parse_counterpart_from_next, pick_best_music_video_candidate, YtmClient};
 
 /// Errors raised by a [`MusicSource`] implementation.
 #[derive(Debug, Error)]
@@ -82,4 +88,16 @@ pub trait MusicSource: Send + Sync {
 
     /// Downloads (or loads from disk cache) cover artwork bytes for `url`.
     fn fetch_cover_art(&self, url: &str) -> Result<Vec<u8>, SourceError>;
+
+    /// Fetches untimed plain lyrics from YouTube Music's track sheet, if available.
+    fn get_track_lyrics(&self, id: &TrackId) -> Result<Option<String>, SourceError>;
+
+    /// Resolves the paired Official Music Video (`OMV`) / Audio Track (`ATV`) counterpart for a track.
+    fn resolve_counterpart(
+        &self,
+        id: &TrackId,
+        title: Option<&str>,
+        artist: Option<&str>,
+        duration_secs: Option<u32>,
+    ) -> Result<Option<TrackCounterpart>, SourceError>;
 }

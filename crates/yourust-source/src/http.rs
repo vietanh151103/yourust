@@ -38,9 +38,11 @@ pub trait HttpTransport: Send + Sync {
 mod winhttp_impl {
     use super::{HttpBytesResponse, HttpResponse, HttpTransport};
     use crate::SourceError;
+    use std::collections::HashMap;
     use std::ffi::{c_void, OsStr};
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::{Mutex, OnceLock};
     use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
@@ -61,6 +63,48 @@ mod winhttp_impl {
                 }
             }
         }
+    }
+
+    struct SendHandle(*mut c_void);
+    unsafe impl Send for SendHandle {}
+    unsafe impl Sync for SendHandle {}
+
+    static SESSION_POOL: OnceLock<Mutex<HashMap<String, SendHandle>>> = OnceLock::new();
+
+    fn open_session_handle(ua: &str) -> Result<*mut c_void, SourceError> {
+        let agent = HSTRING::from(ua);
+        let session_raw = unsafe {
+            WinHttpOpen(
+                &agent,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        };
+        if session_raw.is_null() {
+            return Err(SourceError::Http(format!(
+                "WinHttpOpen failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(session_raw)
+    }
+
+    fn get_or_open_session(ua: &str) -> Result<(*mut c_void, Option<HandleGuard>), SourceError> {
+        let pool = SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.get(ua) {
+            return Ok((existing.0, None));
+        }
+        if guard.len() >= 16 {
+            drop(guard);
+            let raw = open_session_handle(ua)?;
+            return Ok((raw, Some(HandleGuard(raw))));
+        }
+        let raw = open_session_handle(ua)?;
+        guard.insert(ua.to_string(), SendHandle(raw));
+        Ok((raw, None))
     }
 
     struct ParsedUrl {
@@ -138,24 +182,12 @@ mod winhttp_impl {
             body: Option<&[u8]>,
         ) -> Result<(u16, Vec<u8>), SourceError> {
             let parsed = crack_url(url)?;
-            let agent = HSTRING::from("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YouRust/0.1");
-
-            let session_raw = unsafe {
-                WinHttpOpen(
-                    &agent,
-                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    0,
-                )
-            };
-            if session_raw.is_null() {
-                return Err(SourceError::Http(format!(
-                    "WinHttpOpen failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            let _session = HandleGuard(session_raw);
+            let ua = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, v)| *v)
+                .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YouRust/0.1");
+            let (session_raw, _transient_session) = get_or_open_session(ua)?;
 
             let host_wide = HSTRING::from(parsed.host.as_str());
             let connect_raw = unsafe { WinHttpConnect(session_raw, &host_wide, parsed.port, 0) };
@@ -201,22 +233,27 @@ mod winhttp_impl {
             if !headers.is_empty() {
                 let mut joined = String::new();
                 for (name, value) in headers {
+                    if name.eq_ignore_ascii_case("user-agent") {
+                        continue;
+                    }
                     joined.push_str(name);
                     joined.push_str(": ");
                     joined.push_str(value);
                     joined.push_str("\r\n");
                 }
-                let header_wide = to_wide_null(&joined);
-                let header_len = header_wide.len().saturating_sub(1);
-                unsafe {
-                    WinHttpAddRequestHeaders(
-                        req_raw,
-                        &header_wide[..header_len],
-                        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-                    )
-                    .map_err(|e| {
-                        SourceError::Http(format!("WinHttpAddRequestHeaders failed: {e}"))
-                    })?;
+                if !joined.is_empty() {
+                    let header_wide = to_wide_null(&joined);
+                    let header_len = header_wide.len().saturating_sub(1);
+                    unsafe {
+                        WinHttpAddRequestHeaders(
+                            req_raw,
+                            &header_wide[..header_len],
+                            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                        )
+                        .map_err(|e| {
+                            SourceError::Http(format!("WinHttpAddRequestHeaders failed: {e}"))
+                        })?;
+                    }
                 }
             }
 
