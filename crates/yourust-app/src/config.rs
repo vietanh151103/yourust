@@ -7,6 +7,41 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use yourust_lyrics::{LyricEffectPreset, LyricLayers};
 
+/// Surface rendering style: flat brightness-stepped surfaces (default) or opt-in frosted glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceStyle {
+    #[default]
+    Flat,
+    Glass,
+}
+
+impl SurfaceStyle {
+    /// Encodes the surface style as a `u8` for lock-free theme lookups.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Flat => 0,
+            Self::Glass => 1,
+        }
+    }
+
+    /// Decodes a `u8` value into a [`SurfaceStyle`].
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Glass,
+            _ => Self::Flat,
+        }
+    }
+
+    /// Human-readable Vietnamese label for the Settings UI.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Phẳng nhẹ",
+            Self::Glass => "Kính mờ",
+        }
+    }
+}
+
 /// UI theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,6 +155,7 @@ impl UiFont {
 pub struct GeneralConfig {
     pub log_level: LogLevel,
     pub theme: ThemeMode,
+    pub surface_style: SurfaceStyle,
     pub font: UiFont,
 }
 
@@ -327,5 +363,28 @@ font = "bahnschrift"
 "#;
         let parsed = AppConfig::from_toml_str(raw).expect("font TOML should parse");
         assert_eq!(parsed.general.font, UiFont::Bahnschrift);
+    }
+
+    #[test]
+    fn surface_style_defaults_to_flat_and_roundtrips() {
+        let def = AppConfig::default();
+        assert_eq!(def.general.surface_style, SurfaceStyle::Flat);
+        assert_eq!(
+            SurfaceStyle::from_u8(SurfaceStyle::Flat.to_u8()),
+            SurfaceStyle::Flat
+        );
+        assert_eq!(
+            SurfaceStyle::from_u8(SurfaceStyle::Glass.to_u8()),
+            SurfaceStyle::Glass
+        );
+        assert!(!SurfaceStyle::Flat.label().is_empty());
+        assert!(!SurfaceStyle::Glass.label().is_empty());
+
+        let raw = r#"
+[general]
+surface_style = "glass"
+"#;
+        let parsed = AppConfig::from_toml_str(raw).expect("surface_style TOML should parse");
+        assert_eq!(parsed.general.surface_style, SurfaceStyle::Glass);
     }
 }

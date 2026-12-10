@@ -36,6 +36,11 @@ pub enum IconKind {
     MoreDots,
     Clock,
     Sliders,
+    Settings,
+    Refresh,
+    Close,
+    Sun,
+    Moon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -294,6 +299,44 @@ fn icon_sdf(kind: IconKind, p: (f32, f32)) -> f32 {
             let k3 = sd_circle(p, (-0.14, 0.40), 0.14);
             r1.min(k1).min(r2).min(k2).min(r3).min(k3)
         }
+        IconKind::Settings => {
+            let ring = (sd_circle(p, (0.0, 0.0), 0.44)).abs() - 0.11;
+            let hole = sd_circle(p, (0.0, 0.0), 0.22);
+            let mut teeth = 1.0_f32;
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, c) = ang.sin_cos();
+                let t = sd_segment(p, (c * 0.48, s * 0.48), (c * 0.66, s * 0.66), 0.085);
+                teeth = teeth.min(t);
+            }
+            ring.min(teeth).max(-hole)
+        }
+        IconKind::Refresh => {
+            let arc = if !(p.0 > 0.15 && p.1 < -0.10) {
+                (sd_circle(p, (0.0, 0.0), 0.56)).abs() - 0.085
+            } else {
+                1.0
+            };
+            let arrow = sd_rounded_triangle(p, (0.28, -0.68), (0.68, -0.34), (0.24, -0.22), 0.03);
+            arc.min(arrow)
+        }
+        IconKind::Close => {
+            let s1 = sd_segment(p, (-0.42, -0.42), (0.42, 0.42), 0.09);
+            let s2 = sd_segment(p, (0.42, -0.42), (-0.42, 0.42), 0.09);
+            s1.min(s2)
+        }
+        IconKind::Sun => {
+            let disc = sd_circle(p, (0.0, 0.0), 0.30);
+            let mut rays = 1.0_f32;
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (s, c) = ang.sin_cos();
+                let r = sd_segment(p, (c * 0.48, s * 0.48), (c * 0.68, s * 0.68), 0.065);
+                rays = rays.min(r);
+            }
+            disc.min(rays)
+        }
+        IconKind::Moon => sd_circle(p, (0.0, 0.0), 0.56).max(-sd_circle(p, (0.24, -0.18), 0.48)),
     }
 }
 
@@ -420,6 +463,11 @@ mod tests {
             IconKind::MoreDots,
             IconKind::Clock,
             IconKind::Sliders,
+            IconKind::Settings,
+            IconKind::Refresh,
+            IconKind::Close,
+            IconKind::Sun,
+            IconKind::Moon,
         ];
         for kind in all {
             let rgba = render_icon_rgba(kind, IconTone::Light, ICON_PX);

@@ -4,6 +4,7 @@
 [general]
 log_level = "info"
 theme = "system"
+surface_style = "flat"
 
 [playback]
 volume = 80

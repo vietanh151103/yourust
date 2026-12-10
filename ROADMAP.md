@@ -168,5 +168,11 @@ Mục tiêu: làm mới toàn diện ngôn ngữ thiết kế theo chiều sâu 
 2. Tái thiết kế các màn hình trong `ui.rs`: nút chuyển nóng Sáng/Tối (`ToggleThemeMode` lưu `config.toml`), logo badge ở sidebar, top bar với nút Play tròn tương phản cao + LCD pill rộng `460 px`, header bảng bài hát (`view_track_table_header`), kệ Nghệ sĩ chân dung (`view_artist_shelf`) & kệ Album/Playlist `164 px`, khung xương tải (`view_loading_skeleton`) + hộp trạng thái rỗng (`view_empty_state_card`), hero động cho Album/Nghệ sĩ/Playlist và thẻ "ĐANG PHÁT" ghim ở đầu cột phải (`view_right_drawer`).
 Kiểm tra: `fmt`, `clippy`, `test` offline (`157/157`), `build --release`, đóng gói `dist/yourust-win-x64.zip` và đo idle GUI trên `dist/yourust-win-x64/yourust.exe`.
 
+## U18: Đồng bộ design-tokens.json (Flat mặc định + Kính mờ opt-in), Windows Reduced Motion, nút Icon & mục Cài đặt riêng
+Mục tiêu: chốt `design-tokens.json` làm nguồn sự thật duy nhất (từ gợi ý `ui-ux-pro-max`), đưa chế độ bề mặt phẳng nhẹ làm mặc định, đọc cờ giảm chuyển động Windows, ưu tiên icon cho nút thao tác và gom toàn bộ cài đặt vào mục Cài đặt riêng:
+1. Cập nhật `.agents/skills/yourust-ui-design/references/design-tokens.json` (`accentDefault`: `#FF375F` dark / `#D60017` light, `onAccent`, `onDanger`, `focusRing`, `typography.numeric.tabularFixedWidthSlots`, `elevation.surfaceStyle.default = "flat"`) và `review-checklist.md` (Focus Not Obscured + chế độ phẳng mặc định).
+2. Thêm `SurfaceStyle` (`Flat` mặc định / `Glass` tùy chọn) trong `config.rs`, 5 icon SDF (`Settings`, `Refresh`, `Close`, `Sun`, `Moon`) trong `icons.rs`, đồng bộ `theme_glass.rs` với test tương phản WCAG AA (`token_contrast_meets_wcag_aa_in_both_themes`), bổ sung `SPI_GETCLIENTAREAANIMATION` (`is_windows_reduced_motion`), trang `Cài đặt` phân loại 5 nhóm (`NavSection::Settings`) và chuyển các nút Làm mới / Tìm / Quay lại / Phát hero / Tự phát / Đóng sang ưu tiên icon trong `ui.rs`.
+Kiểm tra: `fmt`, `clippy`, `test` offline (`160/160`), `build --release`, đóng gói `dist/yourust-win-x64.zip` và đo idle GUI trên `dist/yourust-win-x64/yourust.exe`.
+
 ## Sau này (không làm nếu chưa được yêu cầu)
 Podcast, âm Hán-Việt, Jyutping, tiếng Nhật.

@@ -4,7 +4,7 @@ use crate::artwork::{
     artwork_candidate_urls, prepare_large_cover, prepare_thumbnail, DynamicPalette, PreparedCover,
     PreparedThumbnail,
 };
-use crate::config::{AppConfig, ThemeMode, UiFont};
+use crate::config::{AppConfig, SurfaceStyle, ThemeMode, UiFont};
 use crate::icons::{icon, IconKind, IconTone};
 use crate::integration::{build_discord_activity, DiscordWorker};
 use crate::now_playing_bg::GradientBgProgram;
@@ -15,12 +15,13 @@ use crate::theme_glass::{
     apple_transport_icon_btn_style, better_lyrics_dock_btn_style, better_lyrics_dock_style,
     better_lyrics_menu_item_style, better_lyrics_menu_style, brand_badge_style, dynamic_hero_style,
     dynamic_workspace_backdrop_style, empty_state_card_style, eyebrow_badge_style,
-    flat_dock_info_style, glass_account_card_style, glass_action_pill_style, glass_card_style,
-    glass_hero_style, glass_overlay_pill_style, glass_placeholder_style, glass_scrollable_style,
+    flat_dock_info_style, glass_action_pill_style, glass_card_style, glass_hero_style,
+    glass_overlay_pill_style, glass_placeholder_style, glass_scrollable_style,
     glass_search_input_style, glass_slider_style, glass_track_row_style,
-    glass_track_row_style_striped, hairline_divider_color, lyrics_edge_shade_style,
-    muted_text_color, nav_pill_style, now_playing_mini_card_style, play_circle_btn_style,
-    segmented_tray_style, skeleton_block_style,
+    glass_track_row_style_striped, hairline_divider_color, icon_circle_accent_btn_style,
+    lyrics_edge_shade_style, muted_text_color, nav_pill_style, now_playing_mini_card_style,
+    play_circle_btn_style, segmented_tray_style, set_active_surface_style, settings_card_style,
+    skeleton_block_style,
 };
 use iced::futures::SinkExt;
 use iced::widget::scrollable::{Direction, RelativeOffset, Scrollbar};
@@ -114,6 +115,7 @@ pub enum NavSection {
     Search,
     Library,
     Playlists,
+    Settings,
 }
 
 impl NavSection {
@@ -127,6 +129,7 @@ impl NavSection {
             Self::Search => IconKind::Search,
             Self::Library => IconKind::Library,
             Self::Playlists => IconKind::Playlists,
+            Self::Settings => IconKind::Settings,
         }
     }
 
@@ -137,6 +140,7 @@ impl NavSection {
             Self::Search => "Tìm kiếm",
             Self::Library => "Thư viện",
             Self::Playlists => "Playlist",
+            Self::Settings => "Cài đặt",
         }
     }
 }
@@ -323,7 +327,9 @@ pub enum Message {
     ToggleLyricLayer(LyricLayerKind),
     SetUiFont(UiFont),
     CycleUiFont,
+    SetThemeMode(ThemeMode),
     ToggleThemeMode,
+    SetSurfaceStyle(SurfaceStyle),
     SystemEventReceived(SystemEvent),
     WindowCloseRequested(window::Id),
     MainWindowResolved(Option<window::Id>),
@@ -344,6 +350,7 @@ struct YouRustApp {
     detail: DetailView,
     library_tab: LibraryTab,
     theme_mode: ThemeMode,
+    surface_style: SurfaceStyle,
     ui_font: UiFont,
     app_config: AppConfig,
     search_query: String,
@@ -407,6 +414,7 @@ struct YouRustApp {
     window_focused: bool,
     window_minimized: bool,
     battery_saver: bool,
+    reduced_motion: bool,
     effect_preset: LyricEffectPreset,
     lyric_layers: LyricLayers,
     shader_elapsed_secs: f32,
@@ -521,12 +529,15 @@ impl YouRustApp {
 
         let ui_font = init.app_config.general.font;
         set_active_ui_font(ui_font);
+        let surface_style = init.app_config.general.surface_style;
+        set_active_surface_style(surface_style);
 
         let mut app = Self {
             section: NavSection::Search,
             detail: DetailView::None,
             library_tab: LibraryTab::Liked,
             theme_mode: init.app_config.general.theme,
+            surface_style,
             ui_font,
             app_config: init.app_config.clone(),
             search_query: String::new(),
@@ -590,6 +601,7 @@ impl YouRustApp {
             window_focused: true,
             window_minimized: false,
             battery_saver: is_battery_saver_active(),
+            reduced_motion: is_windows_reduced_motion(),
             effect_preset: init.app_config.lyrics.effect_preset,
             lyric_layers: init.app_config.lyrics.layers,
             shader_elapsed_secs: 0.0,
@@ -965,7 +977,7 @@ impl YouRustApp {
     }
 
     fn effective_effect_preset(&self) -> LyricEffectPreset {
-        effective_preset(self.effect_preset, self.battery_saver)
+        effective_preset_with_motion(self.effect_preset, self.battery_saver, self.reduced_motion)
     }
 
     fn is_full_live_animating(&self) -> bool {
@@ -1085,7 +1097,10 @@ impl YouRustApp {
             return;
         }
         let now = Instant::now();
-        if self.window_focused && self.now_playing_open {
+        if self.window_focused
+            && self.now_playing_open
+            && self.effective_effect_preset() != LyricEffectPreset::Off
+        {
             self.palette_from = self.current_palette(now);
             self.palette_to = next;
             self.palette_anim_start = Some(now);
@@ -1615,23 +1630,24 @@ impl YouRustApp {
         self.page_anim_start = None;
     }
 
+    fn save_app_config(&self) {
+        let cfg_path = self.data_dir.join("config.toml");
+        if let Err(err) = self.app_config.save_to_path(&cfg_path) {
+            warn!("failed to save preference to config.toml: {err}");
+        }
+    }
+
     fn apply_ui_font(&mut self, font: UiFont) {
         self.ui_font = font;
         self.app_config.general.font = font;
         set_active_ui_font(font);
-        let cfg_path = self.data_dir.join("config.toml");
-        if let Err(err) = self.app_config.save_to_path(&cfg_path) {
-            warn!("failed to save font preference to config.toml: {err}");
-        }
+        self.save_app_config();
     }
 
     fn apply_theme_mode(&mut self, mode: ThemeMode) {
         self.theme_mode = mode;
         self.app_config.general.theme = mode;
-        let cfg_path = self.data_dir.join("config.toml");
-        if let Err(err) = self.app_config.save_to_path(&cfg_path) {
-            warn!("failed to save theme preference to config.toml: {err}");
-        }
+        self.save_app_config();
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -2460,7 +2476,9 @@ impl YouRustApp {
                     self.lyrics_settings_open = false;
                     self.lyrics_provider_menu_open = false;
                 }
-                if self.window_focused {
+                if self.is_window_visible_and_active()
+                    && self.effective_effect_preset() != LyricEffectPreset::Off
+                {
                     self.page_anim_start = Some(Instant::now());
                     self.page_anim_opening = self.now_playing_open;
                 } else {
@@ -2481,7 +2499,9 @@ impl YouRustApp {
                 self.lyrics_provider_menu_open = false;
                 if self.now_playing_open {
                     self.now_playing_open = false;
-                    if self.window_focused {
+                    if self.is_window_visible_and_active()
+                        && self.effective_effect_preset() != LyricEffectPreset::Off
+                    {
                         self.page_anim_start = Some(Instant::now());
                         self.page_anim_opening = false;
                     } else {
@@ -2583,6 +2603,7 @@ impl YouRustApp {
                 if focused {
                     self.window_minimized = false;
                     self.battery_saver = is_battery_saver_active();
+                    self.reduced_motion = is_windows_reduced_motion();
                     if self.is_full_live_animating() || self.is_eq_animating() {
                         self.last_anim_tick = Some(Instant::now());
                     }
@@ -2658,6 +2679,8 @@ impl YouRustApp {
             }
             Message::ToggleUnofficialLyricsProviders => {
                 self.unofficial_lyrics_enabled = !self.unofficial_lyrics_enabled;
+                self.app_config.lyrics.enable_unofficial_providers = self.unofficial_lyrics_enabled;
+                self.save_app_config();
                 self.lyrics_service
                     .set_unofficial_providers_enabled(self.unofficial_lyrics_enabled);
                 if !self.unofficial_lyrics_enabled
@@ -2747,6 +2770,10 @@ impl YouRustApp {
                 self.apply_ui_font(next);
                 Task::none()
             }
+            Message::SetThemeMode(mode) => {
+                self.apply_theme_mode(mode);
+                Task::none()
+            }
             Message::ToggleThemeMode => {
                 let next = if matches!(self.theme_mode, ThemeMode::Light) {
                     ThemeMode::Dark
@@ -2756,9 +2783,19 @@ impl YouRustApp {
                 self.apply_theme_mode(next);
                 Task::none()
             }
+            Message::SetSurfaceStyle(style) => {
+                self.surface_style = style;
+                self.app_config.general.surface_style = style;
+                set_active_surface_style(style);
+                self.save_app_config();
+                Task::none()
+            }
             Message::SetLyricEffectPreset(preset) => {
                 self.effect_preset = preset;
+                self.app_config.lyrics.effect_preset = preset;
+                self.save_app_config();
                 self.battery_saver = is_battery_saver_active();
+                self.reduced_motion = is_windows_reduced_motion();
                 let eff = self.effective_effect_preset();
                 if eff != LyricEffectPreset::Full {
                     self.last_anim_tick = None;
@@ -2774,10 +2811,14 @@ impl YouRustApp {
             }
             Message::CycleLyricLayersQuick => {
                 self.lyric_layers = cycle_lyric_layers_quick(self.lyric_layers);
+                self.app_config.lyrics.layers = self.lyric_layers;
+                self.save_app_config();
                 Task::none()
             }
             Message::ToggleLyricLayer(kind) => {
                 self.lyric_layers = toggle_lyric_layer(self.lyric_layers, kind);
+                self.app_config.lyrics.layers = self.lyric_layers;
+                self.save_app_config();
                 Task::none()
             }
             Message::SystemEventReceived(ev) => self.handle_system_event(ev),
@@ -4111,7 +4152,13 @@ impl YouRustApp {
         ]
         .spacing(5)
         .align_y(Alignment::Center);
-        if self.battery_saver && self.effect_preset == LyricEffectPreset::Full {
+        if self.reduced_motion {
+            effect_row = effect_row.push(
+                text("(Hệ thống giảm chuyển động)")
+                    .size(10)
+                    .color(subtle_text),
+            );
+        } else if self.battery_saver && self.effect_preset == LyricEffectPreset::Full {
             effect_row = effect_row.push(text("(Pin yếu -> Nhẹ)").size(10).color(subtle_text));
         }
         let effects_section =
@@ -4131,8 +4178,12 @@ impl YouRustApp {
                 })
                 .on_press(Message::ToggleUnofficialLyricsProviders),
             Space::with_width(Length::Fill),
-            button(text("Tải lại").size(11).color(title_color))
-                .padding([5, 10])
+            button(icon(IconKind::Settings, IconTone::Light, 14.0))
+                .padding([6, 8])
+                .style(move |_, s| better_lyrics_menu_item_style(s, false, reveal))
+                .on_press(Message::SelectSection(NavSection::Settings)),
+            button(icon(IconKind::Refresh, IconTone::Light, 14.0))
+                .padding([6, 8])
                 .style(move |_, s| better_lyrics_menu_item_style(s, false, reveal))
                 .on_press(Message::RetryLyrics),
         ]
@@ -4146,8 +4197,8 @@ impl YouRustApp {
                         .size(13)
                         .color(title_color),
                     Space::with_width(Length::Fill),
-                    button(text("Đóng").size(11).color(subtle_text))
-                        .padding([4, 8])
+                    button(icon(IconKind::Close, IconTone::Light, 14.0))
+                        .padding([5, 7])
                         .style(move |_, s| better_lyrics_menu_item_style(s, false, reveal))
                         .on_press(Message::CloseLyricsSettingsPopup),
                 ]
@@ -4252,95 +4303,57 @@ impl YouRustApp {
             items = items.push(btn);
         }
 
-        let auth_label = if self.auth_status.signed_in {
-            let backend_name = self
-                .auth_status
-                .backend
-                .map(|b| b.label())
-                .unwrap_or("An toàn");
-            format!("Đã đăng nhập ({backend_name})")
+        let settings_active = !self.now_playing_open
+            && self.section == NavSection::Settings
+            && matches!(self.detail, DetailView::None);
+        let settings_label = if settings_active {
+            text_semibold(NavSection::Settings.label()).size(13)
         } else {
-            "Chưa đăng nhập".to_string()
+            text(NavSection::Settings.label()).size(13)
         };
-
-        let mut auth_col = column![
-            text("Tài khoản").size(11).style(|t| iced_text::Style {
-                color: Some(muted_text_color(t)),
-            }),
-            text(auth_label).size(12),
-        ]
-        .spacing(6);
-
-        if self.auth_status.signed_in {
-            auth_col = auth_col.push(
-                button(text("Đăng xuất").size(12))
-                    .width(Length::Fill)
-                    .padding([7, 10])
-                    .style(|t, s| glass_action_pill_style(t, s, false))
-                    .on_press(Message::SignOut),
-            );
-        } else {
-            let login_text = if self.auth_busy {
-                "Đang đăng nhập..."
-            } else {
-                "Đăng nhập WebView2"
-            };
-            let mut login_btn = button(text(login_text).size(12))
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(|t, s| glass_action_pill_style(t, s, true));
-            if !self.auth_busy {
-                login_btn = login_btn.on_press(Message::StartWebViewLogin);
-            }
-            auth_col = auth_col.push(login_btn).push(
-                button(text("Dán cookie").size(12))
-                    .width(Length::Fill)
-                    .padding([6, 10])
-                    .style(|t, s| glass_action_pill_style(t, s, false))
-                    .on_press(Message::ToggleManualCookiePanel),
-            );
-        }
-
-        let auth_box = container(auth_col)
-            .padding(11)
-            .width(Length::Fill)
-            .style(glass_account_card_style);
-
-        let font_btn = button(
+        let settings_btn = button(
             row![
-                text(format!("Font: {}", self.ui_font.label())).size(11),
-                Space::with_width(Length::Fill),
-                text(self.ui_font.short_label())
-                    .size(10)
-                    .style(|t| iced_text::Style {
-                        color: Some(muted_text_color(t)),
-                    }),
+                icon(IconKind::Settings, nav_tone(settings_active), 19.0),
+                settings_label,
             ]
+            .spacing(10)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([6, 10])
-        .style(|t, s| glass_action_pill_style(t, s, false))
-        .on_press(Message::CycleUiFont);
+        .padding([8, 11])
+        .style(move |theme, status| nav_pill_style(theme, status, settings_active))
+        .on_press(Message::SelectSection(NavSection::Settings));
 
-        let theme_label = if dark_ui { "Sáng" } else { "Tối" };
-        let theme_btn = button(text_semibold(theme_label).size(11))
-            .padding([6, 10])
-            .style(|t, s| glass_action_pill_style(t, s, false))
-            .on_press(Message::ToggleThemeMode);
+        let theme_icon = if dark_ui {
+            IconKind::Sun
+        } else {
+            IconKind::Moon
+        };
+        let theme_tone = if dark_ui {
+            IconTone::Light
+        } else {
+            IconTone::Dark
+        };
+        let theme_btn = button(
+            container(icon(theme_icon, theme_tone, 17.0))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(36)
+        .height(36)
+        .padding(0)
+        .style(|t, s| apple_transport_icon_btn_style(t, s, false))
+        .on_press(Message::ToggleThemeMode);
 
-        let utility_row = row![font_btn, theme_btn]
+        let bottom_row = row![settings_btn, theme_btn]
             .spacing(6)
             .align_y(Alignment::Center);
 
-        let sidebar_col = column![
-            items,
-            Space::with_height(Length::Fill),
-            utility_row,
-            auth_box,
-        ]
-        .spacing(8)
-        .height(Length::Fill);
+        let sidebar_col = column![items, Space::with_height(Length::Fill), bottom_row]
+            .spacing(8)
+            .height(Length::Fill);
 
         container(sidebar_col)
             .width(224)
@@ -4361,18 +4374,20 @@ impl YouRustApp {
                 NavSection::Browse => self.view_feed_page("Duyệt", self.explore_feed.as_ref()),
                 NavSection::Library => self.view_library_page(),
                 NavSection::Playlists => self.view_playlists_page(),
+                NavSection::Settings => self.view_settings_page(),
             },
         };
 
-        let content: Element<'_, Message> = if self.manual_cookie_open {
-            let panel = self.view_manual_cookie_panel();
-            column![panel, Space::with_height(14), body]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            body
-        };
+        let content: Element<'_, Message> =
+            if self.manual_cookie_open && self.section != NavSection::Settings {
+                let panel = self.view_manual_cookie_panel();
+                column![panel, Space::with_height(14), body]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+            } else {
+                body
+            };
 
         let slide_offset = self
             .section_anim_start
@@ -4389,6 +4404,354 @@ impl YouRustApp {
                 left: 24.0,
             })
             .into()
+    }
+
+    fn view_settings_page(&self) -> Element<'_, Message> {
+        let auth_label = if self.auth_status.signed_in {
+            let backend_name = self
+                .auth_status
+                .backend
+                .map(|b| b.label())
+                .unwrap_or("An toàn");
+            format!("Đã đăng nhập ({backend_name})")
+        } else {
+            "Chưa đăng nhập — hãy đăng nhập tài khoản test để đồng bộ thư viện".to_string()
+        };
+
+        let mut account_col = column![
+            text_bold("Tài khoản").size(16),
+            text(auth_label).size(13).style(|t| iced_text::Style {
+                color: Some(muted_text_color(t)),
+            }),
+        ]
+        .spacing(10);
+
+        if self.auth_status.signed_in {
+            account_col = account_col.push(
+                button(text_semibold("Đăng xuất").size(12))
+                    .padding([8, 18])
+                    .style(|t, s| glass_action_pill_style(t, s, false))
+                    .on_press(Message::SignOut),
+            );
+        } else {
+            let login_text = if self.auth_busy {
+                "Đang đăng nhập..."
+            } else {
+                "Đăng nhập WebView2"
+            };
+            let mut login_btn = button(text_semibold(login_text).size(12))
+                .padding([8, 18])
+                .style(|t, s| glass_action_pill_style(t, s, true));
+            if !self.auth_busy {
+                login_btn = login_btn.on_press(Message::StartWebViewLogin);
+            }
+            account_col = account_col.push(
+                row![
+                    login_btn,
+                    button(text_semibold("Dán cookie thủ công").size(12))
+                        .padding([8, 16])
+                        .style(|t, s| glass_action_pill_style(t, s, false))
+                        .on_press(Message::ToggleManualCookiePanel),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        if self.manual_cookie_open {
+            account_col = account_col.push(self.view_manual_cookie_panel());
+        }
+        let account_card = container(account_col)
+            .padding(18)
+            .width(Length::Fill)
+            .style(settings_card_style);
+
+        let theme_tray = container(
+            row![
+                button(text_semibold("Hệ thống").size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| {
+                        apple_segmented_pill_style(t, s, self.theme_mode == ThemeMode::System)
+                    })
+                    .on_press(Message::SetThemeMode(ThemeMode::System)),
+                button(text_semibold("Tối").size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| {
+                        apple_segmented_pill_style(t, s, self.theme_mode == ThemeMode::Dark)
+                    })
+                    .on_press(Message::SetThemeMode(ThemeMode::Dark)),
+                button(text_semibold("Sáng").size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| {
+                        apple_segmented_pill_style(t, s, self.theme_mode == ThemeMode::Light)
+                    })
+                    .on_press(Message::SetThemeMode(ThemeMode::Light)),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .padding(3)
+        .style(segmented_tray_style);
+
+        let surface_tray = container(
+            row![
+                button(text_semibold("Phẳng nhẹ (Mặc định)").size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| {
+                        apple_segmented_pill_style(t, s, self.surface_style == SurfaceStyle::Flat)
+                    })
+                    .on_press(Message::SetSurfaceStyle(SurfaceStyle::Flat)),
+                button(text_semibold("Kính mờ (Liquid Glass)").size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| {
+                        apple_segmented_pill_style(t, s, self.surface_style == SurfaceStyle::Glass)
+                    })
+                    .on_press(Message::SetSurfaceStyle(SurfaceStyle::Glass)),
+            ]
+            .spacing(3)
+            .align_y(Alignment::Center),
+        )
+        .padding(3)
+        .style(segmented_tray_style);
+
+        let font_row_1 = row(UiFont::ALL[..3].iter().map(|font| {
+            let active = self.ui_font == *font;
+            button(text_semibold(font.label()).size(12))
+                .padding([6, 14])
+                .style(move |t, s| glass_action_pill_style(t, s, active))
+                .on_press(Message::SetUiFont(*font))
+                .into()
+        }))
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let font_row_2 = row(UiFont::ALL[3..].iter().map(|font| {
+            let active = self.ui_font == *font;
+            button(text_semibold(font.label()).size(12))
+                .padding([6, 14])
+                .style(move |t, s| glass_action_pill_style(t, s, active))
+                .on_press(Message::SetUiFont(*font))
+                .into()
+        }))
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let appearance_card = container(
+            column![
+                text_bold("Giao diện").size(16),
+                row![text("Chủ đề").size(13).width(160), theme_tray,]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                row![text("Bề mặt").size(13).width(160), surface_tray,]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                column![text("Phông chữ hệ thống").size(13), font_row_1, font_row_2,].spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(settings_card_style);
+
+        let mut effect_row = row![
+            button(text_semibold("Đầy đủ").size(12))
+                .padding([6, 14])
+                .style(move |t, s| {
+                    glass_action_pill_style(t, s, self.effect_preset == LyricEffectPreset::Full)
+                })
+                .on_press(Message::SetLyricEffectPreset(LyricEffectPreset::Full)),
+            button(text_semibold("Nhẹ").size(12))
+                .padding([6, 14])
+                .style(move |t, s| {
+                    glass_action_pill_style(t, s, self.effect_preset == LyricEffectPreset::Light)
+                })
+                .on_press(Message::SetLyricEffectPreset(LyricEffectPreset::Light)),
+            button(text_semibold("Tắt").size(12))
+                .padding([6, 14])
+                .style(move |t, s| {
+                    glass_action_pill_style(t, s, self.effect_preset == LyricEffectPreset::Off)
+                })
+                .on_press(Message::SetLyricEffectPreset(LyricEffectPreset::Off)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if self.reduced_motion {
+            effect_row = effect_row.push(
+                text("(Đang theo cờ giảm chuyển động Windows -> Tắt)")
+                    .size(11)
+                    .style(|t| iced_text::Style {
+                        color: Some(muted_text_color(t)),
+                    }),
+            );
+        } else if self.battery_saver && self.effect_preset == LyricEffectPreset::Full {
+            effect_row =
+                effect_row.push(
+                    text("(Pin yếu -> Nhẹ)")
+                        .size(11)
+                        .style(|t| iced_text::Style {
+                            color: Some(muted_text_color(t)),
+                        }),
+                );
+        }
+
+        let layers_row = row![
+            button(text_semibold("Gốc").size(12))
+                .padding([6, 14])
+                .style(move |t, s| glass_action_pill_style(t, s, self.lyric_layers.show_original))
+                .on_press(Message::ToggleLyricLayer(LyricLayerKind::Original)),
+            button(text_semibold("Phiên âm").size(12))
+                .padding([6, 14])
+                .style(move |t, s| glass_action_pill_style(t, s, self.lyric_layers.show_translit))
+                .on_press(Message::ToggleLyricLayer(LyricLayerKind::Translit)),
+            button(text_semibold("Dịch").size(12))
+                .padding([6, 14])
+                .style(move |t, s| {
+                    glass_action_pill_style(t, s, self.lyric_layers.show_translation)
+                })
+                .on_press(Message::ToggleLyricLayer(LyricLayerKind::Translation)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let provider_options: [(&'static str, Option<&'static str>); 6] = [
+            ("Tự động", None),
+            ("Better Lyrics", Some("betterlyrics")),
+            ("BiniLyrics", Some("binilyrics")),
+            ("Unison", Some("unison")),
+            ("LRCLIB", Some("lrclib")),
+            ("YouTube", Some("ytm")),
+        ];
+        let provider_row = row(provider_options.into_iter().map(|(label, key)| {
+            let active = self.preferred_lyrics_provider.as_deref() == key;
+            button(text_semibold(label).size(12))
+                .padding([6, 12])
+                .style(move |t, s| glass_action_pill_style(t, s, active))
+                .on_press(Message::SelectLyricsProvider(key.map(str::to_string)))
+                .into()
+        }))
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let unofficial_text = if self.unofficial_lyrics_enabled {
+            "Nguồn mở rộng (QQ/NetEase/Kugou): Bật"
+        } else {
+            "Nguồn mở rộng (QQ/NetEase/Kugou): Tắt"
+        };
+
+        let lyrics_card = container(
+            column![
+                text_bold("Lời bài hát & Hiệu ứng").size(16),
+                row![text("Hiệu ứng chuyển động").size(13).width(160), effect_row]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                row![text("Lớp hiển thị").size(13).width(160), layers_row]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                column![
+                    text("Nguồn lời ưu tiên").size(13),
+                    provider_row,
+                    button(text_semibold(unofficial_text).size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| {
+                            glass_action_pill_style(t, s, self.unofficial_lyrics_enabled)
+                        })
+                        .on_press(Message::ToggleUnofficialLyricsProviders),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(settings_card_style);
+
+        let repeat_label = match self.repeat_mode {
+            RepeatMode::Off => "Lặp lại: Tắt",
+            RepeatMode::All => "Lặp lại: Tất cả",
+            RepeatMode::One => "Lặp lại: Một bài",
+        };
+        let autoplay_text = if self.autoplay_enabled {
+            "Tự phát radio: Bật"
+        } else {
+            "Tự phát radio: Tắt"
+        };
+
+        let playback_card = container(
+            column![
+                text_bold("Phát nhạc").size(16),
+                row![
+                    text("Chế độ mặc định").size(13).width(160),
+                    button(text_semibold("Bài hát").size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| {
+                            glass_action_pill_style(t, s, self.media_mode == MediaMode::Audio)
+                        })
+                        .on_press(Message::SetMediaMode(MediaMode::Audio)),
+                    button(text_semibold("Video").size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| {
+                            glass_action_pill_style(t, s, self.media_mode == MediaMode::Video)
+                        })
+                        .on_press(Message::SetMediaMode(MediaMode::Video)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("Liên tục").size(13).width(160),
+                    button(text_semibold(autoplay_text).size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| glass_action_pill_style(t, s, self.autoplay_enabled))
+                        .on_press(Message::ToggleAutoplay),
+                    button(text_semibold(repeat_label).size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| {
+                            glass_action_pill_style(t, s, self.repeat_mode != RepeatMode::Off)
+                        })
+                        .on_press(Message::CycleRepeatMode),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(settings_card_style);
+
+        let about_card = container(
+            column![
+                text_bold("Về ứng dụng").size(16),
+                text("YouRust — trình phát nhạc nhẹ cho Windows bằng Rust.").size(13),
+                text("Dự án độc lập, không liên kết với YouTube/Google.")
+                    .size(12)
+                    .style(|t| iced_text::Style {
+                        color: Some(muted_text_color(t)),
+                    }),
+            ]
+            .spacing(6),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(settings_card_style);
+
+        let cards = column![
+            account_card,
+            appearance_card,
+            lyrics_card,
+            playback_card,
+            about_card,
+        ]
+        .spacing(14)
+        .width(Length::Fill);
+
+        column![
+            text_bold("Cài đặt").size(30),
+            scrollable(cards)
+                .style(glass_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        ]
+        .spacing(16)
+        .into()
     }
 
     fn view_manual_cookie_panel(&self) -> Element<'_, Message> {
@@ -4442,14 +4805,22 @@ impl YouRustApp {
             .padding([11, 14])
             .width(Length::Fill);
 
-        let search_btn_label = if self.searching {
-            "Đang tìm..."
+        let search_btn_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Light
         } else {
-            "Tìm"
+            IconTone::Dark
         };
-        let mut search_btn = button(text_semibold(search_btn_label).size(13))
-            .padding([11, 22])
-            .style(|t, s| glass_action_pill_style(t, s, true));
+        let mut search_btn = button(
+            container(icon(IconKind::Search, search_btn_tone, 18.0))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(40)
+        .height(40)
+        .padding(0)
+        .style(icon_circle_accent_btn_style);
         if !self.searching {
             search_btn = search_btn.on_press(Message::SubmitSearch);
         }
@@ -4518,18 +4889,24 @@ impl YouRustApp {
         title: &'a str,
         feed: Option<&'a HomeFeed>,
     ) -> Element<'a, Message> {
+        let refresh_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Dark
+        } else {
+            IconTone::Light
+        };
         let header = row![
             text_bold(title).size(30).width(Length::Fill),
             button(
-                text_semibold(if self.loading_page {
-                    "Đang tải..."
-                } else {
-                    "Làm mới"
-                })
-                .size(13)
+                container(icon(IconKind::Refresh, refresh_tone, 17.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
             )
-            .padding([8, 16])
-            .style(|t, s| glass_action_pill_style(t, s, false))
+            .width(36)
+            .height(36)
+            .padding(0)
+            .style(|t, s| apple_transport_icon_btn_style(t, s, false))
             .on_press(Message::RefreshCurrentPage),
         ]
         .align_y(Alignment::Center);
@@ -4604,13 +4981,26 @@ impl YouRustApp {
         .padding(3)
         .style(segmented_tray_style);
 
+        let refresh_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Dark
+        } else {
+            IconTone::Light
+        };
         let header = row![
             text_bold("Thư viện").size(30).width(Length::Fill),
             tab_tray,
-            button(text_semibold("Làm mới").size(12))
-                .padding([7, 15])
-                .style(|t, s| glass_action_pill_style(t, s, false))
-                .on_press(Message::RefreshCurrentPage),
+            button(
+                container(icon(IconKind::Refresh, refresh_tone, 17.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(36)
+            .height(36)
+            .padding(0)
+            .style(|t, s| apple_transport_icon_btn_style(t, s, false))
+            .on_press(Message::RefreshCurrentPage),
         ]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -4626,7 +5016,7 @@ impl YouRustApp {
             content = content.push(self.view_empty_state_card(
                 IconKind::Library,
                 "Đăng nhập để xem Thư viện cá nhân",
-                "Dùng Đăng nhập WebView2 hoặc Dán cookie ở góc dưới thanh bên để đồng bộ Bài đã thích và Lịch sử nghe.",
+                "Mở mục Cài đặt -> Tài khoản để Đăng nhập WebView2 hoặc Dán cookie và đồng bộ Bài đã thích, Lịch sử nghe.",
             ));
             return content.into();
         }
@@ -4661,12 +5051,25 @@ impl YouRustApp {
     }
 
     fn view_playlists_page(&self) -> Element<'_, Message> {
+        let refresh_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Dark
+        } else {
+            IconTone::Light
+        };
         let header = row![
             text_bold("Playlist").size(30).width(Length::Fill),
-            button(text_semibold("Làm mới").size(12))
-                .padding([7, 15])
-                .style(|t, s| glass_action_pill_style(t, s, false))
-                .on_press(Message::RefreshCurrentPage),
+            button(
+                container(icon(IconKind::Refresh, refresh_tone, 17.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(36)
+            .height(36)
+            .padding(0)
+            .style(|t, s| apple_transport_icon_btn_style(t, s, false))
+            .on_press(Message::RefreshCurrentPage),
         ]
         .align_y(Alignment::Center);
 
@@ -4681,7 +5084,7 @@ impl YouRustApp {
             content = content.push(self.view_empty_state_card(
                 IconKind::Playlists,
                 "Đăng nhập để xem Playlist cá nhân",
-                "Kết nối tài khoản ở góc dưới thanh bên để tải toàn bộ playlist của bạn.",
+                "Mở mục Cài đặt -> Tài khoản để kết nối và tải toàn bộ playlist của bạn.",
             ));
             return content.into();
         }
@@ -4728,6 +5131,11 @@ impl YouRustApp {
         } else {
             IconTone::Light
         };
+        let play_icon_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Light
+        } else {
+            IconTone::Dark
+        };
         let badge = container(text_bold("ALBUM").size(10).color(accent_color()))
             .padding([3, 10])
             .style(eyebrow_badge_style);
@@ -4741,29 +5149,31 @@ impl YouRustApp {
                     text_semibold(meta_line).size(13).color(accent_color()),
                     row![
                         button(
-                            row![
-                                icon(IconKind::Play, IconTone::Light, 15.0),
-                                text_semibold("Phát ngay").size(13),
-                            ]
-                            .spacing(7)
-                            .align_y(Alignment::Center)
+                            container(icon(IconKind::Play, play_icon_tone, 20.0))
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .align_x(Alignment::Center)
+                                .align_y(Alignment::Center),
                         )
-                        .padding([9, 20])
-                        .style(|t, s| glass_action_pill_style(t, s, true))
+                        .width(44)
+                        .height(44)
+                        .padding(0)
+                        .style(icon_circle_accent_btn_style)
                         .on_press(Message::PlayTrackList {
                             tracks: album.tracks.clone(),
                             start_index: 0,
                         }),
                         button(
-                            row![
-                                icon(IconKind::Back, detail_tone, 14.0),
-                                text_semibold("Quay lại").size(12),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center)
+                            container(icon(IconKind::Back, detail_tone, 18.0))
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .align_x(Alignment::Center)
+                                .align_y(Alignment::Center),
                         )
-                        .padding([8, 14])
-                        .style(|t, s| glass_action_pill_style(t, s, false))
+                        .width(36)
+                        .height(36)
+                        .padding(0)
+                        .style(|t, s| apple_transport_icon_btn_style(t, s, false))
                         .on_press(Message::CloseDetail),
                     ]
                     .spacing(10)
@@ -4800,6 +5210,11 @@ impl YouRustApp {
         } else {
             IconTone::Light
         };
+        let play_icon_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Light
+        } else {
+            IconTone::Dark
+        };
         let badge = container(text_bold("NGHỆ SĨ").size(10).color(accent_color()))
             .padding([3, 10])
             .style(eyebrow_badge_style);
@@ -4830,15 +5245,16 @@ impl YouRustApp {
         if !artist.top_tracks.is_empty() {
             actions = actions.push(
                 button(
-                    row![
-                        icon(IconKind::Play, IconTone::Light, 15.0),
-                        text_semibold("Phát nổi bật").size(13),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
+                    container(icon(IconKind::Play, play_icon_tone, 20.0))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
                 )
-                .padding([9, 20])
-                .style(|t, s| glass_action_pill_style(t, s, true))
+                .width(44)
+                .height(44)
+                .padding(0)
+                .style(icon_circle_accent_btn_style)
                 .on_press(Message::PlayTrackList {
                     tracks: artist.top_tracks.clone(),
                     start_index: 0,
@@ -4847,15 +5263,16 @@ impl YouRustApp {
         }
         actions = actions.push(
             button(
-                row![
-                    icon(IconKind::Back, detail_tone, 14.0),
-                    text_semibold("Quay lại").size(12),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                container(icon(IconKind::Back, detail_tone, 18.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
             )
-            .padding([8, 14])
-            .style(|t, s| glass_action_pill_style(t, s, false))
+            .width(36)
+            .height(36)
+            .padding(0)
+            .style(|t, s| apple_transport_icon_btn_style(t, s, false))
             .on_press(Message::CloseDetail),
         );
         info_col = info_col.push(actions).width(Length::Fill);
@@ -4905,6 +5322,11 @@ impl YouRustApp {
         } else {
             IconTone::Light
         };
+        let play_icon_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Light
+        } else {
+            IconTone::Dark
+        };
         let badge = container(text_bold("PLAYLIST").size(10).color(accent_color()))
             .padding([3, 10])
             .style(eyebrow_badge_style);
@@ -4918,29 +5340,31 @@ impl YouRustApp {
                     text_semibold(meta_line).size(13).color(accent_color()),
                     row![
                         button(
-                            row![
-                                icon(IconKind::Play, IconTone::Light, 15.0),
-                                text_semibold("Phát tất cả").size(13),
-                            ]
-                            .spacing(7)
-                            .align_y(Alignment::Center)
+                            container(icon(IconKind::Play, play_icon_tone, 20.0))
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .align_x(Alignment::Center)
+                                .align_y(Alignment::Center),
                         )
-                        .padding([9, 20])
-                        .style(|t, s| glass_action_pill_style(t, s, true))
+                        .width(44)
+                        .height(44)
+                        .padding(0)
+                        .style(icon_circle_accent_btn_style)
                         .on_press(Message::PlayTrackList {
                             tracks: pl.tracks.clone(),
                             start_index: 0,
                         }),
                         button(
-                            row![
-                                icon(IconKind::Back, detail_tone, 14.0),
-                                text_semibold("Quay lại").size(12),
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center)
+                            container(icon(IconKind::Back, detail_tone, 18.0))
+                                .width(Length::Fill)
+                                .height(Length::Fill)
+                                .align_x(Alignment::Center)
+                                .align_y(Alignment::Center),
                         )
-                        .padding([8, 14])
-                        .style(|t, s| glass_action_pill_style(t, s, false))
+                        .width(36)
+                        .height(36)
+                        .padding(0)
+                        .style(|t, s| apple_transport_icon_btn_style(t, s, false))
                         .on_press(Message::CloseDetail),
                     ]
                     .spacing(10)
@@ -5461,17 +5885,23 @@ impl YouRustApp {
         .on_press(Message::ToggleNowPlaying);
 
         let lcd_seek = row![
-            text(format_mm_ss(display_pos))
-                .size(10)
-                .style(|t| iced_text::Style {
-                    color: Some(muted_text_color(t)),
-                }),
+            container(
+                text(format_mm_ss(display_pos))
+                    .size(10)
+                    .style(|t| iced_text::Style {
+                        color: Some(muted_text_color(t)),
+                    }),
+            )
+            .width(34)
+            .align_x(Alignment::End),
             seek_slider,
-            text(format_mm_ss(self.duration_secs))
-                .size(10)
-                .style(|t| iced_text::Style {
+            container(text(format_mm_ss(self.duration_secs)).size(10).style(|t| {
+                iced_text::Style {
                     color: Some(muted_text_color(t)),
-                }),
+                }
+            }),)
+            .width(34)
+            .align_x(Alignment::Start),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
@@ -5566,17 +5996,27 @@ impl YouRustApp {
 
     fn view_right_drawer(&self) -> Element<'_, Message> {
         let palette = self.current_palette(Instant::now());
-        let autoplay_label = if self.autoplay_enabled {
-            "Tự phát: Bật"
+        let radio_tone = if self.autoplay_enabled {
+            IconTone::Accent
+        } else if self.theme_mode == ThemeMode::Light {
+            IconTone::Dark
         } else {
-            "Tự phát: Tắt"
+            IconTone::Light
         };
         let header = row![
             text_bold("Tiếp theo").size(15).width(Length::Fill),
-            button(text(autoplay_label).size(11))
-                .padding([4, 9])
-                .style(move |t, s| glass_action_pill_style(t, s, self.autoplay_enabled))
-                .on_press(Message::ToggleAutoplay),
+            button(
+                container(icon(IconKind::Radio, radio_tone, 17.0))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .width(32)
+            .height(32)
+            .padding(0)
+            .style(move |t, s| apple_transport_icon_btn_style(t, s, self.autoplay_enabled))
+            .on_press(Message::ToggleAutoplay),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -6246,11 +6686,49 @@ fn is_battery_saver_active() -> bool {
     }
 }
 
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn SystemParametersInfoW(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: *mut u32,
+        f_win_ini: u32,
+    ) -> i32;
+}
+
+fn is_windows_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled: u32 = 1;
+        // SAFETY: `enabled` is an initialized 32-bit `BOOL` out-parameter on the stack.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut enabled, 0) };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn effective_preset(selected: LyricEffectPreset, battery_saver: bool) -> LyricEffectPreset {
     if battery_saver && selected == LyricEffectPreset::Full {
         LyricEffectPreset::Light
     } else {
         selected
+    }
+}
+
+fn effective_preset_with_motion(
+    selected: LyricEffectPreset,
+    battery_saver: bool,
+    reduced_motion: bool,
+) -> LyricEffectPreset {
+    if reduced_motion {
+        LyricEffectPreset::Off
+    } else {
+        effective_preset(selected, battery_saver)
     }
 }
 
@@ -7653,6 +8131,65 @@ mod tests {
         let loaded_dark = AppConfig::load_from_path(&tmp_dir.join("data").join("config.toml"))
             .expect("saved dark theme cfg");
         assert_eq!(loaded_dark.general.theme, ThemeMode::Dark);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn settings_section_surface_style_and_reduced_motion_behave_cleanly() {
+        assert_eq!(
+            effective_preset_with_motion(LyricEffectPreset::Full, false, true),
+            LyricEffectPreset::Off
+        );
+        assert_eq!(
+            effective_preset_with_motion(LyricEffectPreset::Full, true, false),
+            LyricEffectPreset::Light
+        );
+
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("ui-u18-settings");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let (mut app, _) = YouRustApp::new(UiInitConfig {
+            app_config: AppConfig::default(),
+            cache_dir: tmp_dir.join("cache"),
+            data_dir: tmp_dir.join("data"),
+            yt_dlp_path: None,
+            autoplay_url: None,
+            start_in_now_playing: true,
+            demo_lyrics: false,
+            system_integration: false,
+            start_in_tray: false,
+            start_in_mini: false,
+            exit_after_secs: None,
+        });
+
+        assert_eq!(app.surface_style, SurfaceStyle::Flat);
+        assert_eq!(
+            crate::theme_glass::active_surface_style(),
+            SurfaceStyle::Flat
+        );
+
+        let _ = app.update(Message::SetSurfaceStyle(SurfaceStyle::Glass));
+        assert_eq!(app.surface_style, SurfaceStyle::Glass);
+        assert_eq!(
+            crate::theme_glass::active_surface_style(),
+            SurfaceStyle::Glass
+        );
+
+        let loaded = AppConfig::load_from_path(&tmp_dir.join("data").join("config.toml"))
+            .expect("saved surface_style cfg");
+        assert_eq!(loaded.general.surface_style, SurfaceStyle::Glass);
+
+        let _ = app.update(Message::SetSurfaceStyle(SurfaceStyle::Flat));
+        assert_eq!(
+            crate::theme_glass::active_surface_style(),
+            SurfaceStyle::Flat
+        );
+
+        let _ = app.update(Message::SelectSection(NavSection::Settings));
+        assert!(!app.now_playing_open);
+        assert_eq!(app.section, NavSection::Settings);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

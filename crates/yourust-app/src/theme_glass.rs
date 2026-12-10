@@ -4,10 +4,98 @@
 //! floating sidebar, translucent `rgb(38 38 40 / 88%)` dock capsule, and clean light-mode support.
 
 use crate::artwork::DynamicPalette;
+use crate::config::SurfaceStyle;
 use iced::gradient;
 use iced::widget::{button, container, scrollable, slider, text_input};
 use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static ACTIVE_SURFACE_STYLE: AtomicU8 = AtomicU8::new(0);
+
+/// Updates the active surface rendering mode (`Flat` by default, `Glass` opt-in).
+pub fn set_active_surface_style(style: SurfaceStyle) {
+    ACTIVE_SURFACE_STYLE.store(style.to_u8(), Ordering::Relaxed);
+}
+
+/// Returns the active surface rendering mode.
+pub fn active_surface_style() -> SurfaceStyle {
+    SurfaceStyle::from_u8(ACTIVE_SURFACE_STYLE.load(Ordering::Relaxed))
+}
+
+fn is_glass_enabled() -> bool {
+    active_surface_style() == SurfaceStyle::Glass
+}
+
+const fn hex_rgb(hex: u32) -> Color {
+    Color::from_rgb(
+        ((hex >> 16) & 0xFF) as f32 / 255.0,
+        ((hex >> 8) & 0xFF) as f32 / 255.0,
+        (hex & 0xFF) as f32 / 255.0,
+    )
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_channel_to_linear(c.r)
+        + 0.7152 * srgb_channel_to_linear(c.g)
+        + 0.0722 * srgb_channel_to_linear(c.b)
+}
+
+/// Computes the WCAG 2.x contrast ratio (`1.0..=21.0`) between two opaque colors.
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn token_bg(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0x0F0F11)
+    } else {
+        hex_rgb(0xF5F5F7)
+    }
+}
+
+fn token_surface(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0x18181B)
+    } else {
+        hex_rgb(0xFFFFFF)
+    }
+}
+
+fn token_surface_raised(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0x222226)
+    } else {
+        hex_rgb(0xFFFFFF)
+    }
+}
+
+fn token_surface_hover(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0x2B2B30)
+    } else {
+        hex_rgb(0xECECEF)
+    }
+}
+
+fn token_border(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        Color::from_rgba(1.0, 1.0, 1.0, 31.0 / 255.0)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 26.0 / 255.0)
+    }
+}
 
 fn blend_rgb(base: (f32, f32, f32), tint: crate::artwork::RgbColor, mix: f32) -> Color {
     let m = mix.clamp(0.0, 1.0);
@@ -38,42 +126,85 @@ fn diagonal_accent_gradient(start: Color, end: Color) -> Background {
     ))
 }
 
-/// Primary Apple Music / Appletify crimson accent (`#FF375F`).
+/// Primary accent token for dark mode (`#FF375F`, aligned with `design-tokens.json`).
 pub fn accent_color() -> Color {
-    Color::from_rgb(1.0, 0.216, 0.373)
+    hex_rgb(0xFF375F)
 }
 
-/// Secondary Apple Music / Appletify rose-crimson highlight (`#FA586A`).
+/// Theme-aware accent token (`#FF375F` dark / `#D60017` light).
+pub fn accent_color_for(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0xFF375F)
+    } else {
+        hex_rgb(0xD60017)
+    }
+}
+
+/// High-contrast foreground on `accent_color_for` (`#0F0F11` dark / `#FFFFFF` light, >= 4.5:1).
+pub fn on_accent_color(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0x0F0F11)
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Semantic danger token (`#FF6B6B` dark / `#C62828` light).
+pub fn danger_color(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0xFF6B6B)
+    } else {
+        hex_rgb(0xC62828)
+    }
+}
+
+/// High-contrast foreground on `danger_color` (`#0F0F11` dark / `#FFFFFF` light, >= 4.5:1).
+pub fn on_danger_color(theme: &Theme) -> Color {
+    if is_dark(theme) {
+        hex_rgb(0x0F0F11)
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Keyboard focus ring color (`#FF375F` dark / `#D60017` light).
+pub fn focus_ring_color(theme: &Theme) -> Color {
+    accent_color_for(theme)
+}
+
+/// Secondary highlight (`#FA586A`).
 pub fn accent_hover_color() -> Color {
     Color::from_rgb(0.980, 0.345, 0.416)
 }
 
-/// Deep Apple Music play-button crimson (`#D60017`).
+/// Deep play-button crimson (`#D60017`).
 pub fn accent_deep_color() -> Color {
-    Color::from_rgb(0.839, 0.0, 0.090)
+    hex_rgb(0xD60017)
 }
 
-/// Primary readable foreground color (`rgba(255, 255, 255, 0.92)` in dark theme).
+/// Primary readable foreground color (`#F4F4F6` dark / `#1B1B1E` light).
 pub fn primary_text_color(theme: &Theme) -> Color {
     if is_dark(theme) {
-        Color::from_rgba(0.98, 0.985, 0.995, 0.94)
+        hex_rgb(0xF4F4F6)
     } else {
-        Color::from_rgba(0.08, 0.09, 0.12, 0.94)
+        hex_rgb(0x1B1B1E)
     }
 }
 
-/// Muted secondary foreground color matching Appletify (`--text-subdued: #fdfdfd64`).
+/// Muted secondary foreground color (`#A8A8B0` dark / `#5B5B63` light).
 pub fn muted_text_color(theme: &Theme) -> Color {
     if is_dark(theme) {
-        Color::from_rgba(0.99, 0.99, 0.99, 0.56)
+        hex_rgb(0xA8A8B0)
     } else {
-        Color::from_rgba(0.28, 0.30, 0.36, 0.70)
+        hex_rgb(0x5B5B63)
     }
 }
 
-/// Charcoal Apple Music workspace backdrop (`#1F1F1F` base in dark, `#F5F5F7` in light).
+/// Workspace backdrop: flat `#0F0F11` / `#F5F5F7` in Flat mode, subtle gradient in Glass mode.
 pub fn app_backdrop_style(theme: &Theme) -> container::Style {
-    let bg = if is_dark(theme) {
+    let bg = if !is_glass_enabled() {
+        Background::Color(token_bg(theme))
+    } else if is_dark(theme) {
         Background::Gradient(iced::Gradient::Linear(
             gradient::Linear::new(Radians(PI * 0.92))
                 .add_stop(0.0, Color::from_rgb(0.105, 0.105, 0.115))
@@ -244,9 +375,30 @@ pub fn glass_hero_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// Editorial card surface for Album, Artist, and Playlist shelves.
+/// Card surface for Album, Artist, and Playlist shelves (`Flat` default, `Glass` opt-in).
 pub fn glass_card_style(theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    if !is_glass_enabled() {
+        return button::Style {
+            background: Some(Background::Color(if hovered {
+                token_surface_hover(theme)
+            } else {
+                token_surface(theme)
+            })),
+            text_color: primary_text_color(theme),
+            border: Border {
+                radius: 12.0.into(),
+                width: 1.0,
+                color: if hovered {
+                    accent_color_for(theme)
+                } else {
+                    token_border(theme)
+                },
+            },
+            shadow: Shadow::default(),
+        };
+    }
+
     if is_dark(theme) {
         button::Style {
             background: Some(Background::Color(if hovered {
@@ -282,7 +434,7 @@ pub fn glass_card_style(theme: &Theme, status: button::Status) -> button::Style 
                 radius: 16.0.into(),
                 width: 1.0,
                 color: if hovered {
-                    Color::from_rgba(1.0, 0.216, 0.373, 0.46)
+                    Color::from_rgba(0.839, 0.0, 0.090, 0.46)
                 } else {
                     Color::from_rgba(0.0, 0.0, 0.0, 0.06)
                 },
@@ -296,25 +448,65 @@ pub fn glass_card_style(theme: &Theme, status: button::Status) -> button::Style 
     }
 }
 
-/// Refined Apple Music Sequoia / Cider 2 frosted crimson-tinted glass sidebar pill.
+/// Sidebar navigation pill: brightness-stepped `surfaceHover` in Flat mode, frosted crimson rim in Glass.
 pub fn nav_pill_style(theme: &Theme, status: button::Status, active: bool) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let dark = is_dark(theme);
+    let accent = accent_color_for(theme);
+    if !is_glass_enabled() {
+        return button::Style {
+            background: Some(Background::Color(if active {
+                token_surface_hover(theme)
+            } else if hovered {
+                token_surface_raised(theme)
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: if active {
+                if dark {
+                    primary_text_color(theme)
+                } else {
+                    accent
+                }
+            } else if hovered {
+                primary_text_color(theme)
+            } else {
+                muted_text_color(theme)
+            },
+            border: Border {
+                radius: 10.0.into(),
+                width: if active { 1.0 } else { 0.0 },
+                color: if active {
+                    token_border(theme)
+                } else {
+                    Color::TRANSPARENT
+                },
+            },
+            shadow: Shadow::default(),
+        };
+    }
+
     if active {
         button::Style {
-            background: Some(Background::Color(if dark {
-                Color::from_rgba(1.0, 0.216, 0.373, 0.18)
-            } else {
-                Color::from_rgba(1.0, 0.216, 0.373, 0.13)
-            })),
-            text_color: if dark { Color::WHITE } else { accent_color() },
+            background: Some(Background::Color(Color::from_rgba(
+                accent.r,
+                accent.g,
+                accent.b,
+                if dark { 0.18 } else { 0.13 },
+            ))),
+            text_color: if dark { Color::WHITE } else { accent },
             border: Border {
                 radius: 11.0.into(),
                 width: 1.0,
-                color: Color::from_rgba(1.0, 0.216, 0.373, 0.38),
+                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.38),
             },
             shadow: Shadow {
-                color: Color::from_rgba(1.0, 0.216, 0.373, if dark { 0.16 } else { 0.10 }),
+                color: Color::from_rgba(
+                    accent.r,
+                    accent.g,
+                    accent.b,
+                    if dark { 0.16 } else { 0.10 },
+                ),
                 offset: Vector::new(0.0, 4.0),
                 blur_radius: 12.0,
             },
@@ -323,14 +515,14 @@ pub fn nav_pill_style(theme: &Theme, status: button::Status, active: bool) -> bu
         let bg = if dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.065)
         } else {
-            Color::from_rgba(1.0, 0.216, 0.373, 0.08)
+            Color::from_rgba(accent.r, accent.g, accent.b, 0.08)
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: if dark {
                 primary_text_color(theme)
             } else {
-                accent_color()
+                accent
             },
             border: Border {
                 radius: 11.0.into(),
@@ -352,18 +544,34 @@ pub fn nav_pill_style(theme: &Theme, status: button::Status, active: bool) -> bu
     }
 }
 
-/// Capsule button used across main pages (Apple Music `#D60017`/`#FF375F` crimson primary, `#2F2F2F` secondary).
+/// Capsule button used across main pages (`Flat` default uses exact WCAG AA `onAccent` on `accentDefault`).
 pub fn glass_action_pill_style(
     theme: &Theme,
     status: button::Status,
     primary: bool,
 ) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let accent = accent_color_for(theme);
     if primary {
-        button::Style {
+        if !is_glass_enabled() {
+            return button::Style {
+                background: Some(Background::Color(if hovered {
+                    accent_hover_color()
+                } else {
+                    accent
+                })),
+                text_color: on_accent_color(theme),
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                shadow: Shadow::default(),
+            };
+        }
+        return button::Style {
             background: Some(diagonal_accent_gradient(
-                Color::from_rgba(0.839, 0.0, 0.090, if hovered { 1.0 } else { 0.94 }),
-                Color::from_rgba(1.0, 0.216, 0.373, if hovered { 1.0 } else { 0.92 }),
+                accent_deep_color(),
+                accent_color(),
             )),
             text_color: Color::WHITE,
             border: Border {
@@ -372,12 +580,31 @@ pub fn glass_action_pill_style(
                 color: Color::from_rgba(1.0, 1.0, 1.0, 0.26),
             },
             shadow: Shadow {
-                color: Color::from_rgba(1.0, 0.216, 0.373, 0.30),
+                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.30),
                 offset: Vector::new(0.0, 5.0),
                 blur_radius: 14.0,
             },
-        }
-    } else if is_dark(theme) {
+        };
+    }
+
+    if !is_glass_enabled() {
+        return button::Style {
+            background: Some(Background::Color(if hovered {
+                token_surface_hover(theme)
+            } else {
+                token_surface_raised(theme)
+            })),
+            text_color: primary_text_color(theme),
+            border: Border {
+                radius: 999.0.into(),
+                width: 1.0,
+                color: token_border(theme),
+            },
+            shadow: Shadow::default(),
+        };
+    }
+
+    if is_dark(theme) {
         button::Style {
             background: Some(vertical_glass_gradient(
                 Color::from_rgba(0.22, 0.22, 0.235, if hovered { 0.95 } else { 0.82 }),
@@ -403,14 +630,19 @@ pub fn glass_action_pill_style(
             border: Border {
                 radius: 999.0.into(),
                 width: 1.0,
-                color: Color::from_rgba(1.0, 0.216, 0.373, if hovered { 0.50 } else { 0.22 }),
+                color: Color::from_rgba(
+                    accent.r,
+                    accent.g,
+                    accent.b,
+                    if hovered { 0.50 } else { 0.22 },
+                ),
             },
             ..Default::default()
         }
     }
 }
 
-/// Clean airy track row with subtle active crimson wash and delicate zebra striping.
+/// Track row style with flat brightness steps by default and frosted active wash in Glass mode.
 pub fn glass_track_row_style_striped(
     theme: &Theme,
     status: button::Status,
@@ -419,13 +651,45 @@ pub fn glass_track_row_style_striped(
 ) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let dark = is_dark(theme);
+    let accent = accent_color_for(theme);
+
+    if !is_glass_enabled() {
+        let bg = if active {
+            Color::from_rgba(accent.r, accent.g, accent.b, if dark { 0.14 } else { 0.09 })
+        } else if hovered {
+            token_surface_hover(theme)
+        } else if striped {
+            if dark {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.02)
+            } else {
+                Color::from_rgba(0.0, 0.0, 0.0, 0.02)
+            }
+        } else {
+            Color::TRANSPARENT
+        };
+        return button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: primary_text_color(theme),
+            border: Border {
+                radius: 10.0.into(),
+                width: if active { 1.0 } else { 0.0 },
+                color: if active {
+                    Color::from_rgba(accent.r, accent.g, accent.b, 0.30)
+                } else {
+                    Color::TRANSPARENT
+                },
+            },
+            shadow: Shadow::default(),
+        };
+    }
+
     let (bg, border_color) = if active {
         (
             Some(vertical_glass_gradient(
-                Color::from_rgba(1.0, 0.216, 0.373, if dark { 0.15 } else { 0.12 }),
+                Color::from_rgba(accent.r, accent.g, accent.b, if dark { 0.15 } else { 0.12 }),
                 Color::from_rgba(0.980, 0.345, 0.416, if dark { 0.08 } else { 0.06 }),
             )),
-            Color::from_rgba(1.0, 0.216, 0.373, if dark { 0.26 } else { 0.30 }),
+            Color::from_rgba(accent.r, accent.g, accent.b, if dark { 0.26 } else { 0.30 }),
         )
     } else if hovered {
         (
@@ -724,8 +988,15 @@ pub fn hairline_divider_color(theme: &Theme) -> Color {
     }
 }
 
-/// Full-width elevated top transport bar (`#18181D`->`#141418` dark, `#FBFBFD`->`#F4F5F8` light).
+/// Top transport bar (`surface` flat by default, elevated gradient in Glass mode).
 pub fn apple_topbar_style(theme: &Theme) -> container::Style {
+    if !is_glass_enabled() {
+        return container::Style {
+            background: Some(Background::Color(token_surface(theme))),
+            text_color: Some(primary_text_color(theme)),
+            ..Default::default()
+        };
+    }
     container::Style {
         background: Some(if is_dark(theme) {
             vertical_glass_gradient(
@@ -743,9 +1014,21 @@ pub fn apple_topbar_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// Recessed frosted LCD capsule in the Top Transport Bar (`radius: 12`).
+/// Recessed LCD capsule in the Top Transport Bar (`surfaceRaised` flat by default).
 pub fn apple_lcd_pill_style(theme: &Theme) -> container::Style {
     let dark = is_dark(theme);
+    if !is_glass_enabled() {
+        return container::Style {
+            background: Some(Background::Color(token_surface_raised(theme))),
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: token_border(theme),
+            },
+            shadow: Shadow::default(),
+            text_color: Some(primary_text_color(theme)),
+        };
+    }
     container::Style {
         background: Some(vertical_glass_gradient(
             if dark {
@@ -777,10 +1060,12 @@ pub fn apple_lcd_pill_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// Edge-to-edge obsidian left sidebar (`#0E0E12` dark, `#F0F1F6` light).
+/// Edge-to-edge left sidebar (`surface #18181B` dark / `#FFFFFF` light in Flat mode).
 pub fn apple_sidebar_flat_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(if is_dark(theme) {
+        background: Some(Background::Color(if !is_glass_enabled() {
+            token_surface(theme)
+        } else if is_dark(theme) {
             Color::from_rgb(0.055, 0.055, 0.071)
         } else {
             Color::from_rgb(0.941, 0.945, 0.965)
@@ -790,10 +1075,12 @@ pub fn apple_sidebar_flat_style(theme: &Theme) -> container::Style {
     }
 }
 
-/// Edge-to-edge collapsible right Up Next drawer (`#111116` dark, `#F4F5F9` light).
+/// Edge-to-edge collapsible right Up Next drawer (`surface #18181B` dark / `#FFFFFF` light in Flat mode).
 pub fn apple_right_drawer_style(theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(if is_dark(theme) {
+        background: Some(Background::Color(if !is_glass_enabled() {
+            token_surface(theme)
+        } else if is_dark(theme) {
             Color::from_rgb(0.067, 0.067, 0.086)
         } else {
             Color::from_rgb(0.957, 0.961, 0.976)
@@ -1000,11 +1287,14 @@ pub fn lyrics_edge_shade_style(top: Color, bottom: Color) -> container::Style {
     }
 }
 
-/// Ambient palette-washed workspace backdrop (`0` GPU shader cost, deep obsidian/alabaster base).
+/// Workspace backdrop: solid token `bg` in Flat mode (default), subtle palette wash in Glass mode.
 pub fn dynamic_workspace_backdrop_style(
     theme: &Theme,
     palette: DynamicPalette,
 ) -> container::Style {
+    if !is_glass_enabled() {
+        return app_backdrop_style(theme);
+    }
     let dark = is_dark(theme);
     let bg = if dark {
         let top = blend_rgb((0.075, 0.075, 0.092), palette.primary, 0.14);
@@ -1034,8 +1324,20 @@ pub fn dynamic_workspace_backdrop_style(
     }
 }
 
-/// Atmospheric Album / Artist / Playlist detail hero banner washed with dynamic palette tones.
+/// Album / Artist / Playlist detail hero banner: flat `surface` by default, palette gradient in Glass mode.
 pub fn dynamic_hero_style(theme: &Theme, palette: DynamicPalette) -> container::Style {
+    if !is_glass_enabled() {
+        return container::Style {
+            background: Some(Background::Color(token_surface(theme))),
+            border: Border {
+                radius: 16.0.into(),
+                width: 1.0,
+                color: token_border(theme),
+            },
+            shadow: Shadow::default(),
+            text_color: Some(primary_text_color(theme)),
+        };
+    }
     let dark = is_dark(theme);
     let (bg, border_color, shadow_alpha) = if dark {
         let top_left = blend_rgb((0.12, 0.12, 0.145), palette.primary, 0.28);
@@ -1104,30 +1406,93 @@ pub fn play_circle_btn_style(theme: &Theme, status: button::Status) -> button::S
             radius: 999.0.into(),
             ..Default::default()
         },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.34 } else { 0.18 }),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: if hovered { 14.0 } else { 10.0 },
+        shadow: if is_glass_enabled() {
+            Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.34 } else { 0.18 }),
+                offset: Vector::new(0.0, 3.0),
+                blur_radius: if hovered { 14.0 } else { 10.0 },
+            }
+        } else {
+            Shadow::default()
         },
     }
 }
 
-/// Crimson frosted icon tile for the YouRust sidebar brand mark.
-pub fn brand_badge_style(theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(diagonal_accent_gradient(
-            accent_color(),
-            accent_deep_color(),
-        )),
+/// Circular accent icon-only primary button (`accentDefault` bg + `onAccent` fg).
+pub fn icon_circle_accent_btn_style(theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let accent = accent_color_for(theme);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            accent_hover_color()
+        } else {
+            accent
+        })),
+        text_color: on_accent_color(theme),
         border: Border {
-            radius: 10.0.into(),
+            radius: 999.0.into(),
+            ..Default::default()
+        },
+        shadow: Shadow::default(),
+    }
+}
+
+/// Categorized settings card container (`surface` flat by default, frosted card in Glass mode).
+pub fn settings_card_style(theme: &Theme) -> container::Style {
+    if !is_glass_enabled() {
+        return container::Style {
+            background: Some(Background::Color(token_surface(theme))),
+            border: Border {
+                radius: 14.0.into(),
+                width: 1.0,
+                color: token_border(theme),
+            },
+            shadow: Shadow::default(),
+            text_color: Some(primary_text_color(theme)),
+        };
+    }
+    container::Style {
+        background: Some(Background::Color(if is_dark(theme) {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.045)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.86)
+        })),
+        border: Border {
+            radius: 16.0.into(),
             width: 1.0,
-            color: Color::from_rgba(1.0, 1.0, 1.0, if is_dark(theme) { 0.22 } else { 0.35 }),
+            color: token_border(theme),
         },
         shadow: Shadow {
-            color: Color::from_rgba(1.0, 0.216, 0.373, 0.32),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, if is_dark(theme) { 0.24 } else { 0.07 }),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        text_color: Some(primary_text_color(theme)),
+    }
+}
+
+/// Crimson icon tile for the YouRust sidebar brand mark (`Flat` avoids shadows).
+pub fn brand_badge_style(theme: &Theme) -> container::Style {
+    let accent = accent_color_for(theme);
+    container::Style {
+        background: Some(if is_glass_enabled() {
+            diagonal_accent_gradient(accent, accent_deep_color())
+        } else {
+            Background::Color(accent)
+        }),
+        border: Border {
+            radius: 10.0.into(),
+            width: if is_glass_enabled() { 1.0 } else { 0.0 },
+            color: Color::from_rgba(1.0, 1.0, 1.0, if is_dark(theme) { 0.22 } else { 0.35 }),
+        },
+        shadow: if is_glass_enabled() {
+            Shadow {
+                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.32),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 12.0,
+            }
+        } else {
+            Shadow::default()
         },
         ..Default::default()
     }
@@ -1135,9 +1500,10 @@ pub fn brand_badge_style(theme: &Theme) -> container::Style {
 
 /// Recessed pill tray wrapping segmented controls (`Bài đã thích | Lịch sử nghe`).
 pub fn segmented_tray_style(theme: &Theme) -> container::Style {
-    let dark = is_dark(theme);
     container::Style {
-        background: Some(Background::Color(if dark {
+        background: Some(Background::Color(if !is_glass_enabled() {
+            token_bg(theme)
+        } else if is_dark(theme) {
             Color::from_rgba(1.0, 1.0, 1.0, 0.05)
         } else {
             Color::from_rgba(0.0, 0.0, 0.0, 0.055)
@@ -1145,18 +1511,26 @@ pub fn segmented_tray_style(theme: &Theme) -> container::Style {
         border: Border {
             radius: 11.0.into(),
             width: 1.0,
-            color: if dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-            } else {
-                Color::from_rgba(0.0, 0.0, 0.0, 0.07)
-            },
+            color: token_border(theme),
         },
         ..Default::default()
     }
 }
 
-/// Elevated clickable "ĐANG PHÁT" mini-card at the top of the Right Drawer.
+/// Clickable "ĐANG PHÁT" mini-card at the top of the Right Drawer (`Flat` uses `surfaceRaised`).
 pub fn now_playing_mini_card_style(theme: &Theme, palette: DynamicPalette) -> button::Style {
+    if !is_glass_enabled() {
+        return button::Style {
+            background: Some(Background::Color(token_surface_raised(theme))),
+            text_color: primary_text_color(theme),
+            border: Border {
+                radius: 12.0.into(),
+                width: 1.0,
+                color: token_border(theme),
+            },
+            shadow: Shadow::default(),
+        };
+    }
     let dark = is_dark(theme);
     let bg = if dark {
         let c = blend_rgb((0.12, 0.12, 0.145), palette.primary, 0.18);
@@ -1188,7 +1562,9 @@ pub fn now_playing_mini_card_style(theme: &Theme, palette: DynamicPalette) -> bu
 /// Lightweight static tonal placeholder block (`0` timers/CPU) for loading states.
 pub fn skeleton_block_style(theme: &Theme, radius: f32) -> container::Style {
     container::Style {
-        background: Some(Background::Color(if is_dark(theme) {
+        background: Some(Background::Color(if !is_glass_enabled() {
+            token_surface_raised(theme)
+        } else if is_dark(theme) {
             Color::from_rgba(1.0, 1.0, 1.0, 0.06)
         } else {
             Color::from_rgba(0.0, 0.0, 0.0, 0.06)
@@ -1201,23 +1577,21 @@ pub fn skeleton_block_style(theme: &Theme, radius: f32) -> container::Style {
     }
 }
 
-/// Centered frosted card for empty, initial-search, or signed-out states.
+/// Centered card for empty, initial-search, or signed-out states (`surface` flat by default).
 pub fn empty_state_card_style(theme: &Theme) -> container::Style {
     let dark = is_dark(theme);
     container::Style {
-        background: Some(Background::Color(if dark {
+        background: Some(Background::Color(if !is_glass_enabled() {
+            token_surface(theme)
+        } else if dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.035)
         } else {
             Color::from_rgba(1.0, 1.0, 1.0, 0.80)
         })),
         border: Border {
-            radius: 18.0.into(),
+            radius: 14.0.into(),
             width: 1.0,
-            color: if dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-            } else {
-                Color::from_rgba(0.0, 0.0, 0.0, 0.07)
-            },
+            color: token_border(theme),
         },
         text_color: Some(primary_text_color(theme)),
         ..Default::default()
@@ -1226,19 +1600,20 @@ pub fn empty_state_card_style(theme: &Theme) -> container::Style {
 
 /// Compact crimson-tinted pill badge for `ALBUM`, `PLAYLIST`, `NGHỆ SĨ` hero tags.
 pub fn eyebrow_badge_style(theme: &Theme) -> container::Style {
+    let accent = accent_color_for(theme);
     container::Style {
         background: Some(Background::Color(Color::from_rgba(
-            1.0,
-            0.216,
-            0.373,
+            accent.r,
+            accent.g,
+            accent.b,
             if is_dark(theme) { 0.16 } else { 0.11 },
         ))),
         border: Border {
             radius: 999.0.into(),
             width: 1.0,
-            color: Color::from_rgba(1.0, 0.216, 0.373, 0.36),
+            color: Color::from_rgba(accent.r, accent.g, accent.b, 0.36),
         },
-        text_color: Some(accent_color()),
+        text_color: Some(accent),
         ..Default::default()
     }
 }
@@ -1250,41 +1625,68 @@ mod tests {
     #[test]
     fn glass_styles_render_both_dark_and_light_themes() {
         let palette = DynamicPalette::default_dark();
+        for style in [SurfaceStyle::Flat, SurfaceStyle::Glass] {
+            set_active_surface_style(style);
+            for theme in [Theme::Dark, Theme::Light] {
+                let _ = app_backdrop_style(&theme);
+                let _ = glass_sidebar_style(&theme);
+                let _ = glass_dock_style(&theme);
+                let _ = glass_hero_style(&theme);
+                let _ = glass_card_style(&theme, button::Status::Hovered);
+                let _ = nav_pill_style(&theme, button::Status::Active, true);
+                let _ = glass_action_pill_style(&theme, button::Status::Active, true);
+                let _ = glass_track_row_style(&theme, button::Status::Hovered, true);
+                let _ = glass_track_row_style_striped(&theme, button::Status::Active, false, true);
+                let _ = glass_search_input_style(&theme, text_input::Status::Focused);
+                let _ = glass_slider_style(&theme, slider::Status::Hovered, false);
+                let _ = glass_slider_style(&theme, slider::Status::Dragged, true);
+                let _ = glass_mini_shell_style(&theme);
+                let _ = hairline_divider_color(&theme);
+                let _ = apple_topbar_style(&theme);
+                let _ = apple_lcd_pill_style(&theme);
+                let _ = apple_sidebar_flat_style(&theme);
+                let _ = apple_right_drawer_style(&theme);
+                let _ = apple_transport_icon_btn_style(&theme, button::Status::Hovered, true);
+                let _ = apple_segmented_pill_style(&theme, button::Status::Active, true);
+                let _ = better_lyrics_dock_style(1.0);
+                let _ = better_lyrics_menu_style(1.0);
+                let _ = better_lyrics_menu_item_style(button::Status::Hovered, true, 1.0);
+                let _ = better_lyrics_dock_btn_style(button::Status::Hovered, true, 1.0);
+                let _ = lyrics_edge_shade_style(Color::BLACK, Color::TRANSPARENT);
+                let _ = dynamic_workspace_backdrop_style(&theme, palette);
+                let _ = dynamic_hero_style(&theme, palette);
+                let _ = play_circle_btn_style(&theme, button::Status::Hovered);
+                let _ = icon_circle_accent_btn_style(&theme, button::Status::Hovered);
+                let _ = settings_card_style(&theme);
+                let _ = brand_badge_style(&theme);
+                let _ = segmented_tray_style(&theme);
+                let _ = now_playing_mini_card_style(&theme, palette);
+                let _ = skeleton_block_style(&theme, 12.0);
+                let _ = empty_state_card_style(&theme);
+                let _ = eyebrow_badge_style(&theme);
+            }
+        }
+        set_active_surface_style(SurfaceStyle::Flat);
+    }
+
+    #[test]
+    fn token_contrast_meets_wcag_aa_in_both_themes() {
         for theme in [Theme::Dark, Theme::Light] {
-            let _ = app_backdrop_style(&theme);
-            let _ = glass_sidebar_style(&theme);
-            let _ = glass_dock_style(&theme);
-            let _ = glass_hero_style(&theme);
-            let _ = glass_card_style(&theme, button::Status::Hovered);
-            let _ = nav_pill_style(&theme, button::Status::Active, true);
-            let _ = glass_action_pill_style(&theme, button::Status::Active, true);
-            let _ = glass_track_row_style(&theme, button::Status::Hovered, true);
-            let _ = glass_track_row_style_striped(&theme, button::Status::Active, false, true);
-            let _ = glass_search_input_style(&theme, text_input::Status::Focused);
-            let _ = glass_slider_style(&theme, slider::Status::Hovered, false);
-            let _ = glass_slider_style(&theme, slider::Status::Dragged, true);
-            let _ = glass_mini_shell_style(&theme);
-            let _ = hairline_divider_color(&theme);
-            let _ = apple_topbar_style(&theme);
-            let _ = apple_lcd_pill_style(&theme);
-            let _ = apple_sidebar_flat_style(&theme);
-            let _ = apple_right_drawer_style(&theme);
-            let _ = apple_transport_icon_btn_style(&theme, button::Status::Hovered, true);
-            let _ = apple_segmented_pill_style(&theme, button::Status::Active, true);
-            let _ = better_lyrics_dock_style(1.0);
-            let _ = better_lyrics_menu_style(1.0);
-            let _ = better_lyrics_menu_item_style(button::Status::Hovered, true, 1.0);
-            let _ = better_lyrics_dock_btn_style(button::Status::Hovered, true, 1.0);
-            let _ = lyrics_edge_shade_style(Color::BLACK, Color::TRANSPARENT);
-            let _ = dynamic_workspace_backdrop_style(&theme, palette);
-            let _ = dynamic_hero_style(&theme, palette);
-            let _ = play_circle_btn_style(&theme, button::Status::Hovered);
-            let _ = brand_badge_style(&theme);
-            let _ = segmented_tray_style(&theme);
-            let _ = now_playing_mini_card_style(&theme, palette);
-            let _ = skeleton_block_style(&theme, 12.0);
-            let _ = empty_state_card_style(&theme);
-            let _ = eyebrow_badge_style(&theme);
+            let bg = token_bg(&theme);
+            let surface = token_surface(&theme);
+            let text_primary = primary_text_color(&theme);
+            let accent = accent_color_for(&theme);
+            let on_accent = on_accent_color(&theme);
+            let danger = danger_color(&theme);
+            let on_danger = on_danger_color(&theme);
+            let focus = focus_ring_color(&theme);
+
+            assert!(contrast_ratio(text_primary, bg) >= 4.5);
+            assert!(contrast_ratio(text_primary, surface) >= 4.5);
+            assert!(contrast_ratio(accent, bg) >= 4.5);
+            assert!(contrast_ratio(on_accent, accent) >= 4.5);
+            assert!(contrast_ratio(on_danger, danger) >= 4.5);
+            assert!(contrast_ratio(focus, bg) >= 3.0);
         }
     }
 }

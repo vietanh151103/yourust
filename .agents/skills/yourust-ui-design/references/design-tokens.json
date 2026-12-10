@@ -1,0 +1,231 @@
+{
+  "_note": "Framework-neutral design tokens for YouRust. Units: px, ms, hex. Map to iced/Slint in ONE theme module. Verify contrast in code; adjust if below minimum.",
+  "color": {
+    "dark": {
+      "bg": "#0F0F11",
+      "surface": "#18181B",
+      "surfaceRaised": "#222226",
+      "surfaceHover": "#2B2B30",
+      "border": "#FFFFFF1F",
+      "textPrimary": "#F4F4F6",
+      "textSecondary": "#A8A8B0",
+      "textTertiary": "#82828B",
+      "accentDefault": "#FF375F",
+      "onAccent": "#0F0F11",
+      "danger": "#FF6B6B",
+      "onDanger": "#0F0F11",
+      "success": "#4ADE80",
+      "focusRing": "#FF375F"
+    },
+    "light": {
+      "bg": "#F5F5F7",
+      "surface": "#FFFFFF",
+      "surfaceRaised": "#FFFFFF",
+      "surfaceHover": "#ECECEF",
+      "border": "#0000001A",
+      "textPrimary": "#1B1B1E",
+      "textSecondary": "#5B5B63",
+      "textTertiary": "#74747C",
+      "accentDefault": "#D60017",
+      "onAccent": "#FFFFFF",
+      "danger": "#C62828",
+      "onDanger": "#FFFFFF",
+      "success": "#15803D",
+      "focusRing": "#D60017"
+    },
+    "contrast": {
+      "textMin": 4.5,
+      "largeTextMin": 3.0,
+      "uiComponentMin": 3.0
+    },
+    "dynamicAccent": {
+      "sampleSizePx": 32,
+      "saturationRange": [
+        0.45,
+        0.8
+      ],
+      "lightnessRange": [
+        0.4,
+        0.62
+      ],
+      "fallback": "accentDefault"
+    },
+    "background": {
+      "kind": "gradient-from-cover",
+      "overlayDarkAlpha": 0.55,
+      "overlayLightAlpha": 0.35,
+      "note": "Cover downscaled to ~32px then smoothly upscaled; no real-time blur."
+    }
+  },
+  "typography": {
+    "family": {
+      "ui": [
+        "Segoe UI Variable",
+        "Segoe UI"
+      ],
+      "cjkChinese": [
+        "Microsoft YaHei UI"
+      ],
+      "cjkKorean": [
+        "Malgun Gothic"
+      ]
+    },
+    "scale": {
+      "caption": 12,
+      "body": 14,
+      "subtitle": 16,
+      "title": 20,
+      "headline": 28,
+      "display": 36
+    },
+    "weight": {
+      "regular": 400,
+      "medium": 500,
+      "semibold": 600,
+      "bold": 700
+    },
+    "lineHeight": {
+      "small": 1.35,
+      "body": 1.4,
+      "headline": 1.2,
+      "lyric": 1.25
+    },
+    "numeric": {
+      "tabularFixedWidthSlots": true
+    },
+    "lyric": {
+      "activeSize": 34,
+      "inactiveSize": 28,
+      "activeWeight": 700,
+      "inactiveWeight": 600,
+      "romanizationScale": 0.55,
+      "translationScale": 0.5,
+      "inactiveOpacityByDistance": [
+        1.0,
+        0.55,
+        0.38,
+        0.26,
+        0.18
+      ],
+      "sizeScalesWithWindow": true
+    }
+  },
+  "spacing": {
+    "base": 4,
+    "scale": [
+      0,
+      4,
+      8,
+      12,
+      16,
+      24,
+      32,
+      48,
+      64
+    ]
+  },
+  "radius": {
+    "thumb": 6,
+    "card": 12,
+    "cover": 10,
+    "coverLarge": 16,
+    "button": 999,
+    "input": 10,
+    "panel": 14
+  },
+  "size": {
+    "windowMin": [
+      900,
+      600
+    ],
+    "miniPlayer": [
+      340,
+      120
+    ],
+    "sidebar": {
+      "width": 220,
+      "collapsedWidth": 64,
+      "collapseBelowWindowWidth": 1000
+    },
+    "playerBar": {
+      "height": 76,
+      "coverSize": 52
+    },
+    "rowHeight": {
+      "track": 56,
+      "trackCompact": 44
+    },
+    "thumb": {
+      "list": 48,
+      "card": 160,
+      "fetchPx": 120
+    },
+    "nowPlaying": {
+      "coverMax": 480,
+      "twoColumnFromWindowWidth": 1000,
+      "lyricMaxWidth": 720
+    },
+    "hitTargetMin": 32,
+    "focusRing": {
+      "width": 2,
+      "offset": 2,
+      "colorDark": "#FF375F",
+      "colorLight": "#D60017"
+    }
+  },
+  "elevation": {
+    "policy": "Prefer surface brightness steps over shadows. Shadows only on cover and popups, baked/static, never real-time blurred.",
+    "surfaceStyle": {
+      "default": "flat",
+      "optional": [
+        "flat",
+        "glass"
+      ],
+      "note": "Flat brightness-stepped surfaces are default; Liquid Glass / frosted effects are opt-in and off by default."
+    },
+    "coverShadow": {
+      "y": 8,
+      "blur": 24,
+      "alpha": 0.35
+    }
+  },
+  "motion": {
+    "durationMs": {
+      "micro": 120,
+      "standard": 250,
+      "lyricLine": 400,
+      "page": 220,
+      "backgroundCrossfade": 800
+    },
+    "easing": {
+      "standard": [
+        0.22,
+        1,
+        0.36,
+        1
+      ],
+      "exit": [
+        0.4,
+        0,
+        1,
+        1
+      ]
+    },
+    "limits": {
+      "lyricWordHighlightFps": 30,
+      "progressBarUpdatesPerSecond": 2
+    },
+    "reducedMotion": "Honor the Windows animation-effects setting: when off, replace motion with instant change or a 100ms fade, and use the 'Tắt' lyric preset behavior.",
+    "pauseWhen": [
+      "window minimized",
+      "window fully occluded",
+      "battery saver on",
+      "hidden to tray"
+    ]
+  },
+  "presets": {
+    "full": "lyric scroll + per-word highlight + shader background",
+    "light": "lyric scroll + opacity change + static gradient",
+    "off": "current-line color change only"
+  }
+}
