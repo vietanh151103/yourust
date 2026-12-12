@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use yourust_player::{
-    extract_youtube_video_id, parse_stream_ttl, ChainedResolveBackend, MediaMode, PlayerConfig,
-    ResolveBackend, ResolvedStream, YtDlpBackend,
+    extract_youtube_video_id, parse_stream_ttl, stream_activation_delay, ChainedResolveBackend,
+    MediaMode, PlayerConfig, ResolveBackend, ResolvedStream, YtDlpBackend,
 };
 use yourust_source::{InnerTubeStreamClient, SourceError, StreamMediaKind, WinHttpTransport};
 
@@ -61,12 +61,17 @@ impl ResolveBackend for InnerTubeResolveBackend {
                         direct.expires_in_secs,
                         now_unix,
                     );
+                    let now = Instant::now();
+                    let ready_at =
+                        stream_activation_delay(&direct.stream_url, direct.audio_url.as_deref())
+                            .map(|d| now + d);
                     let resolved = ResolvedStream {
                         stream_url: direct.stream_url,
                         audio_url: direct.audio_url,
                         user_agent: Some(direct.user_agent),
                         duration_secs: direct.duration_secs,
-                        expires_at: Instant::now() + ttl,
+                        expires_at: now + ttl,
+                        ready_at,
                         source: Some(format!("innertube:{}", direct.client_name)),
                     };
                     on_resolved(video_id, resolved);

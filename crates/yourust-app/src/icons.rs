@@ -16,6 +16,7 @@ pub enum IconKind {
     Library,
     Playlists,
     Queue,
+    Lyrics,
     Play,
     Pause,
     Prev,
@@ -23,6 +24,10 @@ pub enum IconKind {
     HeartOutline,
     HeartFilled,
     Volume,
+    VolumeMuted,
+    Person,
+    Minimize,
+    Maximize,
     Video,
     MusicNote,
     Radio,
@@ -32,8 +37,12 @@ pub enum IconKind {
     ChevronRight,
     Back,
     Repeat,
+    RepeatOff,
+    RepeatOnce,
+    Shuffle,
     Sparkles,
     MoreDots,
+    Grip,
     Clock,
     Sliders,
     Settings,
@@ -50,6 +59,8 @@ pub enum IconTone {
     Accent,
     MutedDark,
     MutedLight,
+    ShellPlay,
+    ShellFavorite,
 }
 
 impl IconTone {
@@ -60,6 +71,17 @@ impl IconTone {
             Self::Accent => (255, 55, 95),
             Self::MutedDark => (166, 174, 190),
             Self::MutedLight => (96, 102, 118),
+            Self::ShellPlay | Self::ShellFavorite => {
+                let color = match self {
+                    Self::ShellPlay => crate::theme_glass::shell_play_symbol(),
+                    _ => crate::theme_glass::shell_favorite(),
+                };
+                (
+                    (color.r * 255.0) as u8,
+                    (color.g * 255.0) as u8,
+                    (color.b * 255.0) as u8,
+                )
+            }
         }
     }
 }
@@ -144,10 +166,42 @@ fn icon_sdf(kind: IconKind, p: (f32, f32)) -> f32 {
             let bar = sd_round_box(p, (0.48, 0.0), (0.08, 0.44), 0.04);
             tri.min(bar)
         }
+        IconKind::Minimize => sd_segment(p, (-0.53, 0.0), (0.53, 0.0), 0.08),
+        IconKind::Maximize => {
+            let outside = sd_round_box(p, (0.0, 0.0), (0.57, 0.53), 0.10);
+            let inside = sd_round_box(p, (0.0, 0.0), (0.42, 0.38), 0.04);
+            outside.max(-inside)
+        }
+        IconKind::Person => {
+            let head = sd_circle(p, (0.0, -0.33), 0.23).abs() - 0.075;
+            let shoulder = sd_ellipse_tilted(p, (0.0, 0.54), 0.52, 0.44, 0.0).abs() - 0.075;
+            head.min(shoulder.max(p.1 - 0.58))
+        }
+        IconKind::VolumeMuted => {
+            let speaker = sd_round_box(p, (-0.49, 0.0), (0.10, 0.19), 0.05).min(
+                sd_rounded_triangle(p, (-0.43, 0.0), (-0.01, -0.39), (-0.01, 0.39), 0.035),
+            );
+            let cross = sd_segment(p, (0.20, -0.20), (0.57, 0.20), 0.07).min(sd_segment(
+                p,
+                (0.20, 0.20),
+                (0.57, -0.20),
+                0.07,
+            ));
+            speaker.min(cross)
+        }
         IconKind::ListenNow => {
-            let ring = (sd_circle(p, (0.0, 0.0), 0.66)).abs() - 0.09;
-            let play = sd_rounded_triangle(p, (-0.16, -0.26), (-0.16, 0.26), (0.30, 0.0), 0.04);
-            ring.min(play)
+            let roof_l = sd_segment(p, (0.0, -0.58), (-0.64, -0.02), 0.085);
+            let roof_r = sd_segment(p, (0.0, -0.58), (0.64, -0.02), 0.085);
+            let wall_l = sd_segment(p, (-0.46, -0.14), (-0.46, 0.56), 0.085);
+            let wall_r = sd_segment(p, (0.46, -0.14), (0.46, 0.56), 0.085);
+            let base = sd_segment(p, (-0.46, 0.56), (0.46, 0.56), 0.085);
+            let door = sd_round_box(p, (0.0, 0.34), (0.14, 0.22), 0.06);
+            roof_l
+                .min(roof_r)
+                .min(wall_l)
+                .min(wall_r)
+                .min(base)
+                .min(door)
         }
         IconKind::Browse => {
             let c1 = sd_round_box(p, (-0.34, -0.34), (0.22, 0.22), 0.08);
@@ -184,6 +238,13 @@ fn icon_sdf(kind: IconKind, p: (f32, f32)) -> f32 {
             let bar3 = sd_segment(p, (-0.18, 0.38), (0.58, 0.38), 0.075);
             let tri = sd_rounded_triangle(p, (-0.58, 0.22), (-0.58, 0.54), (-0.32, 0.38), 0.03);
             bar1.min(bar2).min(bar3).min(tri)
+        }
+        IconKind::Lyrics => {
+            let page = sd_round_box(p, (0.0, 0.0), (0.58, 0.66), 0.15).abs() - 0.075;
+            let lines = sd_segment(p, (-0.29, -0.25), (0.27, -0.25), 0.065)
+                .min(sd_segment(p, (-0.29, 0.0), (0.27, 0.0), 0.065))
+                .min(sd_segment(p, (-0.29, 0.25), (0.06, 0.25), 0.065));
+            page.min(lines)
         }
         IconKind::HeartFilled => sd_heart(p),
         IconKind::HeartOutline => sd_heart(p).abs() - 0.075,
@@ -260,13 +321,29 @@ fn icon_sdf(kind: IconKind, p: (f32, f32)) -> f32 {
             let shaft = sd_segment(p, (-0.36, 0.0), (0.54, 0.0), 0.085);
             s1.min(s2).min(shaft)
         }
-        IconKind::Repeat => {
-            let outer = sd_round_box(p, (0.0, 0.0), (0.64, 0.42), 0.22);
-            let inner = sd_round_box(p, (0.0, 0.0), (0.48, 0.26), 0.12);
-            let loop_sd = outer.max(-inner);
-            let a1 = sd_rounded_triangle(p, (0.06, -0.62), (0.06, -0.22), (0.34, -0.42), 0.02);
-            let a2 = sd_rounded_triangle(p, (-0.06, 0.22), (-0.06, 0.62), (-0.34, 0.42), 0.02);
-            loop_sd.min(a1).min(a2)
+        IconKind::Repeat => repeat_sdf(p),
+        IconKind::RepeatOff => repeat_sdf(p)
+            .max(-sd_segment(p, (-0.77, -0.70), (0.77, 0.70), 0.16))
+            .min(sd_segment(p, (-0.77, -0.70), (0.77, 0.70), 0.065)),
+        IconKind::RepeatOnce => {
+            let digit = sd_segment(p, (0.62, -0.72), (0.72, -0.80), 0.043).min(sd_segment(
+                p,
+                (0.72, -0.80),
+                (0.72, -0.57),
+                0.043,
+            ));
+            let badge = sd_circle(p, (0.70, -0.68), 0.26).max(-digit);
+            repeat_sdf(p).min(badge)
+        }
+        IconKind::Shuffle => {
+            let rising = sd_segment(p, (-0.66, 0.55), (0.64, -0.55), 0.075);
+            let falling = sd_segment(p, (-0.66, -0.55), (0.65, 0.55), 0.075);
+            let gap = sd_segment(p, (-0.25, 0.22), (0.25, -0.22), 0.15);
+            let tips = sd_segment(p, (0.32, -0.55), (0.65, -0.55), 0.075)
+                .min(sd_segment(p, (0.65, -0.55), (0.65, -0.22), 0.075))
+                .min(sd_segment(p, (0.32, 0.55), (0.65, 0.55), 0.075))
+                .min(sd_segment(p, (0.65, 0.55), (0.65, 0.22), 0.075));
+            rising.min(falling.max(-gap)).min(tips)
         }
         IconKind::Sparkles => {
             let ax = p.0.abs();
@@ -284,6 +361,11 @@ fn icon_sdf(kind: IconKind, p: (f32, f32)) -> f32 {
             let d3 = sd_circle(p, (0.46, 0.0), 0.145);
             d1.min(d2).min(d3)
         }
+        IconKind::Grip => [-0.40, 0.0, 0.40]
+            .into_iter()
+            .flat_map(|y| [(-0.22, y), (0.22, y)])
+            .map(|center| sd_circle(p, center, 0.10))
+            .fold(f32::INFINITY, f32::min),
         IconKind::Clock => {
             let ring = (sd_circle(p, (0.0, 0.0), 0.66)).abs() - 0.085;
             let h1 = sd_segment(p, (0.0, 0.0), (0.0, -0.38), 0.075);
@@ -338,6 +420,17 @@ fn icon_sdf(kind: IconKind, p: (f32, f32)) -> f32 {
         }
         IconKind::Moon => sd_circle(p, (0.0, 0.0), 0.56).max(-sd_circle(p, (0.24, -0.18), 0.48)),
     }
+}
+
+fn repeat_sdf(p: (f32, f32)) -> f32 {
+    let arrow = |p| {
+        sd_segment(p, (-0.59, 0.04), (-0.59, -0.18), 0.07)
+            .min(sd_segment(p, (-0.59, -0.18), (-0.40, -0.37), 0.07))
+            .min(sd_segment(p, (-0.40, -0.37), (0.57, -0.37), 0.07))
+            .min(sd_segment(p, (0.57, -0.37), (0.33, -0.61), 0.07))
+            .min(sd_segment(p, (0.57, -0.37), (0.33, -0.13), 0.07))
+    };
+    arrow(p).min(arrow((-p.0, -p.1)))
 }
 
 fn sd_circle(p: (f32, f32), c: (f32, f32), r: f32) -> f32 {
@@ -443,6 +536,7 @@ mod tests {
             IconKind::Library,
             IconKind::Playlists,
             IconKind::Queue,
+            IconKind::Lyrics,
             IconKind::Play,
             IconKind::Pause,
             IconKind::Prev,
@@ -450,6 +544,10 @@ mod tests {
             IconKind::HeartOutline,
             IconKind::HeartFilled,
             IconKind::Volume,
+            IconKind::VolumeMuted,
+            IconKind::Person,
+            IconKind::Minimize,
+            IconKind::Maximize,
             IconKind::Video,
             IconKind::MusicNote,
             IconKind::Radio,
@@ -459,8 +557,12 @@ mod tests {
             IconKind::ChevronRight,
             IconKind::Back,
             IconKind::Repeat,
+            IconKind::RepeatOff,
+            IconKind::RepeatOnce,
+            IconKind::Shuffle,
             IconKind::Sparkles,
             IconKind::MoreDots,
+            IconKind::Grip,
             IconKind::Clock,
             IconKind::Sliders,
             IconKind::Settings,

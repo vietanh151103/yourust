@@ -3,6 +3,8 @@
 use iced::Color;
 use image::imageops::FilterType;
 use image::GenericImageView;
+use std::collections::HashSet;
+use yourust_source::{select_thumbnail, AlbumId, MusicSource, SourceError, Thumbnail, TrackId};
 
 /// Linearized/sRGB 0..=1 RGB color tuple for backdrop gradients.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,6 +98,127 @@ pub struct PreparedThumbnail {
     pub rgba: Vec<u8>,
 }
 
+/// Uses the same track/album artwork as YouTube Music wherever a sharp cover is available.
+pub fn load_current_cover(
+    source: &dyn MusicSource,
+    track: &TrackId,
+    album: Option<&AlbumId>,
+    thumbnails: &[Thumbnail],
+    max_px: u32,
+) -> Option<PreparedCover> {
+    let mut seen = HashSet::new();
+    let mut best = None;
+    let result = (|| -> Result<(), SourceError> {
+        let cover_url = thumbnails
+            .iter()
+            .filter(|thumb| is_music_cover(thumb))
+            .max_by_key(|thumb| thumb.width);
+        if let Some(thumb) = cover_url {
+            fetch_cover_candidates(source, &thumb.url, max_px, &mut seen, &mut best)?;
+            if best.as_ref().is_some_and(|cover| cover.width >= max_px) {
+                return Ok(());
+            }
+        }
+
+        if let Some(album) = album {
+            match source.get_album(album) {
+                Ok(details) => {
+                    if let Some(thumb) = select_thumbnail(&details.thumbnails, max_px) {
+                        fetch_cover_candidates(source, &thumb.url, max_px, &mut seen, &mut best)?;
+                    }
+                }
+                Err(err) if source_blocked(&err) => return Err(err),
+                Err(_) => {}
+            }
+        }
+        // Preserve identifiable album art once it has enough genuine pixels to display large.
+        if best.as_ref().is_some_and(|cover| cover.width >= 512) {
+            return Ok(());
+        }
+
+        match source.get_track(track) {
+            Ok(details) => {
+                if let Some(thumb) = select_thumbnail(&details.thumbnails, max_px) {
+                    fetch_cover_candidates(source, &thumb.url, max_px, &mut seen, &mut best)?;
+                }
+            }
+            Err(err) if source_blocked(&err) => return Err(err),
+            Err(_) => {}
+        }
+        if best.as_ref().is_none_or(|cover| cover.width < max_px) {
+            if let Some(thumb) = select_thumbnail(thumbnails, max_px) {
+                fetch_cover_candidates(source, &thumb.url, max_px, &mut seen, &mut best)?;
+            }
+            if let Some(url) = video_artwork_url(track) {
+                fetch_cover_candidates(source, &url, max_px, &mut seen, &mut best)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        log::warn!("current cover requests stopped: {err}");
+    }
+    best
+}
+
+pub fn video_artwork_url(track: &TrackId) -> Option<String> {
+    let id = &track.0;
+    let valid = id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    valid.then(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+}
+
+fn is_music_cover(thumb: &Thumbnail) -> bool {
+    is_google_artwork_url(&thumb.url)
+        || (thumb.width.is_some_and(|width| width > 0)
+            && thumb.width == thumb.height
+            && extract_ytimg_video_id(&thumb.url).is_none())
+}
+
+fn source_blocked(err: &SourceError) -> bool {
+    matches!(
+        err,
+        SourceError::RateLimited | SourceError::BlockedByChallenge(_)
+    )
+}
+
+fn fetch_cover_candidates(
+    source: &dyn MusicSource,
+    url: &str,
+    max_px: u32,
+    seen: &mut HashSet<String>,
+    best: &mut Option<PreparedCover>,
+) -> Result<(), SourceError> {
+    for candidate in artwork_candidate_urls(url, max_px.max(1080)) {
+        if !seen.insert(candidate.clone()) {
+            continue;
+        }
+        let raw = match source.fetch_cover_art(&candidate) {
+            Ok(raw) => raw,
+            Err(err) if source_blocked(&err) => return Err(err),
+            Err(_) => continue,
+        };
+        let sizes = &crate::theme_glass::SHELL.size.now_playing;
+        let radius = crate::theme_glass::SHELL.radius.cover_large
+            / ((sizes.cover_min + sizes.cover_max) / 2.0);
+        let Some(cover) = prepare_large_cover(&raw, max_px, radius) else {
+            continue;
+        };
+        let width = cover.width;
+        if best.as_ref().is_none_or(|previous| width > previous.width) {
+            *best = Some(cover);
+        }
+        // A genuine max-resolution video frame may crop to less than max_px.
+        // The remaining derivatives of this same video cannot add detail.
+        if width >= max_px || (extract_ytimg_video_id(url).is_some() && width >= 720) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Builds an ordered list of high-resolution artwork candidate URLs (sharpest first, original fallback last).
 pub fn artwork_candidate_urls(url: &str, target_px: u32) -> Vec<String> {
     if target_px >= 200 {
@@ -155,11 +278,26 @@ fn extract_ytimg_video_id(url: &str) -> Option<&str> {
     valid.then_some(id)
 }
 
+fn is_google_artwork_url(url: &str) -> bool {
+    let host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next());
+    matches!(
+        host,
+        Some(
+            "lh3.googleusercontent.com"
+                | "lh4.googleusercontent.com"
+                | "lh5.googleusercontent.com"
+                | "lh6.googleusercontent.com"
+                | "yt3.googleusercontent.com"
+                | "yt3.ggpht.com"
+                | "lh3.google.com"
+        )
+    )
+}
+
 fn upgrade_google_artwork_url(url: &str, target_px: u32) -> String {
-    if !(url.contains("lh3.googleusercontent.com")
-        || url.contains("yt3.ggpht.com")
-        || url.contains("lh3.google.com"))
-    {
+    if !is_google_artwork_url(url) {
         return url.to_string();
     }
 
@@ -428,6 +566,93 @@ pub fn prepare_thumbnail(
     })
 }
 
+/// Renders a circular vinyl record variant of a prepared square cover RGBA buffer.
+///
+/// The disc preserves crisp album artwork on the center label, adds a grooved
+/// dark outer vinyl ring with subtle specular sheen, and cuts out the center
+/// spindle hole so it can rotate smoothly with zero layout shift.
+pub fn make_vinyl_disc_rgba(src_rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let expected_len = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || expected_len == 0 || src_rgba.len() < expected_len {
+        return Vec::new();
+    }
+
+    let mut out = src_rgba[..expected_len].to_vec();
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    let r_outer = (width.min(height) as f32 * 0.5 - 1.5).max(8.0);
+    let r_rim_start = r_outer * 0.76;
+    let r_label_ring = r_outer * 0.74;
+    let r_collar_outer = r_outer * 0.135;
+    let r_hole = (r_outer * 0.082).max(3.0);
+
+    for y in 0..height {
+        let dy = y as f32 + 0.5 - cy;
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * width + x) * 4) as usize;
+
+            let outer_cov = (r_outer + 0.75 - dist).clamp(0.0, 1.0);
+            let hole_cov = (dist - (r_hole - 0.75)).clamp(0.0, 1.0);
+            let disc_cov = outer_cov * hole_cov;
+            if disc_cov <= 0.001 {
+                out[idx + 3] = 0;
+                continue;
+            }
+
+            let base_a = out[idx + 3] as f32 / 255.0;
+            let mut r = out[idx] as f32;
+            let mut g = out[idx + 1] as f32;
+            let mut b = out[idx + 2] as f32;
+
+            if dist >= r_rim_start {
+                // Dark grooved vinyl outer band with subtle diagonal highlight sheen.
+                let angle = dy.atan2(dx);
+                let groove = ((dist * 1.15).sin() * 0.5 + 0.5) * 14.0;
+                let sheen = ((angle * 2.0 + 0.8).cos().max(0.0)).powf(4.0) * 28.0;
+                let base_v = 18.0 + groove + sheen;
+                r = base_v + r * 0.08;
+                g = base_v + g * 0.08;
+                b = base_v + 3.0 + b * 0.09;
+
+                // Faint crisp outer bevel so the disc stays legible on dark backgrounds.
+                if dist >= r_outer - 1.6 {
+                    let edge_boost = ((dist - (r_outer - 1.6)) / 1.6).clamp(0.0, 1.0) * 44.0;
+                    r += edge_boost;
+                    g += edge_boost;
+                    b += edge_boost;
+                }
+            } else if dist >= r_label_ring {
+                // Thin warm metallic ring separating label art from vinyl grooves.
+                r = r * 0.45 + 110.0;
+                g = g * 0.45 + 106.0;
+                b = b * 0.45 + 100.0;
+            } else if dist <= r_collar_outer {
+                // Center spindle ring around cutout.
+                r = 210.0;
+                g = 212.0;
+                b = 218.0;
+            } else {
+                // Subtle vinyl sheen across the circular album label.
+                let groove = ((dist * 0.85).sin()) * 3.5;
+                r += groove;
+                g += groove;
+                b += groove;
+            }
+
+            out[idx] = r.clamp(0.0, 255.0) as u8;
+            out[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            out[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            out[idx + 3] = ((base_a * disc_cov).clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+
+    out
+}
+
 fn trim_crop_and_resize(decoded: image::DynamicImage, target_px: u32) -> Option<image::RgbaImage> {
     let trimmed = trim_black_letterbox(decoded);
     let (orig_w, orig_h) = trimmed.dimensions();
@@ -689,6 +914,78 @@ mod tests {
     use super::*;
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use yourust_source::{HttpBytesResponse, HttpResponse, HttpTransport, YtmClient};
+
+    #[test]
+    fn current_cover_uses_track_metadata_when_initial_image_is_too_small() {
+        struct CoverTransport(Arc<Mutex<Vec<String>>>);
+
+        impl HttpTransport for CoverTransport {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+                body: &str,
+            ) -> Result<HttpResponse, SourceError> {
+                assert!(body.contains("RealCover01"));
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"videoDetails":{"thumbnail":{"thumbnails":[{"url":"https://yt3.googleusercontent.com/full=s120","width":120,"height":120}]}}}"#.into(),
+                })
+            }
+
+            fn get_bytes(
+                &self,
+                url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<HttpBytesResponse, SourceError> {
+                self.0.lock().expect("requests").push(url.to_owned());
+                let (side, color) = if url == "https://yt3.googleusercontent.com/full=s1080" {
+                    (1080, Rgba([28, 100, 220, 255]))
+                } else {
+                    (120, Rgba([220, 60, 50, 255]))
+                };
+                let mut encoded = Cursor::new(Vec::new());
+                DynamicImage::ImageRgba8(RgbaImage::from_pixel(side, side, color))
+                    .write_to(&mut encoded, ImageFormat::Png)
+                    .expect("encode cover");
+                Ok(HttpBytesResponse {
+                    status: 200,
+                    bytes: encoded.into_inner(),
+                })
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let cache =
+            std::path::PathBuf::from("target/test-tmp").join(format!("current-cover-{nonce}"));
+        let source =
+            YtmClient::with_transport(CoverTransport(Arc::clone(&requests)), cache, Duration::ZERO);
+        let cover = load_current_cover(
+            &source,
+            &TrackId("RealCover01".into()),
+            None,
+            &[Thumbnail {
+                url: "https://lh3.googleusercontent.com/preview=s120".into(),
+                width: Some(120),
+                height: Some(120),
+            }],
+            960,
+        )
+        .expect("sharp track cover");
+
+        assert_eq!((cover.width, cover.height), (960, 960));
+        assert!(cover.palette.primary.b > cover.palette.primary.r);
+        let requests = requests.lock().expect("requests");
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|url| !url.contains("ytimg.com")));
+    }
 
     #[test]
     fn upgrades_small_googleusercontent_artwork_url() {
@@ -905,5 +1202,32 @@ mod tests {
         let center_idx =
             ((prepared.height / 2 * prepared.width + prepared.width / 2) * 4 + 3) as usize;
         assert_eq!(prepared.rgba[center_idx], 255);
+    }
+
+    #[test]
+    fn vinyl_disc_mask_clears_corners_and_spindle_hole() {
+        let side = 128u32;
+        let mut raw = vec![0u8; (side * side * 4) as usize];
+        for px in raw.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[220, 90, 70, 255]);
+        }
+        let disc = make_vinyl_disc_rgba(&raw, side, side);
+        assert_eq!(disc.len(), raw.len());
+        // Corner pixel outside the circle must be transparent.
+        assert_eq!(disc[3], 0);
+        // Center spindle hole must be transparent.
+        let center_alpha = disc[((side / 2 * side + side / 2) * 4 + 3) as usize];
+        assert_eq!(center_alpha, 0);
+        // Label pixel inside r_label_ring stays opaque and preserves reddish art.
+        let label_x = side / 2 + 22;
+        let label_y = side / 2;
+        let label_idx = ((label_y * side + label_x) * 4) as usize;
+        assert_eq!(disc[label_idx + 3], 255);
+        assert!(disc[label_idx] > disc[label_idx + 2]);
+        // Outer vinyl rim stays opaque and dark.
+        let rim_x = side / 2 + 54;
+        let rim_idx = ((label_y * side + rim_x) * 4) as usize;
+        assert_eq!(disc[rim_idx + 3], 255);
+        assert!(disc[rim_idx] < 100);
     }
 }

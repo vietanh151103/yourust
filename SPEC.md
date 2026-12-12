@@ -41,18 +41,16 @@ Cargo workspace, các crate tách biệt:
 | Radio, hàng chờ, tự phát bài tiếp | Có |
 | Lịch sử nghe, trang nghệ sĩ, album | Có |
 | Phím media, tray, phím tắt, Discord RPC, mini player | Có |
-| Chuyển Bài hát ↔ Video (cửa sổ video libmpv riêng đồng bộ, giải mã phần cứng GPU) | Có (nâng cấp sau T13) |
 | Podcast | Ưu tiên thấp, làm sau |
 | Tải nhạc offline, lưu audio lâu dài | **KHÔNG** |
 | Chặn quảng cáo | **KHÔNG** (Premium đã không có quảng cáo) |
-| Upload nhạc cá nhân | **KHÔNG** (ngoài phạm vi) |
+| Xem video, upload nhạc cá nhân | **KHÔNG** (ngoài phạm vi) |
 
-## Giao diện (cảm hứng Apple Music + Liquid Glass)
-- Thiết kế phong cách Apple Music kết hợp bề mặt Liquid Glass (panel kính nổi bo góc mềm, viền sáng tinh tế, nút capsule, lưới card album/playlist ngang).
-- Sidebar trái: Nghe ngay, Duyệt, Thư viện, Playlist. Thanh player kính nổi phía dưới.
-- Trang "Đang phát": ảnh bìa lớn sắc nét (720px Lanczos3) bo góc đổ bóng, lyric bên phải, chuyển cảnh mượt.
+## Giao diện (cảm hứng Apple Music)
+- Sidebar trái: Nghe ngay, Duyệt, Thư viện, Playlist. Thanh player cố định phía dưới.
+- Trang "Đang phát": ảnh bìa lớn bo góc đổ bóng, lyric bên phải, chuyển cảnh mượt.
 - Nền động: lấy màu chủ đạo từ ảnh bìa, gradient mờ, đổi mượt khi đổi bài. Về sau nâng lên shader chuyển động chậm, render độ phân giải thấp (khoảng 1/4) rồi phóng lên.
-- Chế độ sáng/tối theo hệ thống. Thumbnail sắc nét (khoảng 256px cho HiDPI, crop vuông + Lanczos3), cache xuống đĩa, giải mã một lần.
+- Chế độ sáng/tối theo hệ thống. Thumbnail nhỏ (khoảng 120px), cache xuống đĩa, giải mã một lần.
 - **Chỉ vẽ lại khi có thay đổi**, thanh tiến trình cập nhật khoảng 2 lần/giây.
 
 ## Lyric
@@ -89,3 +87,10 @@ Cargo workspace, các crate tách biệt:
 - API không chính thức và yt-dlp hay hỏng khi YouTube đổi; cần cập nhật thường xuyên.
 - Dùng cookie Premium với client không chính thức có rủi ro nhỏ cho tài khoản. Vì vậy: tần suất request thấp, có cache, dừng ngay khi thấy captcha hoặc yêu cầu xác minh.
 - Dùng cá nhân. Không phát hành công khai khi chưa xem lại vấn đề pháp lý (ToS, DMCA, nhãn hiệu).
+
+## Cập nhật quyết định giao diện (thay thế các mục cũ nếu mâu thuẫn)
+- Thiết kế chốt: `.agents/skills/yourust-ui-design/references/final-design.md` (kiểu A, khung phẳng trên nền mờ, thanh player 112 px, cột hàng chờ bên phải, lyric song ngữ có nhòe theo khoảng cách, hệ thống theme).
+- Preset "Đầy đủ" là mặc định và ưu tiên đẹp; RAM trần tạm 300-400 MB, tối ưu sau ở T13. Preset Nhẹ và Tắt giữ 40-80 MB. Ở mọi preset, dừng hiệu ứng khi cửa sổ không nhìn thấy.
+- Công tắc Bài hát/Video có trong giao diện nhưng tab Video bị vô hiệu cho tới khi làm tính năng video.
+- Nút Karaoke riêng bị bỏ (lyric là tab/vùng mặc định của trang Đang phát).
+- **Dùng như YouTube Music:** trang Nghe ngay hiển thị đúng trang chủ YouTube Music của tài khoản (kệ, chip tâm trạng, tải thêm bằng continuation); phát một bài từ trang chủ hay tìm kiếm thì điền hàng chờ bằng radio của bài đó. Số lượt phát hiển thị là của dịch vụ, không đếm cục bộ.

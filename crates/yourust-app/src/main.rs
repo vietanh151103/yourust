@@ -331,9 +331,11 @@ fn resolve_yt_dlp_path(explicit: Option<PathBuf>, config: &AppConfig) -> Option<
     )
 }
 
-fn load_effective_config(explicit_path: Option<PathBuf>) -> Result<AppConfig, Box<dyn Error>> {
+fn load_effective_config(
+    explicit_path: Option<PathBuf>,
+) -> Result<(AppConfig, Option<PathBuf>), Box<dyn Error>> {
     if let Some(path) = explicit_path {
-        return Ok(AppConfig::load_from_path(&path)?);
+        return Ok((AppConfig::load_from_path(&path)?, Some(path)));
     }
     if let Some(exe_dir) = env::current_exe()
         .ok()
@@ -341,16 +343,20 @@ fn load_effective_config(explicit_path: Option<PathBuf>) -> Result<AppConfig, Bo
     {
         let portable_cfg = exe_dir.join("config.toml");
         if portable_cfg.is_file() {
-            return Ok(AppConfig::load_from_path(&portable_cfg)?);
+            return Ok((
+                AppConfig::load_from_path(&portable_cfg)?,
+                Some(portable_cfg),
+            ));
         }
     }
     if let Ok(paths) = AppPaths::from_env() {
         let user_cfg = paths.config_file();
         if user_cfg.is_file() {
-            return Ok(AppConfig::load_from_path(&user_cfg)?);
+            return Ok((AppConfig::load_from_path(&user_cfg)?, Some(user_cfg)));
         }
+        return Ok((AppConfig::default(), Some(user_cfg)));
     }
-    Ok(AppConfig::default())
+    Ok((AppConfig::default(), None))
 }
 
 fn print_player_event(ev: &PlayerEvent) {
@@ -374,9 +380,13 @@ fn print_player_event(ev: &PlayerEvent) {
             None => println!("[event] Position: {position_secs:.2} s"),
         },
         PlayerEvent::VolumeChanged(v) => println!("[event] VolumeChanged: {v}%"),
-        PlayerEvent::QueueChanged { len, current_index } => {
+        PlayerEvent::QueueChanged {
+            len, current_index, ..
+        } => {
             println!("[event] QueueChanged: len={len}, current={current_index:?}");
         }
+        PlayerEvent::RepeatOnceConsumed => {}
+        PlayerEvent::QueueRetained { .. } => {}
         PlayerEvent::TrackEnded { item, reason } => {
             let title = item
                 .as_ref()
@@ -911,7 +921,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 gui_exit_after,
                 no_gui,
             } = *opts;
-            let mut config = load_effective_config(config_path)?;
+            let (mut config, config_file) = load_effective_config(config_path)?;
             if let Some(v) = volume_override {
                 config.playback.volume = v;
             }
@@ -995,7 +1005,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     start_in_mini: gui_mini,
                     exit_after_secs: gui_exit_after,
                 };
-                run_gui(init)?;
+                run_gui(init, config_file)?;
             }
         }
     }

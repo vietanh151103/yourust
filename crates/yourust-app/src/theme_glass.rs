@@ -4,16 +4,427 @@
 //! floating sidebar, translucent `rgb(38 38 40 / 88%)` dock capsule, and clean light-mode support.
 
 use crate::artwork::DynamicPalette;
-use crate::config::SurfaceStyle;
+use crate::config::{AppTheme, SurfaceStyle};
 use iced::gradient;
-use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
+use iced::widget::{button, container, progress_bar, scrollable, slider, text_input};
+use iced::{Background, Border, Color, Radians, Shadow, Size, Theme, Vector};
+use serde::Deserialize;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::LazyLock;
 
-static ACTIVE_SURFACE_STYLE: AtomicU8 = AtomicU8::new(0);
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellMetrics {
+    pub title_bar_height: f32,
+    pub sidebar_width: f32,
+    pub sidebar_collapsed_width: f32,
+    pub queue_panel_width: f32,
+    pub player_bar_height: f32,
+    pub progress_line_height: f32,
+    pub progress_line_hover_height: f32,
+    pub overlay_alpha: OverlayAlpha,
+    pub shell: ShellDetails,
+}
 
-/// Updates the active surface rendering mode (`Flat` by default, `Glass` opt-in).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayAlpha {
+    pub sidebar: f32,
+    pub queue: f32,
+    pub player_bar: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellDetails {
+    pub avatar_size: f32,
+    pub icon_size: f32,
+    pub play_size: f32,
+    pub play_icon_size: f32,
+    pub volume_width: f32,
+    pub track_title_size: f32,
+    pub title_side_width: f32,
+    pub resize_grip: f32,
+    pub edge_seek_target: f32,
+    pub cover_zoom: f32,
+    pub compact_gap: f32,
+    pub gap: f32,
+    pub padding: f32,
+    pub section_gap: f32,
+    pub content_inset: f32,
+    selected_alpha: f32,
+    rail_alpha: f32,
+    gradient_degrees: f32,
+    dark_start: String,
+    dark_end: String,
+    light_start: String,
+    light_end: String,
+    play_symbol: String,
+    favorite_fill: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellSize {
+    window_min: [f32; 2],
+    pub hit_target_min: f32,
+    pub sidebar: SidebarSize,
+    pub top_bar: TitleSize,
+    pub queue_panel: QueueSize,
+    pub now_playing: NowPlayingSize,
+}
+
+impl ShellSize {
+    pub fn window_min(&self) -> Size {
+        Size::new(self.window_min[0], self.window_min[1])
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSize {
+    pub collapse_below_window_width: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleSize {
+    pub search_width_max: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSize {
+    pub auto_close_below_window_width: f32,
+    pub row_height: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NowPlayingSize {
+    pub cover_min: f32,
+    pub cover_max: f32,
+    pub lyric_max_width: f32,
+}
+
+#[derive(Deserialize)]
+pub struct ShellTypeScale {
+    pub caption: f32,
+    pub body: f32,
+    pub subtitle: f32,
+    pub title: f32,
+}
+
+#[derive(Deserialize)]
+pub struct ShellTypography {
+    pub scale: ShellTypeScale,
+    pub lyric: LyricTokens,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricTokens {
+    pub active_size: f32,
+    pub inactive_size: f32,
+    pub romanization_scale: f32,
+    pub translation_active_size: f32,
+    pub translation_inactive_size: f32,
+    pub blur_by_distance_px: [f32; 5],
+    pub opacity_by_distance: [f32; 5],
+    pub anchor_from_top: f32,
+    pub resume_auto_scroll_after_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellRadius {
+    pub thumb: f32,
+    pub button: f32,
+    pub cover_large: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellMotion {
+    pub duration_ms: ShellDurations,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellDurations {
+    pub micro: u64,
+    pub page: u64,
+    pub background_crossfade: u64,
+    pub standard: u64,
+    pub lyric_line: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElevationTokens {
+    pub cover_glow: CoverGlowTokens,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverGlowTokens {
+    pub blur_px: f32,
+    pub alpha: f32,
+}
+
+#[derive(Deserialize)]
+pub struct ShellTokens {
+    pub layout: ShellMetrics,
+    pub size: ShellSize,
+    pub typography: ShellTypography,
+    pub radius: ShellRadius,
+    pub motion: ShellMotion,
+    pub elevation: ElevationTokens,
+}
+
+pub const QUEUE_COVER_PX: f32 = 40.0;
+pub const QUEUE_DOUBLE_CLICK_MS: u64 = 450;
+pub const LYRIC_FONT_STEP_PX: f32 = 2.0;
+pub const LYRIC_WORD_GAP_EM: f32 = 0.26;
+pub const LYRIC_LINE_SPACING: f32 = 18.0;
+pub const LYRIC_RASTER_SCALE: f32 = 1.5;
+pub const NOW_PLAYING_COVER_FRACTION: f32 = 0.44;
+pub const NOW_PLAYING_TEXT_RESERVE: f32 = 134.0;
+pub const QUEUE_ACTIVE_ALPHA: f32 = 0.14;
+pub const LYRIC_OFFSET_STEP_MS: i64 = 100;
+
+pub fn queue_row_style(theme: &Theme, active: bool, drop_target: bool) -> container::Style {
+    let background = if active {
+        Some(Background::Color(Color::from_rgba(
+            1.0,
+            1.0,
+            1.0,
+            QUEUE_ACTIVE_ALPHA,
+        )))
+    } else {
+        None
+    };
+    container::Style {
+        background,
+        border: Border {
+            color: if drop_target {
+                theme.palette().primary
+            } else {
+                Color::TRANSPARENT
+            },
+            width: f32::from(drop_target),
+            radius: SHELL.radius.thumb.into(),
+        },
+        ..Default::default()
+    }
+}
+
+pub static SHELL: LazyLock<ShellTokens> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.agents/skills/yourust-ui-design/references/design-tokens.json"
+    )))
+    .expect("embedded shell design tokens must be valid")
+});
+
+fn shell_hex(value: &str) -> Color {
+    hex_rgb(u32::from_str_radix(value.trim_start_matches('#'), 16).expect("embedded RGB token"))
+}
+
+pub fn shell_overlay_style(theme: &Theme, alpha: f32) -> container::Style {
+    let tint = if is_dark(theme) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    container::Style {
+        background: Some(Color { a: alpha, ..tint }.into()),
+        text_color: Some(primary_text_color(theme)),
+        ..Default::default()
+    }
+}
+
+pub fn shell_backdrop_style(theme: &Theme, palette: Option<DynamicPalette>) -> container::Style {
+    let layout = &SHELL.layout.shell;
+    let dark = is_dark(theme);
+    let base = shell_hex(if dark {
+        &layout.dark_start
+    } else {
+        &layout.light_start
+    });
+    let end = shell_hex(if dark {
+        &layout.dark_end
+    } else {
+        &layout.light_end
+    });
+    let mut stops = [base, end];
+    if let Some(palette) = palette {
+        for (stop, tint) in stops.iter_mut().zip([palette.tertiary, palette.primary]) {
+            let mut mix = 0.48;
+            let foreground = muted_text_color(theme);
+            while mix > 0.0 {
+                let blended = blend_rgb((stop.r, stop.g, stop.b), tint, mix);
+                if contrast_ratio(foreground, blended) >= 4.5 {
+                    *stop = blended;
+                    break;
+                }
+                mix -= 0.08;
+            }
+        }
+    }
+    container::Style {
+        background: Some(Background::Gradient(iced::Gradient::Linear(
+            gradient::Linear::new(Radians(layout.gradient_degrees.to_radians()))
+                .add_stop(0.0, stops[0])
+                .add_stop(1.0, stops[1]),
+        ))),
+        text_color: Some(primary_text_color(theme)),
+        ..Default::default()
+    }
+}
+
+pub fn shell_control_style(theme: &Theme, status: button::Status, selected: bool) -> button::Style {
+    let foreground = primary_text_color(theme);
+    let highlighted =
+        selected || matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: highlighted.then(|| {
+            Color {
+                a: SHELL.layout.shell.selected_alpha,
+                ..foreground
+            }
+            .into()
+        }),
+        text_color: if status == button::Status::Disabled {
+            muted_text_color(theme)
+        } else {
+            foreground
+        },
+        border: Border {
+            radius: SHELL.radius.thumb.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn shell_avatar_style(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(
+            Color {
+                a: SHELL.layout.shell.selected_alpha,
+                ..primary_text_color(theme)
+            }
+            .into(),
+        ),
+        border: Border {
+            radius: SHELL.radius.button.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn shell_play_symbol() -> Color {
+    shell_hex(&SHELL.layout.shell.play_symbol)
+}
+
+pub fn shell_favorite() -> Color {
+    shell_hex(&SHELL.layout.shell.favorite_fill)
+}
+
+pub fn shell_play_style(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = shell_control_style(theme, status, false);
+    style.background = Some(Color::WHITE.into());
+    style.text_color = shell_play_symbol();
+    style.border.radius = SHELL.radius.button.into();
+    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        style.border.width = 2.0;
+        style.border.color = shell_play_symbol();
+    } else if !is_dark(theme) {
+        style.border.width = 1.0;
+        style.border.color = shell_play_symbol();
+    }
+    style
+}
+
+pub fn shell_search_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = glass_search_input_style(theme, status);
+    style.background = Color {
+        a: SHELL.layout.overlay_alpha.player_bar,
+        ..if is_dark(theme) {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        }
+    }
+    .into();
+    style.border.radius = SHELL.radius.button.into();
+    style.border.color = if matches!(status, text_input::Status::Focused) {
+        primary_text_color(theme)
+    } else {
+        Color {
+            a: SHELL.layout.shell.selected_alpha,
+            ..primary_text_color(theme)
+        }
+    };
+    style.selection = Color {
+        a: SHELL.layout.shell.rail_alpha,
+        ..primary_text_color(theme)
+    };
+    style
+}
+
+pub fn shell_progress_style(theme: &Theme) -> progress_bar::Style {
+    let rail_alpha = if is_dark(theme) {
+        SHELL.layout.shell.rail_alpha
+    } else {
+        1.0 - SHELL.layout.shell.rail_alpha
+    };
+    progress_bar::Style {
+        background: Color {
+            a: rail_alpha,
+            ..if is_dark(theme) {
+                Color::WHITE
+            } else {
+                Color::BLACK
+            }
+        }
+        .into(),
+        bar: Color::WHITE.into(),
+        border: Border::default(),
+    }
+}
+
+pub fn shell_invisible_slider(theme: &Theme, status: slider::Status) -> slider::Style {
+    let mut style = glass_slider_style(theme, status, false);
+    style.rail.backgrounds = (Color::TRANSPARENT.into(), Color::TRANSPARENT.into());
+    style.handle.shape = slider::HandleShape::Circle { radius: 0.0 };
+    style.handle.border_width = 0.0;
+    style
+}
+
+pub fn shell_volume_style(theme: &Theme, status: slider::Status) -> slider::Style {
+    let mut style = glass_slider_style(theme, status, false);
+    let peer = primary_text_color(theme);
+    style.rail.backgrounds = (
+        peer.into(),
+        Color {
+            a: SHELL.layout.shell.rail_alpha,
+            ..peer
+        }
+        .into(),
+    );
+    style.handle.background = peer.into();
+    style.handle.border_width = 0.0;
+    style
+}
+
+static ACTIVE_SURFACE_STYLE: AtomicU8 = AtomicU8::new(1);
+static ACTIVE_APP_THEME: AtomicU8 = AtomicU8::new(1);
+
+/// Updates the active surface rendering mode (`Glass` by default, `Flat` opt-out).
 pub fn set_active_surface_style(style: SurfaceStyle) {
     ACTIVE_SURFACE_STYLE.store(style.to_u8(), Ordering::Relaxed);
 }
@@ -23,8 +434,18 @@ pub fn active_surface_style() -> SurfaceStyle {
     SurfaceStyle::from_u8(ACTIVE_SURFACE_STYLE.load(Ordering::Relaxed))
 }
 
+/// Updates the active UI visual theme preset (`AppleMusic` by default).
+pub fn set_active_app_theme(theme: AppTheme) {
+    ACTIVE_APP_THEME.store(theme.to_u8(), Ordering::Relaxed);
+}
+
+/// Returns the active UI visual theme preset.
+pub fn active_app_theme() -> AppTheme {
+    AppTheme::from_u8(ACTIVE_APP_THEME.load(Ordering::Relaxed))
+}
+
 fn is_glass_enabled() -> bool {
-    active_surface_style() == SurfaceStyle::Glass
+    active_app_theme().uses_frosted_surfaces() || active_surface_style() == SurfaceStyle::Glass
 }
 
 const fn hex_rgb(hex: u32) -> Color {
@@ -57,35 +478,72 @@ pub fn contrast_ratio(a: Color, b: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn token_bg(theme: &Theme) -> Color {
-    if is_dark(theme) {
-        hex_rgb(0x0F0F11)
-    } else {
-        hex_rgb(0xF5F5F7)
+pub fn token_bg(theme: &Theme) -> Color {
+    let dark = is_dark(theme);
+    match (active_app_theme(), dark) {
+        (AppTheme::Flat, true) => hex_rgb(0x0F0F11),
+        (AppTheme::Flat, false) => hex_rgb(0xF5F5F7),
+        (AppTheme::AppleMusic, true) => hex_rgb(0x111014),
+        (AppTheme::AppleMusic, false) => hex_rgb(0xF6F6F9),
+        (AppTheme::Fluent, true) => hex_rgb(0x10141A),
+        (AppTheme::Fluent, false) => hex_rgb(0xF3F6FA),
+        (AppTheme::Classic, true) => hex_rgb(0x09090B),
+        (AppTheme::Classic, false) => hex_rgb(0xFAFAFA),
+        (AppTheme::Spicy, true) => hex_rgb(0x160F1D),
+        (AppTheme::Spicy, false) => hex_rgb(0xFAF3F8),
+        (AppTheme::Material3, true) => hex_rgb(0x141218),
+        (AppTheme::Material3, false) => hex_rgb(0xFEF7FF),
+        (AppTheme::SpinningRecord, true) => hex_rgb(0x121010),
+        (AppTheme::SpinningRecord, false) => hex_rgb(0xFBF6F3),
     }
 }
 
-fn token_surface(theme: &Theme) -> Color {
-    if is_dark(theme) {
-        hex_rgb(0x18181B)
-    } else {
-        hex_rgb(0xFFFFFF)
+pub fn token_surface(theme: &Theme) -> Color {
+    let dark = is_dark(theme);
+    match (active_app_theme(), dark) {
+        (AppTheme::Flat, true) => hex_rgb(0x18181B),
+        (AppTheme::Flat, false) => hex_rgb(0xFFFFFF),
+        (AppTheme::AppleMusic, true) => hex_rgb(0x1A1820),
+        (AppTheme::AppleMusic, false) => hex_rgb(0xFFFFFF),
+        (AppTheme::Fluent, true) => hex_rgb(0x171D26),
+        (AppTheme::Fluent, false) => hex_rgb(0xFFFFFF),
+        (AppTheme::Classic, true) => hex_rgb(0x131316),
+        (AppTheme::Classic, false) => hex_rgb(0xFFFFFF),
+        (AppTheme::Spicy, true) => hex_rgb(0x21172D),
+        (AppTheme::Spicy, false) => hex_rgb(0xFFFFFF),
+        (AppTheme::Material3, true) => hex_rgb(0x1E1B24),
+        (AppTheme::Material3, false) => hex_rgb(0xF3EDF7),
+        (AppTheme::SpinningRecord, true) => hex_rgb(0x1C1817),
+        (AppTheme::SpinningRecord, false) => hex_rgb(0xFFFFFF),
     }
 }
 
 fn token_surface_raised(theme: &Theme) -> Color {
-    if is_dark(theme) {
-        hex_rgb(0x222226)
-    } else {
-        hex_rgb(0xFFFFFF)
+    let dark = is_dark(theme);
+    match (active_app_theme(), dark) {
+        (AppTheme::Flat, true) => hex_rgb(0x222226),
+        (AppTheme::Flat, false) => hex_rgb(0xFFFFFF),
+        (AppTheme::AppleMusic, true) => hex_rgb(0x24212B),
+        (AppTheme::Fluent, true) => hex_rgb(0x202834),
+        (AppTheme::Classic, true) => hex_rgb(0x1C1C20),
+        (AppTheme::Spicy, true) => hex_rgb(0x2B1F3B),
+        (AppTheme::Material3, true) => hex_rgb(0x282430),
+        (AppTheme::SpinningRecord, true) => hex_rgb(0x26201E),
+        (_, false) => hex_rgb(0xFFFFFF),
     }
 }
 
 fn token_surface_hover(theme: &Theme) -> Color {
-    if is_dark(theme) {
-        hex_rgb(0x2B2B30)
-    } else {
-        hex_rgb(0xECECEF)
+    let dark = is_dark(theme);
+    match (active_app_theme(), dark) {
+        (AppTheme::Flat, true) => hex_rgb(0x2B2B30),
+        (AppTheme::Flat, false) => hex_rgb(0xECECEF),
+        (AppTheme::Fluent, true) => hex_rgb(0x283242),
+        (AppTheme::Spicy, true) => hex_rgb(0x362749),
+        (AppTheme::Material3, true) => hex_rgb(0x322D3D),
+        (AppTheme::Material3, false) => hex_rgb(0xE8E0F0),
+        (_, true) => hex_rgb(0x2D2B33),
+        (_, false) => hex_rgb(0xECECEF),
     }
 }
 
@@ -131,12 +589,24 @@ pub fn accent_color() -> Color {
     hex_rgb(0xFF375F)
 }
 
-/// Theme-aware accent token (`#FF375F` dark / `#D60017` light).
+/// Theme-aware accent token matching the active [`AppTheme`] with WCAG AA contrast.
 pub fn accent_color_for(theme: &Theme) -> Color {
-    if is_dark(theme) {
-        hex_rgb(0xFF375F)
-    } else {
-        hex_rgb(0xD60017)
+    let dark = is_dark(theme);
+    match (active_app_theme(), dark) {
+        (AppTheme::Flat, true) => hex_rgb(0xFF375F),
+        (AppTheme::Flat, false) => hex_rgb(0xD60017),
+        (AppTheme::AppleMusic, true) => hex_rgb(0xFA2D48),
+        (AppTheme::AppleMusic, false) => hex_rgb(0xC8001A),
+        (AppTheme::Fluent, true) => hex_rgb(0x60CDFF),
+        (AppTheme::Fluent, false) => hex_rgb(0x005A9E),
+        (AppTheme::Classic, true) => hex_rgb(0xFF3D5A),
+        (AppTheme::Classic, false) => hex_rgb(0xC6001E),
+        (AppTheme::Spicy, true) => hex_rgb(0xFF6EC7),
+        (AppTheme::Spicy, false) => hex_rgb(0xAD146E),
+        (AppTheme::Material3, true) => hex_rgb(0xD0BCFF),
+        (AppTheme::Material3, false) => hex_rgb(0x6750A4),
+        (AppTheme::SpinningRecord, true) => hex_rgb(0xFF785A),
+        (AppTheme::SpinningRecord, false) => hex_rgb(0xC43E1C),
     }
 }
 
@@ -200,21 +670,34 @@ pub fn muted_text_color(theme: &Theme) -> Color {
     }
 }
 
-/// Workspace backdrop: flat `#0F0F11` / `#F5F5F7` in Flat mode, subtle gradient in Glass mode.
+/// Workspace backdrop: flat `token_bg` for Flat/Classic/Material3, subtle gradient for frosted themes.
 pub fn app_backdrop_style(theme: &Theme) -> container::Style {
-    let bg = if !is_glass_enabled() {
+    let preset = active_app_theme();
+    let bg = if preset == AppTheme::Flat || !is_glass_enabled() {
         Background::Color(token_bg(theme))
     } else if is_dark(theme) {
+        let base = token_bg(theme);
+        let accent = accent_color_for(theme);
+        let mid = Color::from_rgb(
+            base.r * 0.92 + accent.r * 0.04,
+            base.g * 0.92 + accent.g * 0.04,
+            base.b * 0.92 + accent.b * 0.05,
+        );
         Background::Gradient(iced::Gradient::Linear(
             gradient::Linear::new(Radians(PI * 0.92))
-                .add_stop(0.0, Color::from_rgb(0.105, 0.105, 0.115))
-                .add_stop(0.55, Color::from_rgb(0.122, 0.122, 0.128))
-                .add_stop(1.0, Color::from_rgb(0.088, 0.088, 0.098)),
+                .add_stop(0.0, base)
+                .add_stop(0.55, mid)
+                .add_stop(1.0, token_surface(theme)),
         ))
     } else {
+        let base = token_bg(theme);
         vertical_glass_gradient(
-            Color::from_rgb(0.955, 0.958, 0.975),
-            Color::from_rgb(0.985, 0.988, 0.995),
+            base,
+            Color::from_rgb(
+                (base.r + 0.025).min(1.0),
+                (base.g + 0.025).min(1.0),
+                (base.b + 0.028).min(1.0),
+            ),
         )
     };
     container::Style {
@@ -988,76 +1471,48 @@ pub fn hairline_divider_color(theme: &Theme) -> Color {
     }
 }
 
-/// Top transport bar (`surface` flat by default, elevated gradient in Glass mode).
-pub fn apple_topbar_style(theme: &Theme) -> container::Style {
-    if !is_glass_enabled() {
-        return container::Style {
-            background: Some(Background::Color(token_surface(theme))),
-            text_color: Some(primary_text_color(theme)),
-            ..Default::default()
-        };
-    }
-    container::Style {
-        background: Some(if is_dark(theme) {
-            vertical_glass_gradient(
-                Color::from_rgb(0.095, 0.095, 0.112),
-                Color::from_rgb(0.078, 0.078, 0.094),
-            )
+pub const DOCK_COVER_SIZE: f32 = 64.0;
+pub const DOCK_ICON_SIZE: f32 = 32.0;
+pub const DOCK_PLAY_SIZE: f32 = 44.0;
+pub const DOCK_SEEK_HEIGHT: f32 = 12.0;
+pub const NOW_PLAYING_COVER_MAX: f32 = 480.0;
+
+/// Full-width bottom surface, tinted by the current artwork in Glass mode.
+pub fn player_dock_style(theme: &Theme, palette: DynamicPalette) -> container::Style {
+    let background = if is_glass_enabled() {
+        let (base, mix) = if is_dark(theme) {
+            ((0.09, 0.09, 0.11), 0.34)
         } else {
-            vertical_glass_gradient(
-                Color::from_rgb(0.985, 0.987, 0.994),
-                Color::from_rgb(0.955, 0.958, 0.972),
-            )
-        }),
+            ((0.98, 0.98, 0.99), 0.11)
+        };
+        vertical_glass_gradient(
+            blend_rgb(base, palette.primary, mix),
+            blend_rgb(base, palette.secondary, mix),
+        )
+    } else {
+        Background::Color(token_surface(theme))
+    };
+    container::Style {
+        background: Some(background),
+        border: Border {
+            radius: 14.0.into(),
+            ..Default::default()
+        },
         text_color: Some(primary_text_color(theme)),
         ..Default::default()
     }
 }
 
-/// Recessed LCD capsule in the Top Transport Bar (`surfaceRaised` flat by default).
-pub fn apple_lcd_pill_style(theme: &Theme) -> container::Style {
-    let dark = is_dark(theme);
-    if !is_glass_enabled() {
-        return container::Style {
-            background: Some(Background::Color(token_surface_raised(theme))),
-            border: Border {
-                radius: 10.0.into(),
-                width: 1.0,
-                color: token_border(theme),
-            },
-            shadow: Shadow::default(),
-            text_color: Some(primary_text_color(theme)),
-        };
+/// Thin dock edge rail with a thumb revealed only during interaction.
+pub fn player_dock_seek_style(theme: &Theme, status: slider::Status) -> slider::Style {
+    let mut style = glass_slider_style(theme, status, false);
+    let interacting = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+    style.rail.width = if interacting { 4.0 } else { 3.0 };
+    if !interacting {
+        style.handle.shape = slider::HandleShape::Circle { radius: 0.0 };
+        style.handle.border_width = 0.0;
     }
-    container::Style {
-        background: Some(vertical_glass_gradient(
-            if dark {
-                Color::from_rgb(0.145, 0.145, 0.168)
-            } else {
-                Color::from_rgb(1.0, 1.0, 1.0)
-            },
-            if dark {
-                Color::from_rgb(0.118, 0.118, 0.138)
-            } else {
-                Color::from_rgb(0.968, 0.972, 0.985)
-            },
-        )),
-        border: Border {
-            radius: 12.0.into(),
-            width: 1.0,
-            color: if dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.12)
-            } else {
-                Color::from_rgba(0.0, 0.0, 0.0, 0.08)
-            },
-        },
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.24 } else { 0.06 }),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 10.0,
-        },
-        text_color: Some(primary_text_color(theme)),
-    }
+    style
 }
 
 /// Edge-to-edge left sidebar (`surface #18181B` dark / `#FFFFFF` light in Flat mode).
@@ -1380,7 +1835,7 @@ pub fn dynamic_hero_style(theme: &Theme, palette: DynamicPalette) -> container::
     }
 }
 
-/// High-contrast circular Play/Pause focal button in the Top Transport Bar.
+/// High-contrast circular Play/Pause focal button in the bottom player dock.
 pub fn play_circle_btn_style(theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     let dark = is_dark(theme);
@@ -1618,12 +2073,366 @@ pub fn eyebrow_badge_style(theme: &Theme) -> container::Style {
     }
 }
 
+/// Full-width bottom player bar (`Flat` uses crisp `token_surface`, frosted presets add subtle artwork tint).
+pub fn bottom_player_bar_style(theme: &Theme, palette: DynamicPalette) -> container::Style {
+    let bg = if !is_glass_enabled() {
+        Background::Color(token_surface(theme))
+    } else {
+        let base = token_surface(theme);
+        let mix = if is_dark(theme) { 0.20 } else { 0.08 };
+        vertical_glass_gradient(
+            blend_rgb((base.r, base.g, base.b), palette.primary, mix),
+            blend_rgb((base.r, base.g, base.b), palette.secondary, mix * 0.75),
+        )
+    };
+    container::Style {
+        background: Some(bg),
+        text_color: Some(primary_text_color(theme)),
+        ..Default::default()
+    }
+}
+
+/// Top window navigation strip above the workspace.
+pub fn top_nav_bar_style(theme: &Theme) -> container::Style {
+    let bg = if !is_glass_enabled() {
+        Background::Color(token_bg(theme))
+    } else {
+        let base = token_bg(theme);
+        Background::Color(Color::from_rgba(
+            base.r,
+            base.g,
+            base.b,
+            if is_dark(theme) { 0.92 } else { 0.95 },
+        ))
+    };
+    container::Style {
+        background: Some(bg),
+        text_color: Some(primary_text_color(theme)),
+        ..Default::default()
+    }
+}
+
+/// Quick-command / `Ctrl+K` spotlight trigger pill in the top navigation bar.
+pub fn command_trigger_btn_style(theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if hovered {
+        token_surface_hover(theme)
+    } else {
+        token_surface_raised(theme)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: if hovered {
+                focus_ring_color(theme)
+            } else {
+                token_border(theme)
+            },
+        },
+        text_color: muted_text_color(theme),
+        ..Default::default()
+    }
+}
+
+/// Frameless album/track shelf card: clean surface on idle, frosted lift on hover in Glass mode.
+pub fn frameless_shelf_card_style(theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let glass = is_glass_enabled();
+    let radius = if active_app_theme() == AppTheme::Material3 {
+        16.0
+    } else {
+        12.0
+    };
+    let background = hovered.then(|| {
+        if glass {
+            Background::Color(if is_dark(theme) {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.72)
+            })
+        } else {
+            Background::Color(token_surface_hover(theme))
+        }
+    });
+    button::Style {
+        background,
+        border: Border {
+            radius: radius.into(),
+            width: if hovered && (glass || !is_dark(theme)) {
+                1.0
+            } else {
+                0.0
+            },
+            color: if hovered {
+                token_border(theme)
+            } else {
+                Color::TRANSPARENT
+            },
+        },
+        shadow: if hovered && glass {
+            Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if is_dark(theme) { 0.28 } else { 0.09 }),
+                offset: Vector::new(0.0, 8.0),
+                blur_radius: 18.0,
+            }
+        } else {
+            Shadow::default()
+        },
+        text_color: primary_text_color(theme),
+    }
+}
+
+/// Circular floating utility button in the top corners of Now Playing.
+pub fn now_playing_top_btn_style(
+    theme: &Theme,
+    status: button::Status,
+    active: bool,
+) -> button::Style {
+    let accent = accent_color_for(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if active {
+        Color::from_rgba(accent.r, accent.g, accent.b, 0.24)
+    } else if hovered {
+        Color::from_rgba(1.0, 1.0, 1.0, if is_dark(theme) { 0.16 } else { 0.72 })
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, if is_dark(theme) { 0.08 } else { 0.48 })
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: if active {
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.55)
+            } else {
+                token_border(theme)
+            },
+        },
+        text_color: if active {
+            accent
+        } else {
+            primary_text_color(theme)
+        },
+        ..Default::default()
+    }
+}
+
+/// Centered `Ctrl+K` command palette modal card.
+pub fn command_palette_card_style(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(token_surface_raised(theme))),
+        border: Border {
+            radius: 16.0.into(),
+            width: 1.0,
+            color: token_border(theme),
+        },
+        shadow: if is_glass_enabled() {
+            Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if is_dark(theme) { 0.45 } else { 0.16 }),
+                offset: Vector::new(0.0, 16.0),
+                blur_radius: 36.0,
+            }
+        } else {
+            Shadow::default()
+        },
+        text_color: Some(primary_text_color(theme)),
+    }
+}
+
+/// Interactive visual card inside Settings' 7-theme gallery.
+pub fn theme_preview_card_style(
+    theme: &Theme,
+    status: button::Status,
+    selected: bool,
+) -> button::Style {
+    let accent = accent_color_for(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if selected {
+            token_surface_raised(theme)
+        } else if hovered {
+            token_surface_hover(theme)
+        } else {
+            token_surface(theme)
+        })),
+        border: Border {
+            radius: 12.0.into(),
+            width: if selected { 2.0 } else { 1.0 },
+            color: if selected {
+                accent
+            } else if hovered {
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.55)
+            } else {
+                token_border(theme)
+            },
+        },
+        text_color: primary_text_color(theme),
+        ..Default::default()
+    }
+}
+
+/// Razor-thin full-width seek bar sitting along the top edge of the bottom player bar.
+pub fn slim_seek_slider_style(theme: &Theme, status: slider::Status) -> slider::Style {
+    let accent = accent_color_for(theme);
+    let interacting = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+    let unfilled = if is_dark(theme) {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.12)
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (Background::Color(accent), Background::Color(unfilled)),
+            width: if interacting { 5.0 } else { 3.0 },
+            border: Border {
+                radius: 0.0.into(),
+                ..Default::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle {
+                radius: if interacting { 6.0 } else { 0.0 },
+            },
+            background: Background::Color(accent),
+            border_color: on_accent_color(theme),
+            border_width: if interacting { 1.5 } else { 0.0 },
+        },
+    }
+}
+
+/// Vertical rounded bar for the bottom Now Playing audio visualizer.
+pub fn visualizer_bar_style(theme: &Theme, color: Color) -> container::Style {
+    let _ = theme;
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 3.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Circular default account avatar button in the top-right title bar (matching `ytm-rs`).
+pub fn avatar_circle_btn_style(
+    theme: &Theme,
+    status: button::Status,
+    signed_in: bool,
+) -> button::Style {
+    let accent = accent_color_for(theme);
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let bg = if hovered {
+        token_surface_hover(theme)
+    } else if signed_in {
+        Color::from_rgba(accent.r, accent.g, accent.b, 0.20)
+    } else if is_dark(theme) {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.06)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 999.0.into(),
+            width: 1.0,
+            color: if hovered {
+                focus_ring_color(theme)
+            } else if signed_in {
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.55)
+            } else {
+                token_border(theme)
+            },
+        },
+        text_color: if signed_in {
+            accent
+        } else {
+            primary_text_color(theme)
+        },
+        ..Default::default()
+    }
+}
+
+/// Horizontal mood/category filter pill at the top of the Home page (`ytm-rs` hero style).
+pub fn mood_chip_btn_style(theme: &Theme, status: button::Status, active: bool) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let accent = accent_color_for(theme);
+    let bg = if active {
+        accent
+    } else if hovered {
+        token_surface_hover(theme)
+    } else if is_dark(theme) {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.09)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.06)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 10.0.into(),
+            width: 1.0,
+            color: if active { accent } else { token_border(theme) },
+        },
+        text_color: if active {
+            on_accent_color(theme)
+        } else {
+            primary_text_color(theme)
+        },
+        ..Default::default()
+    }
+}
+
+/// Left vertical category tab button inside the dedicated Settings page.
+pub fn settings_nav_btn_style(
+    theme: &Theme,
+    status: button::Status,
+    active: bool,
+) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let accent = accent_color_for(theme);
+    let bg = if active {
+        Some(Background::Color(Color::from_rgba(
+            accent.r,
+            accent.g,
+            accent.b,
+            if is_dark(theme) { 0.18 } else { 0.12 },
+        )))
+    } else if hovered {
+        Some(Background::Color(token_surface_hover(theme)))
+    } else {
+        None
+    };
+    button::Style {
+        background: bg,
+        border: Border {
+            radius: 10.0.into(),
+            width: if active { 1.0 } else { 0.0 },
+            color: if active {
+                Color::from_rgba(accent.r, accent.g, accent.b, 0.42)
+            } else {
+                Color::TRANSPARENT
+            },
+        },
+        text_color: if active {
+            accent
+        } else {
+            primary_text_color(theme)
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+pub static TEST_THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn glass_styles_render_both_dark_and_light_themes() {
+        let _guard = TEST_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let palette = DynamicPalette::default_dark();
         for style in [SurfaceStyle::Flat, SurfaceStyle::Glass] {
             set_active_surface_style(style);
@@ -1642,8 +2451,8 @@ mod tests {
                 let _ = glass_slider_style(&theme, slider::Status::Dragged, true);
                 let _ = glass_mini_shell_style(&theme);
                 let _ = hairline_divider_color(&theme);
-                let _ = apple_topbar_style(&theme);
-                let _ = apple_lcd_pill_style(&theme);
+                let _ = player_dock_style(&theme, DynamicPalette::default_dark());
+                let _ = player_dock_seek_style(&theme, slider::Status::Hovered);
                 let _ = apple_sidebar_flat_style(&theme);
                 let _ = apple_right_drawer_style(&theme);
                 let _ = apple_transport_icon_btn_style(&theme, button::Status::Hovered, true);
@@ -1664,29 +2473,80 @@ mod tests {
                 let _ = skeleton_block_style(&theme, 12.0);
                 let _ = empty_state_card_style(&theme);
                 let _ = eyebrow_badge_style(&theme);
+                let _ = bottom_player_bar_style(&theme, palette);
+                let _ = top_nav_bar_style(&theme);
+                let _ = command_trigger_btn_style(&theme, button::Status::Hovered);
+                let _ = frameless_shelf_card_style(&theme, button::Status::Hovered);
+                let _ = now_playing_top_btn_style(&theme, button::Status::Hovered, true);
+                let _ = command_palette_card_style(&theme);
+                let _ = theme_preview_card_style(&theme, button::Status::Active, true);
+                let _ = slim_seek_slider_style(&theme, slider::Status::Hovered);
+                let _ = visualizer_bar_style(&theme, accent_color_for(&theme));
+                let _ = avatar_circle_btn_style(&theme, button::Status::Hovered, false);
+                let _ = mood_chip_btn_style(&theme, button::Status::Active, true);
+                let _ = settings_nav_btn_style(&theme, button::Status::Active, true);
             }
         }
-        set_active_surface_style(SurfaceStyle::Flat);
+        set_active_surface_style(SurfaceStyle::Glass);
+    }
+
+    #[test]
+    fn shell_gradient_keeps_secondary_text_readable() {
+        for theme in [Theme::Dark, Theme::Light] {
+            for shade in [0.0, 1.0] {
+                let extreme = crate::artwork::RgbColor::new(shade, shade, shade);
+                let palette = DynamicPalette {
+                    primary: extreme,
+                    secondary: extreme,
+                    tertiary: extreme,
+                };
+                let style = shell_backdrop_style(&theme, Some(palette));
+                let Some(Background::Gradient(iced::Gradient::Linear(gradient))) = style.background
+                else {
+                    panic!("expected gradient");
+                };
+                for stop in gradient.stops.into_iter().flatten() {
+                    assert!(contrast_ratio(muted_text_color(&theme), stop.color) >= 4.5);
+                }
+            }
+        }
     }
 
     #[test]
     fn token_contrast_meets_wcag_aa_in_both_themes() {
-        for theme in [Theme::Dark, Theme::Light] {
-            let bg = token_bg(&theme);
-            let surface = token_surface(&theme);
-            let text_primary = primary_text_color(&theme);
-            let accent = accent_color_for(&theme);
-            let on_accent = on_accent_color(&theme);
-            let danger = danger_color(&theme);
-            let on_danger = on_danger_color(&theme);
-            let focus = focus_ring_color(&theme);
+        let _guard = TEST_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for app_theme in AppTheme::ALL {
+            set_active_app_theme(app_theme);
+            for theme in [Theme::Dark, Theme::Light] {
+                let bg = token_bg(&theme);
+                let surface = token_surface(&theme);
+                let text_primary = primary_text_color(&theme);
+                let accent = accent_color_for(&theme);
+                let on_accent = on_accent_color(&theme);
+                let danger = danger_color(&theme);
+                let on_danger = on_danger_color(&theme);
+                let focus = focus_ring_color(&theme);
 
-            assert!(contrast_ratio(text_primary, bg) >= 4.5);
-            assert!(contrast_ratio(text_primary, surface) >= 4.5);
-            assert!(contrast_ratio(accent, bg) >= 4.5);
-            assert!(contrast_ratio(on_accent, accent) >= 4.5);
-            assert!(contrast_ratio(on_danger, danger) >= 4.5);
-            assert!(contrast_ratio(focus, bg) >= 3.0);
+                assert!(
+                    contrast_ratio(text_primary, bg) >= 4.5,
+                    "primary/bg contrast failed for {app_theme:?} {theme:?}"
+                );
+                assert!(
+                    contrast_ratio(text_primary, surface) >= 4.5,
+                    "primary/surface contrast failed for {app_theme:?} {theme:?}"
+                );
+                assert!(
+                    contrast_ratio(accent, bg) >= 4.5,
+                    "accent/bg contrast failed for {app_theme:?} {theme:?}"
+                );
+                assert!(
+                    contrast_ratio(on_accent, accent) >= 4.5,
+                    "on_accent/accent contrast failed for {app_theme:?} {theme:?}"
+                );
+                assert!(contrast_ratio(on_danger, danger) >= 4.5);
+                assert!(contrast_ratio(focus, bg) >= 3.0);
+            }
         }
+        set_active_app_theme(AppTheme::AppleMusic);
     }
 }

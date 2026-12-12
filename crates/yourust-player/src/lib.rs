@@ -3,17 +3,20 @@
 pub mod engine;
 pub mod queue;
 pub mod resolver;
+pub mod video_decoder;
 
 pub use engine::{
     build_ytdl_raw_options, EndReason, PlaybackState, PlayerCommand, PlayerConfig, PlayerError,
     PlayerEvent, PlayerHandle,
 };
-pub use queue::{PlayQueue, QueueItem, RepeatMode};
+pub use queue::{PlayQueue, QueueEdit, QueueItem, RepeatMode};
 pub use resolver::{
     extract_youtube_video_id, needs_stream_resolution, parse_stream_ttl, parse_yt_dlp_print_line,
+    resolve_video_only_via_yt_dlp, stream_activation_delay, url_has_epbp_delay,
     ChainedResolveBackend, MediaMode, ResolveBackend, ResolveOutcome, ResolvedStream,
-    StreamResolver, YtDlpBackend,
+    StreamResolver, YtDlpBackend, EPBP_ACTIVATION_DELAY,
 };
+pub use video_decoder::{DecodedVideoFrame, VideoFrameDecoder, VideoSyncState};
 
 #[cfg(test)]
 mod tests {
@@ -194,6 +197,7 @@ mod tests {
                         user_agent: None,
                         duration_secs: Some(1.5),
                         expires_at: Instant::now() + Duration::from_secs(3600),
+                        ready_at: None,
                         source: Some("mock".to_string()),
                     },
                 );
@@ -487,6 +491,74 @@ mod tests {
     }
 
     #[test]
+    fn queue_edits_drive_the_loaded_player_without_restarting_current_audio() {
+        let wav = std::path::PathBuf::from("target")
+            .join("test-tmp")
+            .join("queue-edit.wav");
+        write_test_wav(&wav, 8.0).expect("write test WAV");
+        let url = wav.to_string_lossy();
+        let item = |id| QueueItem::from_url(url.as_ref()).with_id(id);
+        let (mut player, events) = PlayerHandle::spawn(PlayerConfig {
+            audio_device_null: true,
+            ..Default::default()
+        })
+        .expect("start the local player");
+        player
+            .set_queue(vec![item("first"), item("second"), item("third")], 0)
+            .expect("set queue");
+        let wait_for = |accept: &dyn Fn(&PlayerEvent) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Ok(event) =
+                events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                if accept(&event) {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(wait_for(
+            &|e| matches!(e, PlayerEvent::TrackStarted { item, .. } if item.id.as_deref() == Some("first"))
+        ));
+        player
+            .edit_queue(QueueEdit::Move { from: 2, to: 1 })
+            .expect("move third next");
+        player.next().expect("go to reordered item");
+        assert!(wait_for(
+            &|e| matches!(e, PlayerEvent::TrackStarted { item, .. } if item.id.as_deref() == Some("third"))
+        ));
+        player.seek_absolute(3.0).expect("seek the current audio");
+        assert!(wait_for(
+            &|e| matches!(e, PlayerEvent::Position { position_secs, .. } if *position_secs >= 3.0)
+        ));
+        player
+            .edit_queue(QueueEdit::Remove(0))
+            .expect("remove a queued item");
+        player
+            .edit_queue(QueueEdit::KeepCurrent)
+            .expect("clear upcoming items");
+        assert!(wait_for(&|e| matches!(
+            e,
+            PlayerEvent::QueueRetained {
+                previous_index: Some(0)
+            }
+        )));
+        assert!(wait_for(&|e| matches!(
+            e,
+            PlayerEvent::QueueChanged {
+                len: 1,
+                current_index: Some(0),
+                ..
+            }
+        )));
+        assert!(wait_for(
+            &|e| matches!(e, PlayerEvent::Position { position_secs, .. } if *position_secs >= 3.0)
+        ));
+        player.shutdown();
+        let _ = fs::remove_file(&wav);
+    }
+
+    #[test]
     fn insert_next_places_track_immediately_after_current_and_advances() {
         let wav = std::path::PathBuf::from("target")
             .join("test-tmp")
@@ -520,6 +592,7 @@ mod tests {
                 Ok(PlayerEvent::QueueChanged {
                     len: 3,
                     current_index,
+                    ..
                 }) => {
                     assert_eq!(current_index, Some(0));
                     saw_inserted_queue = true;
@@ -533,5 +606,372 @@ mod tests {
         player.shutdown();
         let _ = fs::remove_file(&wav);
         assert!(saw_inserted_queue);
+    }
+
+    #[test]
+    fn applies_equalizer_audio_filter_and_speed_on_libmpv() {
+        let wav = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join("dsp-eq-test.wav");
+        write_test_wav(&wav, 2.0).expect("create dsp test wav");
+
+        let (mut player, events) = PlayerHandle::spawn(PlayerConfig {
+            audio_device_null: true,
+            ..Default::default()
+        })
+        .expect("spawn player");
+
+        let url = wav.to_str().expect("utf8 path").to_string();
+        player
+            .play_track(QueueItem::from_url(url).with_title("DSP Test"))
+            .expect("play_track");
+
+        let mut saw_playing = false;
+        let mut applied_dsp = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(80)) {
+                Ok(PlayerEvent::StateChanged(PlaybackState::Playing)) => {
+                    saw_playing = true;
+                    if !applied_dsp {
+                        applied_dsp = true;
+                        player
+                            .set_audio_filter(
+                                "lavfi=[volume=-6.00dB,equalizer=f=31.25:width_type=o:width=1.0:g=6.00,equalizer=f=62.5:width_type=o:width=1.0:g=5.00]".to_string(),
+                            )
+                            .expect("set eq af");
+                        player.set_playback_speed(1.25, true).expect("set speed");
+                        player.set_audio_filter(String::new()).expect("clear af");
+                        break;
+                    }
+                }
+                Ok(PlayerEvent::Error(e)) => panic!("unexpected player error: {e}"),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        player.shutdown();
+        let _ = fs::remove_file(&wav);
+        assert!(saw_playing, "expected Playing state");
+        assert!(applied_dsp, "expected DSP commands applied cleanly");
+    }
+
+    #[test]
+    fn retries_failed_direct_stream_via_prefer_hls_and_clears_stale_user_agent() {
+        struct RetryBackend {
+            good_wav: String,
+            calls: std::sync::Mutex<Vec<bool>>,
+        }
+
+        impl ResolveBackend for RetryBackend {
+            fn resolve_batch(
+                &self,
+                urls: &[String],
+                _mode: MediaMode,
+                prefer_hls: bool,
+                _cookie_file: Option<&Path>,
+                on_resolved: &mut dyn FnMut(String, ResolvedStream),
+            ) -> Result<(), String> {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(prefer_hls);
+                for url in urls {
+                    let Some(id) = extract_youtube_video_id(url) else {
+                        continue;
+                    };
+                    if !prefer_hls {
+                        on_resolved(
+                            id,
+                            ResolvedStream {
+                                stream_url: "Z:\\nonexistent-yourust-path\\missing.wav".to_string(),
+                                audio_url: None,
+                                user_agent: Some("CustomVisionOSAgent/1.0".to_string()),
+                                duration_secs: Some(1.0),
+                                expires_at: Instant::now() + Duration::from_secs(600),
+                                ready_at: None,
+                                source: Some("mock-bad".to_string()),
+                            },
+                        );
+                    } else {
+                        on_resolved(
+                            id,
+                            ResolvedStream {
+                                stream_url: self.good_wav.clone(),
+                                audio_url: None,
+                                user_agent: None,
+                                duration_secs: Some(1.0),
+                                expires_at: Instant::now() + Duration::from_secs(600),
+                                ready_at: None,
+                                source: Some("mock-hls-retry".to_string()),
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        let wav = base.join("eg9-retry-good.wav");
+        write_test_wav(&wav, 1.0).expect("create wav");
+
+        let backend = std::sync::Arc::new(RetryBackend {
+            good_wav: wav.to_str().expect("utf8 wav").to_string(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let config = PlayerConfig {
+            audio_device_null: true,
+            enable_prefetch: false,
+            ..Default::default()
+        };
+        let (mut player, events) = PlayerHandle::spawn_with_backend_with_interval(
+            config,
+            std::sync::Arc::clone(&backend) as std::sync::Arc<dyn ResolveBackend>,
+            Duration::from_millis(5),
+        )
+        .expect("spawn player");
+
+        player
+            .play_track(
+                QueueItem::from_url("https://music.youtube.com/watch?v=RETRY_TEST1")
+                    .with_id("RETRY_TEST1")
+                    .with_title("Retry Test"),
+            )
+            .expect("play_track");
+
+        let mut saw_playing = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(80)) {
+                Ok(PlayerEvent::StateChanged(PlaybackState::Playing)) => {
+                    saw_playing = true;
+                    break;
+                }
+                Ok(PlayerEvent::Error(e)) => panic!("unexpected player error after retry: {e}"),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let calls = backend
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        player.shutdown();
+        let _ = fs::remove_file(&wav);
+
+        assert!(saw_playing, "expected recovery to Playing state");
+        assert_eq!(calls, vec![false, true]);
+    }
+
+    #[test]
+    fn delays_epbp_stream_load_until_ready_at_and_cancels_on_stop() {
+        struct EpbpDelayBackend {
+            wav: String,
+            delay: Duration,
+        }
+
+        impl ResolveBackend for EpbpDelayBackend {
+            fn resolve_batch(
+                &self,
+                urls: &[String],
+                _mode: MediaMode,
+                _prefer_hls: bool,
+                _cookie_file: Option<&Path>,
+                on_resolved: &mut dyn FnMut(String, ResolvedStream),
+            ) -> Result<(), String> {
+                for url in urls {
+                    let Some(id) = extract_youtube_video_id(url) else {
+                        continue;
+                    };
+                    let now = Instant::now();
+                    on_resolved(
+                        id,
+                        ResolvedStream {
+                            stream_url: self.wav.clone(),
+                            audio_url: None,
+                            user_agent: None,
+                            duration_secs: Some(1.0),
+                            expires_at: now + Duration::from_secs(600),
+                            ready_at: Some(now + self.delay),
+                            source: Some("mock-epbp".to_string()),
+                        },
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        let wav = base.join("eg11-epbp-delay.wav");
+        write_test_wav(&wav, 1.0).expect("create wav");
+        let wav_str = wav.to_str().expect("utf8 wav").to_string();
+
+        // Part A: short activation delay defers loading cleanly and then plays without error.
+        let delay = Duration::from_millis(260);
+        let backend_short = std::sync::Arc::new(EpbpDelayBackend {
+            wav: wav_str.clone(),
+            delay,
+        });
+        let config = PlayerConfig {
+            audio_device_null: true,
+            enable_prefetch: false,
+            ..Default::default()
+        };
+        let (mut player, events) = PlayerHandle::spawn_with_backend_with_interval(
+            config.clone(),
+            std::sync::Arc::clone(&backend_short) as std::sync::Arc<dyn ResolveBackend>,
+            Duration::from_millis(5),
+        )
+        .expect("spawn short-delay player");
+
+        let started = Instant::now();
+        player
+            .play_track(
+                QueueItem::from_url("https://music.youtube.com/watch?v=EPBP_SHORT1")
+                    .with_id("EPBP_SHORT1")
+                    .with_title("Short Delay"),
+            )
+            .expect("play short delay");
+
+        let mut playing_elapsed = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(40)) {
+                Ok(PlayerEvent::StateChanged(PlaybackState::Playing)) => {
+                    playing_elapsed = Some(started.elapsed());
+                    break;
+                }
+                Ok(PlayerEvent::Error(e)) => panic!("unexpected player error: {e}"),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        player.shutdown();
+
+        let elapsed = playing_elapsed.expect("expected Playing after epbp delay");
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "expected stream load to wait for ready_at, played too early at {elapsed:?}"
+        );
+
+        // Part B: stopping while waiting on a long activation delay cancels immediately without blocking.
+        let backend_long = std::sync::Arc::new(EpbpDelayBackend {
+            wav: wav_str,
+            delay: Duration::from_secs(10),
+        });
+        let (mut player2, events2) = PlayerHandle::spawn_with_backend_with_interval(
+            config,
+            std::sync::Arc::clone(&backend_long) as std::sync::Arc<dyn ResolveBackend>,
+            Duration::from_millis(5),
+        )
+        .expect("spawn long-delay player");
+
+        player2
+            .play_track(
+                QueueItem::from_url("https://music.youtube.com/watch?v=EPBP_LONG01")
+                    .with_id("EPBP_LONG01")
+                    .with_title("Long Delay"),
+            )
+            .expect("play long delay");
+
+        let mut saw_resolved = false;
+        let mut saw_stopped_quickly = false;
+        let mut stop_sent_at = None;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            match events2.recv_timeout(Duration::from_millis(40)) {
+                Ok(PlayerEvent::StreamResolved { .. }) => {
+                    saw_resolved = true;
+                    stop_sent_at = Some(Instant::now());
+                    player2
+                        .stop()
+                        .expect("stop during pending activation delay");
+                }
+                Ok(PlayerEvent::StateChanged(PlaybackState::Stopped)) if saw_resolved => {
+                    let stop_elapsed = stop_sent_at.expect("stop timestamp").elapsed();
+                    assert!(
+                        stop_elapsed < Duration::from_millis(600),
+                        "stop took too long: {stop_elapsed:?}"
+                    );
+                    saw_stopped_quickly = true;
+                    break;
+                }
+                Ok(PlayerEvent::Error(e)) => panic!("unexpected player error on cancel: {e}"),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        player2.shutdown();
+        let _ = fs::remove_file(&wav);
+
+        assert!(saw_resolved, "expected StreamResolved before stop");
+        assert!(
+            saw_stopped_quickly,
+            "expected immediate Stopped after cancelling delayed load"
+        );
+    }
+
+    #[test]
+    fn play_track_at_starts_at_requested_position() {
+        let wav = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join("eg12-play-at.wav");
+        write_test_wav(&wav, 4.0).expect("create test wav");
+
+        let (mut player, events) = PlayerHandle::spawn(PlayerConfig {
+            audio_device_null: true,
+            enable_prefetch: false,
+            ..Default::default()
+        })
+        .expect("spawn player");
+
+        let url = wav.to_str().expect("utf8 path").to_string();
+        player
+            .play_track_at(
+                QueueItem::from_url(url).with_title("Start At 1.5s"),
+                Some(1.5),
+            )
+            .expect("play_track_at");
+
+        let mut started_pos = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(60)) {
+                Ok(PlayerEvent::Position { position_secs, .. }) => {
+                    started_pos = Some(position_secs);
+                    break;
+                }
+                Ok(PlayerEvent::Error(e)) => panic!("unexpected player error: {e}"),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        player.shutdown();
+        let _ = fs::remove_file(&wav);
+
+        let pos = started_pos.expect("expected initial Position event");
+        assert!(
+            pos >= 1.2,
+            "expected playback to begin near 1.5s, got {pos}"
+        );
     }
 }

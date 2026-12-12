@@ -14,10 +14,12 @@ pub use cache::DiskCache;
 pub use http::WinHttpTransport;
 pub use http::{HttpBytesResponse, HttpResponse, HttpTransport};
 pub use model::{
-    select_thumbnail, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId,
-    ArtistRef, ArtistSummary, HomeFeed, HomeSection, LikeStatus, PlaylistDetail, PlaylistId,
-    PlaylistSummary, SearchResults, Thumbnail, TrackCounterpart, TrackDetail, TrackId,
-    TrackSummary,
+    select_thumbnail, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail,
+    ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
+    ArtistSummary, FeedChip, HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage,
+    PlaylistDetail, PlaylistId, PlaylistSummary, SearchPage, SearchResults, SearchScope,
+    SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackDetail, TrackId,
+    TrackRating, TrackSummary,
 };
 pub use rate_limit::RateLimiter;
 pub use stream::{
@@ -56,11 +58,109 @@ pub trait MusicSource: Send + Sync {
     /// Fetches personalized home recommendations (or public feed when signed out).
     fn get_home(&self) -> Result<HomeFeed, SourceError>;
 
+    /// Fetches personalized home recommendations filtered by optional mood chip `params`.
+    fn get_home_page(&self, params: Option<&str>) -> Result<HomeFeed, SourceError>;
+
+    /// Fetches the next page of home shelves using a continuation token.
+    fn get_home_continuation(&self, token: &str) -> Result<HomeFeed, SourceError>;
+
     /// Fetches browse/explore sections (charts, moods, new releases).
     fn get_explore(&self) -> Result<HomeFeed, SourceError>;
 
+    /// Fetches Moods & Genres category groups from `FEmusic_moods_and_genres`.
+    fn get_mood_categories(&self) -> Result<Vec<MoodGroup>, SourceError>;
+
+    /// Fetches playlists and shelves for a selected mood or genre `params`.
+    fn get_mood_playlists(&self, params: &str) -> Result<MoodPage, SourceError>;
+
+    /// Searches within the given scope (`Everywhere`, `Library`, or `Uploads`).
+    fn search_scoped(&self, query: &str, scope: SearchScope) -> Result<SearchResults, SourceError>;
+
+    /// Fetches the next page of search songs or videos for `query` using `token`.
+    fn get_search_continuation(&self, query: &str, token: &str) -> Result<SearchPage, SourceError>;
+
+    /// Fetches live search query suggestions and direct entity matches.
+    fn get_search_suggestions(&self, query: &str) -> Result<SearchSuggestions, SourceError>;
+
+    /// Removes a personalized search history entry via its feedback token.
+    fn forget_search_suggestion(&self, token: &str) -> Result<(), SourceError>;
+
+    /// Fetches related songs, playlists, and similar artists for `id`.
+    fn get_related(&self, id: &TrackId) -> Result<Vec<HomeSection>, SourceError>;
+
+    /// Fetches signed-in account metadata (`Ok(None)` when signed out).
+    fn get_account_info(&self) -> Result<Option<AccountInfo>, SourceError>;
+
+    /// Fetches the signed-in user's privately uploaded songs.
+    fn get_uploaded_songs(&self) -> Result<Vec<TrackSummary>, SourceError>;
+
     /// Fetches the signed-in user's library playlists.
     fn get_library_playlists(&self) -> Result<Vec<PlaylistSummary>, SourceError>;
+
+    /// Fetches the signed-in user's saved library albums.
+    fn get_library_albums(&self) -> Result<Vec<AlbumSummary>, SourceError>;
+
+    /// Fetches the signed-in user's subscribed/library artists.
+    fn get_library_artists(&self) -> Result<Vec<ArtistSummary>, SourceError>;
+
+    /// Fetches a paginated shelf of artist albums or singles.
+    fn get_artist_releases(
+        &self,
+        browse_id: &str,
+        params: &str,
+        continuation: Option<&str>,
+    ) -> Result<ArtistReleasesPage, SourceError>;
+
+    /// Saves or removes a playlist/album audio playlist (`OLAK...` / `PL...`) from the user's library.
+    fn save_playlist_to_library(&self, playlist_id: &str, save: bool) -> Result<(), SourceError>;
+
+    /// Subscribes or unsubscribes from an artist/channel by `channel_id`.
+    fn set_subscription(&self, channel_id: &str, subscribe: bool) -> Result<(), SourceError>;
+
+    /// Fetches the user's current rating (`Like`, `Dislike`, or `Indifferent`) for a track.
+    fn get_track_rating(&self, id: &TrackId) -> Result<Option<TrackRating>, SourceError>;
+
+    /// Sets the user's rating (`Like`, `Dislike`, or `Indifferent`) for a track.
+    fn set_track_rating(&self, id: &TrackId, rating: TrackRating) -> Result<(), SourceError>;
+
+    /// Creates a new private playlist with an optional initial list of video IDs.
+    fn create_playlist(&self, title: &str, video_ids: &[String])
+        -> Result<PlaylistId, SourceError>;
+
+    /// Updates a playlist's title, description, and optional privacy status.
+    fn edit_playlist(
+        &self,
+        id: &PlaylistId,
+        title: &str,
+        description: &str,
+        privacy: Option<&str>,
+    ) -> Result<(), SourceError>;
+
+    /// Permanently deletes a user-owned playlist.
+    fn delete_playlist(&self, id: &PlaylistId) -> Result<(), SourceError>;
+
+    /// Appends videos to a playlist, optionally rejecting duplicates.
+    fn add_playlist_items(
+        &self,
+        id: &PlaylistId,
+        video_ids: &[String],
+        check_duplicates: bool,
+    ) -> Result<(), SourceError>;
+
+    /// Removes `(video_id, set_video_id)` entries from a playlist.
+    fn remove_playlist_items(
+        &self,
+        id: &PlaylistId,
+        items: &[(String, String)],
+    ) -> Result<(), SourceError>;
+
+    /// Reorders a playlist item (`set_video_id`) before `successor_set_video_id` (or at the end when `None`).
+    fn move_playlist_item(
+        &self,
+        id: &PlaylistId,
+        set_video_id: &str,
+        successor_set_video_id: Option<&str>,
+    ) -> Result<(), SourceError>;
 
     /// Fetches the signed-in user's Liked Songs playlist.
     fn get_liked_songs(&self) -> Result<PlaylistDetail, SourceError>;

@@ -33,3 +33,6 @@ Mục tiêu: **40-80 MB RAM** khi đang phát, **CPU gần 0%** khi idle, file e
 - CPU: đo trung bình trong 30-60 giây ở từng trạng thái (Task Manager hoặc chênh lệch thời gian CPU của tiến trình qua `Get-Process`).
 - Ghi kết quả vào mục "Số đo" của PROGRESS.md dạng bảng, mỗi mốc một dòng, và so với mục tiêu.
 - Nếu không đạt mục tiêu: báo cáo kèm điểm nóng nghi ngờ và đề xuất; KHÔNG tự đổi framework UI (xem SPEC.md).
+
+## Ngoại lệ cho preset "Đầy đủ" (quyết định của chủ dự án)
+Preset Đầy đủ là mặc định và được phép dùng hiệu ứng nặng hơn (nền động tối đa 30 fps, nhòe lyric theo khoảng cách, glow ảnh bìa) để ưu tiên vẻ đẹp. Giới hạn bắt buộc vẫn giữ: dừng hết khi cửa sổ không nhìn thấy, không vẽ khi không có thay đổi ở trang không phải Đang phát, tự hạ preset khi tiết kiệm pin hoặc tắt hiệu ứng động của Windows. Mục tiêu đo cho Đầy đủ: **RAM trần tạm 300-400 MB, tối ưu sau ở T13**; preset Nhẹ và Tắt giữ 40-80 MB. Vượt mục tiêu thì báo cáo số đo và hỏi chủ dự án, không tự cắt hiệu ứng.

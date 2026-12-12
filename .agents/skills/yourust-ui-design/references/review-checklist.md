@@ -29,8 +29,6 @@
 ## Trạng thái và tương tác
 - [ ] Có đủ: tải, rỗng, lỗi, mất mạng cho mọi màn hình dữ liệu.
 - [ ] Hover, nhấn, focus, vô hiệu rõ ràng; vòng focus nhìn thấy được.
-- [ ] Phần tử đang focus bàn phím không bị thanh player, tiêu đề cố định hay dock nổi che khuất (Focus Not Obscured).
-- [ ] Chế độ mặc định dùng bề mặt phẳng phân tầng nhẹ; hiệu ứng kính mờ / Liquid Glass chỉ là tùy chọn tắt mặc định.
 - [ ] Dùng được hoàn toàn bằng bàn phím; vùng bấm tối thiểu 32 px.
 - [ ] Không có chuyển động chạy mãi khi không có thay đổi.
 

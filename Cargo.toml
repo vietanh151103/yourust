@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/yourust-app",
+    "crates/yourust-egui",
     "crates/yourust-source",
     "crates/yourust-player",
     "crates/yourust-lyrics",
@@ -18,7 +19,7 @@ publish = false
 
 [workspace.dependencies]
 any_ascii = "0.3.3"
-iced = { version = "0.13.1", default-features = false, features = ["wgpu", "image", "tokio"] }
+iced = { version = "0.13.1", default-features = false, features = ["advanced", "wgpu", "image", "tokio"] }
 image = { version = "0.24.9", default-features = false, features = ["jpeg", "png", "gif"] }
 libmpv2 = "7.0.1"
 log = { version = "0.4", features = ["std"] }

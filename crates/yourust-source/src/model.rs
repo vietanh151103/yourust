@@ -101,6 +101,8 @@ pub struct AlbumDetail {
     pub year: Option<String>,
     pub thumbnails: Vec<Thumbnail>,
     pub tracks: Vec<TrackSummary>,
+    #[serde(default)]
+    pub audio_playlist_id: Option<String>,
 }
 
 /// Compact artist entry returned in search results.
@@ -112,7 +114,34 @@ pub struct ArtistSummary {
     pub thumbnails: Vec<Thumbnail>,
 }
 
-/// Artist profile with top tracks and albums.
+/// Source descriptor for loading paginated artist albums/singles shelves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistReleaseBrowse {
+    pub browse_id: String,
+    pub params: String,
+    pub single: bool,
+}
+
+/// Paginated page of artist albums or singles.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArtistReleasesPage {
+    pub albums: Vec<AlbumSummary>,
+    pub continuation: Option<String>,
+}
+
+/// Extended artist shelves & subscription metadata (boxed to keep `ArtistDetail` compact).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ArtistDetailExtras {
+    pub subscribed: bool,
+    pub channel_id: Option<String>,
+    pub singles: Vec<AlbumSummary>,
+    pub similar_artists: Vec<ArtistSummary>,
+    pub playlists: Vec<PlaylistSummary>,
+    pub albums_browse: Option<ArtistReleaseBrowse>,
+    pub singles_browse: Option<ArtistReleaseBrowse>,
+}
+
+/// Artist profile with top tracks, albums, singles, playlists, and similar artists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistDetail {
     pub id: ArtistId,
@@ -122,14 +151,24 @@ pub struct ArtistDetail {
     pub thumbnails: Vec<Thumbnail>,
     pub top_tracks: Vec<TrackSummary>,
     pub albums: Vec<AlbumSummary>,
+    #[serde(default)]
+    pub extras: Box<ArtistDetailExtras>,
 }
 
 /// Combined search output across tracks, albums, and artists.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SearchResults {
     pub tracks: Vec<TrackSummary>,
+    #[serde(default)]
+    pub videos: Vec<TrackSummary>,
     pub albums: Vec<AlbumSummary>,
     pub artists: Vec<ArtistSummary>,
+    #[serde(default)]
+    pub playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub tracks_continuation: Option<String>,
+    #[serde(default)]
+    pub videos_continuation: Option<String>,
     pub from_cache: bool,
 }
 
@@ -150,22 +189,116 @@ pub struct PlaylistDetail {
     pub subtitle: Option<String>,
     pub thumbnails: Vec<Thumbnail>,
     pub tracks: Vec<TrackSummary>,
+    #[serde(default)]
+    pub set_video_ids: Vec<Option<String>>,
+    #[serde(default)]
+    pub owned: bool,
 }
 
-/// Single shelf/carousel section on Home or Explore pages.
+/// Filter chip shown at the top of the Home feed (`FEmusic_home`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedChip {
+    pub title: String,
+    pub params: Option<String>,
+    pub selected: bool,
+}
+
+/// Single shelf/carousel section on Home, Explore, Mood, or Related pages.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HomeSection {
     pub title: String,
     pub tracks: Vec<TrackSummary>,
     pub albums: Vec<AlbumSummary>,
     pub playlists: Vec<PlaylistSummary>,
+    #[serde(default)]
+    pub artists: Vec<ArtistSummary>,
+    #[serde(default)]
+    pub strapline: Option<String>,
+    #[serde(default)]
+    pub strap_thumb: Option<String>,
 }
 
-/// Feed returned by `get_home` and `get_explore`.
+/// Feed returned by `get_home`, `get_home_page`, `get_home_continuation`, and `get_explore`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HomeFeed {
+    #[serde(default)]
+    pub chips: Vec<FeedChip>,
     pub sections: Vec<HomeSection>,
+    #[serde(default)]
+    pub continuation: Option<String>,
     pub from_cache: bool,
+}
+
+/// Mood or genre button returned by `FEmusic_moods_and_genres`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoodItem {
+    pub title: String,
+    pub params: String,
+    pub color: u32,
+}
+
+/// Group of mood/genre categories (e.g., Moods & moments, Genres).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoodGroup {
+    pub title: String,
+    pub moods: Vec<MoodItem>,
+}
+
+/// Page of playlists/shelves for a selected mood or genre.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MoodPage {
+    pub params: String,
+    pub title: String,
+    pub sections: Vec<HomeSection>,
+}
+
+/// Scope filter for search queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SearchScope {
+    #[default]
+    Everywhere,
+    Library,
+    Uploads,
+}
+
+/// Single paginated slice of search tracks/videos from `get_search_continuation`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub tracks: Vec<TrackSummary>,
+    pub continuation: Option<String>,
+}
+
+/// Autocomplete query suggestion (optionally carrying a feedback token to forget from history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchSuggestionTerm {
+    pub text: String,
+    pub forget_token: Option<String>,
+}
+
+/// Combined autocomplete text suggestions and direct entity hits.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SearchSuggestions {
+    pub terms: Vec<SearchSuggestionTerm>,
+    pub tracks: Vec<TrackSummary>,
+    pub albums: Vec<AlbumSummary>,
+    pub artists: Vec<ArtistSummary>,
+    pub playlists: Vec<PlaylistSummary>,
+}
+
+/// Signed-in YouTube Music account profile metadata from `account_menu`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub photo_url: Option<String>,
+}
+
+/// Full rating state for a YouTube Music track (`Like`, `Dislike`, `Indifferent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackRating {
+    Like,
+    Dislike,
+    Indifferent,
 }
 
 /// Like state for a YouTube Music track.

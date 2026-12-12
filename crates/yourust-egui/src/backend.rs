@@ -1,0 +1,2641 @@
+//! Backend adapter wiring `ytm-rs` UI requests to YouRust's existing backend crates
+//! (`yourust-source`, `yourust-lyrics`, `yourust-platform`, and `yourust-player`).
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crossbeam_channel::Sender;
+use tokio::runtime::Runtime;
+use yourust_lyrics::{LyricFormat, LyricsDocument, LyricsProvider, LyricsService, TrackQuery};
+use yourust_platform::{
+    AppPaths, SessionStore, TempCookieFile,
+    cookies::{format_netscape_cookie_file, parse_manual_cookies},
+};
+use yourust_source::{
+    AlbumDetail, AlbumId, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary, AuthCookies,
+    HomeFeed, HomeSection, HttpTransport, LikeStatus, MusicSource, PlaylistDetail, PlaylistId,
+    PlaylistSummary, SearchResults as SourceSearchResults, SearchScope, SourceError, Thumbnail,
+    TrackId, TrackRating, TrackSummary, WinHttpTransport, YtmClient,
+};
+
+use crate::art::Art;
+use crate::audio::{AudioCmd, AudioHandle};
+use crate::link::Link;
+use crate::lyrics::{self, Line, Lyrics, LyricsSet, Part, Provider, Sync as LyricSync};
+use crate::model::{self, Card, Shelf, ShelfKind, Target, Thumb, Track};
+use crate::{innertube, ytm, ytmapi};
+
+#[derive(Default)]
+pub struct UnlikeVersions {
+    pub stand_ins: HashMap<String, String>,
+    pub keep: HashSet<String>,
+}
+
+pub enum Req {
+    Home(Option<String>),
+    HomeMore(String),
+    MoreQuickPicks(String),
+    Explore(Vec<String>),
+    Mood(String),
+    Search(String),
+    SearchSignedOut(String),
+    SearchIn {
+        query: String,
+        scope: ytm::Scope,
+    },
+    SearchMore {
+        query: String,
+        scope: ytm::Scope,
+        section: SearchSection,
+        token: String,
+    },
+    Suggest {
+        query: String,
+        round: u64,
+    },
+    Link {
+        link: Link,
+        to: LinkUse,
+    },
+    ForgetSearch(String),
+    Album {
+        id: String,
+        load: u64,
+    },
+    Artist(String),
+    ArtistReleases {
+        id: String,
+        asked: std::time::Instant,
+        shelf: usize,
+        source: ArtistReleaseSource,
+    },
+    Playlist {
+        id: String,
+        load: u64,
+        stream: bool,
+    },
+    Library,
+    History,
+    Uploads,
+    Account,
+    Channels,
+    SwitchChannel {
+        page_id: Option<String>,
+        epoch: u64,
+    },
+    ServerQueue,
+    SongRating {
+        video_id: String,
+        round: u64,
+    },
+    Upload(Vec<PathBuf>),
+    Download {
+        track: Track,
+        for_video: Option<String>,
+    },
+    DownloadMany {
+        target: Option<Target>,
+        title: String,
+        tracks: Option<Vec<Track>>,
+        confirmed: bool,
+        kept: Option<KeptDownload>,
+    },
+    Delete {
+        track: Track,
+    },
+    KeptListed {
+        kept: Vec<String>,
+        lists: Vec<(String, Vec<String>)>,
+    },
+    Lyrics(Track),
+    Segments {
+        video_id: String,
+    },
+    ArtistPicture {
+        id: String,
+        name: String,
+    },
+    LyricsExtras {
+        video_id: String,
+        source: String,
+        lines: Vec<String>,
+        lang: Option<String>,
+        target: String,
+    },
+    Art {
+        key: String,
+        url: Option<String>,
+    },
+    Radio {
+        seed: String,
+        song_of: Option<Track>,
+        smart: bool,
+        mix: Option<String>,
+        ask: u64,
+    },
+    Comments {
+        video_id: String,
+    },
+    Related {
+        video_id: String,
+        generation: u64,
+        epoch: u64,
+    },
+    CommentsPage {
+        token: String,
+    },
+    CommentAction {
+        endpoint: String,
+        body: serde_json::Value,
+        tag: String,
+    },
+    PlayCollection {
+        target: Target,
+    },
+    Play {
+        video_id: String,
+        generation: u64,
+        at: Duration,
+        report: bool,
+        song_of: Option<Track>,
+        song: Option<Box<Track>>,
+    },
+    VideoStream {
+        video_id: String,
+        max_height: u32,
+    },
+    MusicVideo(Track),
+    Canvas(Track),
+    Prefetch {
+        video_id: String,
+        song_of: Option<Track>,
+    },
+    StageNext {
+        video_id: String,
+        after: u64,
+        generation: u64,
+        song_of: Option<Track>,
+        fallback_duration_ms: u64,
+    },
+    GaplessStarted {
+        video_id: String,
+        generation: u64,
+    },
+    Like {
+        video_id: String,
+        like: bool,
+    },
+    UnlikeBoth {
+        song: String,
+        video: String,
+    },
+    LikeMany {
+        video_ids: Vec<String>,
+        like: bool,
+        versions: UnlikeVersions,
+    },
+    Dislike {
+        video_id: String,
+        skip_generation: Option<u64>,
+    },
+    RemoveRating {
+        video_id: String,
+        was_disliked: bool,
+    },
+    CreatePlaylist {
+        title: String,
+        video_ids: Vec<String>,
+    },
+    EditPlaylist {
+        id: String,
+        title: String,
+        description: String,
+        privacy: Option<String>,
+        cover: Option<CoverChange>,
+    },
+    SortPlaylist {
+        id: String,
+        actions: serde_json::Value,
+    },
+    AddToPlaylist {
+        playlist_id: String,
+        tracks: Vec<Track>,
+        duplicates: ytm::Duplicates,
+    },
+    PlaylistsWith(String),
+    RemoveFromPlaylist {
+        playlist_id: String,
+        items: Vec<(String, String)>,
+    },
+    MoveInPlaylist {
+        playlist_id: String,
+        move_id: u64,
+        set_id: String,
+        before: Option<String>,
+    },
+    DeletePlaylist(String),
+    DeleteUpload {
+        entity: String,
+        title: String,
+    },
+    Credits(Track),
+    Collaboration(String),
+    SetCollaboration {
+        info: ytm::Collaboration,
+        change: ytm::CollabChange,
+    },
+    SaveToLibrary {
+        target: Target,
+        save: bool,
+    },
+    SpeedDial {
+        target: Target,
+        pin: bool,
+    },
+    Subscribe {
+        channel_id: String,
+        on: bool,
+    },
+    SetCookie(String),
+    Logout,
+    Reachable,
+}
+
+impl Req {
+    fn name(&self) -> &'static str {
+        match self {
+            Req::Home(_) | Req::HomeMore(_) => crate::tr!("settings-home"),
+            Req::MoreQuickPicks(_) => crate::tr!("nav-quick-picks"),
+            Req::Explore(_) => crate::tr!("nav-explore"),
+            Req::Mood(_) => crate::tr!("nav-mood-genres"),
+            Req::Search(_)
+            | Req::SearchSignedOut(_)
+            | Req::SearchIn { .. }
+            | Req::SearchMore { .. }
+            | Req::Suggest { .. } => crate::tr!("settings-search"),
+            Req::ForgetSearch(_) => crate::tr!("nav-remove-recent-search"),
+            Req::Album { .. } => crate::tr!("ui-album"),
+            Req::Artist(_) | Req::ArtistReleases { .. } => crate::tr!("ui-artist"),
+            Req::Playlist { .. } => crate::tr!("transfer-playlist"),
+            Req::Library => crate::tr!("nav-library"),
+            Req::History => crate::tr!("nav-history"),
+            Req::Uploads => crate::tr!("nav-uploads"),
+            Req::Account => crate::tr!("settings-account"),
+            Req::Channels => crate::tr!("settings-channel"),
+            Req::SwitchChannel { .. } => crate::tr!("backend-channel-switch"),
+            Req::ServerQueue => crate::tr!("ui-queue"),
+            Req::SongRating { .. } | Req::RemoveRating { .. } => crate::tr!("backend-rating"),
+            Req::Upload(_) => crate::tr!("nav-upload-music"),
+            Req::Download { .. } | Req::DownloadMany { .. } => crate::tr!("settings-download"),
+            Req::Delete { .. } | Req::KeptListed { .. } => crate::tr!("widget-delete-download"),
+            Req::Lyrics(_) => crate::tr!("settings-lyrics"),
+            Req::Segments { .. } => "SponsorBlock",
+            Req::ArtistPicture { .. } => crate::tr!("discord-artist-photo"),
+            Req::LyricsExtras { .. } => crate::tr!("settings-translation"),
+            Req::Art { .. } => crate::tr!("discord-album-art"),
+            Req::Radio { .. } => crate::tr!("ui-radio"),
+            Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } => {
+                crate::tr!("player-comments")
+            }
+            Req::Related { .. } => crate::tr!("player-related"),
+            Req::Link { .. } => crate::tr!("link-open"),
+            Req::PlayCollection { .. }
+            | Req::Play { .. }
+            | Req::Prefetch { .. }
+            | Req::StageNext { .. }
+            | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
+            Req::Canvas(_) => crate::tr!("settings-animated-covers"),
+            Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => {
+                crate::tr!("ui-like")
+            }
+            Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
+            Req::CreatePlaylist { .. } => crate::tr!("transfer-create-playlist"),
+            Req::EditPlaylist { .. } => crate::tr!("dialog-edit-playlist"),
+            Req::SortPlaylist { .. } => crate::tr!("ui-sort"),
+            Req::AddToPlaylist { .. } | Req::PlaylistsWith(_) => crate::tr!("ui-add-playlist"),
+            Req::RemoveFromPlaylist { .. } => crate::tr!("ui-remove-playlist"),
+            Req::MoveInPlaylist { .. } => crate::tr!("backend-move-playlist"),
+            Req::DeletePlaylist(_) => crate::tr!("dialog-delete-playlist"),
+            Req::DeleteUpload { .. } => crate::tr!("dialog-delete-upload"),
+            Req::Credits(_) => crate::tr!("ui-song-info"),
+            Req::Collaboration(_) | Req::SetCollaboration { .. } => crate::tr!("ui-collaborate"),
+            Req::SaveToLibrary { save: true, .. } => crate::tr!("ui-save-library"),
+            Req::SaveToLibrary { save: false, .. } => crate::tr!("ui-remove-library"),
+            Req::SpeedDial { pin: true, .. } => crate::tr!("widget-pin-speed-dial"),
+            Req::SpeedDial { pin: false, .. } => crate::tr!("widget-unpin-speed-dial"),
+            Req::Subscribe { .. } => crate::tr!("ui-subscribe"),
+            Req::SetCookie(_) => crate::tr!("nav-sign-in"),
+            Req::Logout => crate::tr!("settings-sign-out"),
+            Req::Reachable => crate::tr!("settings-network"),
+        }
+    }
+
+    fn quiet(&self) -> bool {
+        matches!(
+            self,
+            Req::Suggest { .. }
+                | Req::Account
+                | Req::Channels
+                | Req::ServerQueue
+                | Req::SongRating { .. }
+                | Req::Art { .. }
+                | Req::Radio { smart: true, .. }
+                | Req::Prefetch { .. }
+                | Req::StageNext { .. }
+                | Req::GaplessStarted { .. }
+                | Req::HomeMore(_)
+                | Req::Lyrics(_)
+                | Req::Segments { .. }
+                | Req::ArtistPicture { .. }
+                | Req::MusicVideo(_)
+                | Req::LyricsExtras { .. }
+                | Req::Comments { .. }
+                | Req::CommentsPage { .. }
+                | Req::CommentAction { .. }
+                | Req::Related { .. }
+                | Req::Reachable
+                | Req::KeptListed { .. }
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum LinkUse {
+    Open,
+    Queue,
+    Preview,
+}
+
+pub enum LinkTo {
+    Page(Target),
+    Song(Track),
+    InList(Target, Vec<Track>, usize),
+}
+
+pub struct Explore {
+    pub new_albums: Vec<Card>,
+    pub charts: Vec<Card>,
+    pub top: Vec<Track>,
+    pub moods: Vec<ytm::MoodGroup>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SearchSection {
+    Songs,
+    Videos,
+}
+
+pub struct SearchResults {
+    pub query: String,
+    pub scope: ytm::Scope,
+    pub tracks: Vec<Track>,
+    pub tracks_more: Option<String>,
+    pub tracks_more_loading: bool,
+    pub videos: Vec<Track>,
+    pub videos_more: Option<String>,
+    pub videos_more_loading: bool,
+    pub albums: Vec<Card>,
+    pub artists: Vec<Card>,
+    pub playlists: Vec<Card>,
+    pub community: Vec<Card>,
+    pub podcasts: Vec<Card>,
+    pub episodes: Vec<Track>,
+}
+
+pub struct Collection {
+    pub id: String,
+    pub is_album: bool,
+    pub save_id: Option<String>,
+    pub mix: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub artists: Vec<model::Link>,
+    pub description: Option<String>,
+    pub thumbs: Vec<Thumb>,
+    pub tracks: Vec<Track>,
+    pub set_ids: Vec<Option<String>>,
+    pub count: Option<u64>,
+    pub owned: bool,
+    pub sorts: Vec<PlaylistSort>,
+}
+
+pub struct PlaylistSort {
+    pub name: String,
+    pub on: bool,
+    pub manual: bool,
+    pub actions: serde_json::Value,
+}
+
+impl Collection {
+    pub fn is_show(&self) -> bool {
+        ytm::list_id(&self.id) != self.id
+    }
+
+    pub fn item_count(&self, count: u64) -> String {
+        if self.is_show() {
+            crate::tr!("status-episodes", count = count)
+        } else {
+            crate::tr!("status-songs", count = count)
+        }
+    }
+
+    pub fn byline(&self) -> String {
+        match self.count {
+            Some(n) if self.subtitle.is_empty() => self.item_count(n),
+            Some(n) => format!("{} • {}", self.subtitle, self.item_count(n)),
+            None => self.subtitle.clone(),
+        }
+    }
+
+    pub fn move_row(&mut self, from: usize, gap: usize) -> Option<(String, Option<String>)> {
+        let n = self.tracks.len();
+        if from >= n || gap > n || self.set_ids.len() != n {
+            return None;
+        }
+        let entry = self.set_ids[from].clone()?;
+        let next = if gap < n {
+            Some(self.set_ids[gap].clone()?)
+        } else {
+            None
+        };
+        let to = if gap > from { gap - 1 } else { gap };
+        let (t, set) = (self.tracks.remove(from), self.set_ids.remove(from));
+        self.tracks.insert(to, t);
+        self.set_ids.insert(to, set);
+        Some((entry, next))
+    }
+
+    pub fn remove_rows(&mut self, rows: &[usize]) {
+        for &i in rows.iter().rev() {
+            if i < self.tracks.len() {
+                self.tracks.remove(i);
+                if i < self.set_ids.len() {
+                    self.set_ids.remove(i);
+                }
+                self.count = self.count.map(|n| n.saturating_sub(1));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistReleaseSource {
+    pub browse_id: String,
+    pub params: String,
+    pub continuation: Option<String>,
+    pub single: bool,
+}
+
+pub type ArtistReleasePage = (Vec<Card>, Option<String>);
+
+pub enum ArtistReleaseLoad {
+    Ready(ArtistReleaseSource),
+    Loading(ArtistReleaseSource),
+    Failed(ArtistReleaseSource),
+    Exhausted,
+}
+
+pub struct ArtistReleaseShelf {
+    pub title: String,
+    pub cards: Vec<Card>,
+    pub load: ArtistReleaseLoad,
+}
+
+impl ArtistReleaseShelf {
+    pub fn start(&mut self) -> Option<ArtistReleaseSource> {
+        let source = match &self.load {
+            ArtistReleaseLoad::Ready(source) | ArtistReleaseLoad::Failed(source) => source.clone(),
+            _ => return None,
+        };
+        self.load = ArtistReleaseLoad::Loading(source.clone());
+        Some(source)
+    }
+
+    pub fn finish(&mut self, page: Option<ArtistReleasePage>, artist: &model::Link) {
+        let ArtistReleaseLoad::Loading(source) = &self.load else {
+            return;
+        };
+        let Some((cards, next)) = page else {
+            self.load = ArtistReleaseLoad::Failed(source.clone());
+            return;
+        };
+        let mut seen: HashSet<String> = self
+            .cards
+            .iter()
+            .filter_map(|c| match &c.target {
+                Target::Album(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.cards.extend(
+            cards
+                .into_iter()
+                .filter(|c| matches!(&c.target, Target::Album(id) if seen.insert(id.clone())))
+                .map(|c| ytm::artist_release_card(c, artist, source.single)),
+        );
+        self.load = match next {
+            Some(next) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
+                continuation: Some(next),
+                ..source.clone()
+            }),
+            None => ArtistReleaseLoad::Exhausted,
+        };
+    }
+}
+
+pub struct ArtistPage {
+    pub id: String,
+    pub name: String,
+    pub banner: Vec<Thumb>,
+    pub subscribers: Option<u64>,
+    pub monthly_audience: Option<u64>,
+    pub subscribed: bool,
+    pub channel_id: Option<String>,
+    pub mix: Option<String>,
+    pub asked: std::time::Instant,
+    pub description: Option<String>,
+    pub top: Vec<Track>,
+    pub top_playlist: Option<String>,
+    pub releases: Vec<ArtistReleaseShelf>,
+    pub videos: Vec<Card>,
+    pub library: Vec<Card>,
+    pub playlists: Vec<Card>,
+    pub similar: Vec<Card>,
+}
+
+pub struct Library {
+    pub playlists: Vec<Card>,
+    pub albums: Vec<Card>,
+    pub podcasts: Vec<Card>,
+    pub artists: Vec<Card>,
+    pub playlists_failed: bool,
+    pub albums_failed: bool,
+    pub artists_failed: bool,
+}
+
+pub struct Channels {
+    pub list: Vec<ytm::Channel>,
+    pub current: Option<String>,
+    pub epoch: u64,
+}
+
+pub enum CoverChange {
+    Set(Vec<u8>),
+    Remove,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistChange {
+    Added,
+    Updated,
+    Sorted,
+    SortFailed,
+    Removed,
+    Deleted,
+    SavedToLibrary,
+    RemovedFromLibrary,
+}
+
+#[derive(Clone)]
+pub struct KeptDownload {
+    pub id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl KeptDownload {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            cancelled: Arc::default(),
+        }
+    }
+
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DownloadRun {
+    pub key: String,
+    pub title: String,
+    pub total: usize,
+    pub done: usize,
+    pub saved: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+    pub failed_ids: Vec<String>,
+    pub cancelled: bool,
+    pub quiet: bool,
+    pub kept_as: Option<String>,
+}
+
+impl DownloadRun {
+    pub fn finished(&self) -> bool {
+        self.done >= self.total
+    }
+}
+
+pub enum Resp {
+    Home(ytm::HomePage),
+    HomeMore(ytm::HomePage),
+    QuickPicksMore {
+        seed: String,
+        tracks: Vec<Track>,
+    },
+    Explore(Explore),
+    Mood(ytm::MoodPage),
+    Search(SearchResults),
+    SearchIn(SearchResults),
+    SearchMore {
+        query: String,
+        scope: ytm::Scope,
+        section: SearchSection,
+        token: String,
+        tracks: Vec<Track>,
+        continuation: Option<String>,
+    },
+    VideoStream {
+        video_id: String,
+        max_height: u32,
+        stream: Option<innertube::VideoStream>,
+    },
+    Canvas {
+        video_id: String,
+        clip: Option<String>,
+    },
+    Suggest {
+        query: String,
+        round: u64,
+        terms: Vec<ytm::Suggestion>,
+        hits: Vec<Card>,
+    },
+    Collection {
+        load: u64,
+        c: Collection,
+        more: bool,
+    },
+    CollectionMore {
+        id: String,
+        load: u64,
+        tracks: Vec<Track>,
+        set_ids: Vec<Option<String>>,
+        more: bool,
+        failed: bool,
+    },
+    Artist(ArtistPage),
+    ArtistReleases {
+        id: String,
+        asked: std::time::Instant,
+        shelf: usize,
+        page: Option<ArtistReleasePage>,
+    },
+    Library(Library),
+    History(Vec<Track>),
+    Uploads(Vec<Track>),
+    UploadDeleted(Vec<Track>),
+    Account {
+        name: Option<String>,
+        photo: Option<String>,
+    },
+    Channels(Channels),
+    SwitchedChannel {
+        page_id: Option<String>,
+        epoch: u64,
+        error: Option<String>,
+    },
+    ServerQueue(ytm::ServerQueue),
+    Uploaded {
+        done: usize,
+        failed: Vec<String>,
+    },
+    Downloaded {
+        title: String,
+        path: PathBuf,
+    },
+    Deleted {
+        id: String,
+        title: String,
+        path: Option<PathBuf>,
+    },
+    KeptDeleted(Vec<String>),
+    Downloads(Vec<DownloadRun>),
+    ConfirmDownload {
+        target: Option<Target>,
+        title: String,
+        tracks: Vec<Track>,
+        count: usize,
+        kept: Option<KeptDownload>,
+    },
+    KeptDownloadChecked(KeptDownload),
+    Lyrics {
+        video_id: String,
+        lyrics: LyricsSet,
+    },
+    UnisonCredit {
+        video_id: String,
+        credits: Vec<(Provider, lyrics::UnisonCredit)>,
+    },
+    Segments {
+        video_id: String,
+        segments: Vec<crate::sponsorblock::Segment>,
+    },
+    ArtistPicture {
+        id: String,
+        pic: Option<crate::discord::Badge>,
+    },
+    LyricsExtras {
+        video_id: String,
+        source: String,
+        target: String,
+        extras: crate::translate::Extras,
+    },
+    Art {
+        key: String,
+        art: Option<Art>,
+    },
+    Radio {
+        seed: String,
+        tracks: Vec<Track>,
+        smart: bool,
+        ask: u64,
+    },
+    RadioFailed {
+        ask: u64,
+    },
+    CommentsPage {
+        token: String,
+        page: Option<serde_json::Value>,
+    },
+    Related {
+        generation: u64,
+        epoch: u64,
+        shelves: Option<Vec<Shelf>>,
+    },
+    Link {
+        link: Link,
+        to: LinkUse,
+        found: Result<LinkTo, String>,
+    },
+    PlayQueue {
+        target: Target,
+        title: String,
+        tracks: Vec<Track>,
+    },
+    Liked {
+        video_id: String,
+        like: bool,
+        other: Option<String>,
+    },
+    Disliked {
+        video_id: String,
+        skip_generation: Option<u64>,
+        ok: bool,
+    },
+    RatingRemoved {
+        video_id: String,
+        was_disliked: bool,
+        ok: bool,
+    },
+    SongRating {
+        video_id: String,
+        round: u64,
+        rating: Option<ytm::SongRating>,
+    },
+    LikeProgress {
+        taken: Vec<String>,
+        done: usize,
+        total: usize,
+        like: bool,
+    },
+    LikedMany {
+        video_ids: Vec<String>,
+        failed: Vec<String>,
+        like: bool,
+        others: Vec<String>,
+    },
+    Subscribed {
+        channel_id: String,
+        on: bool,
+        ok: bool,
+    },
+    PlaylistCreated {
+        id: String,
+        songs: usize,
+    },
+    PlaylistChanged {
+        id: String,
+        change: PlaylistChange,
+    },
+    RemoveFailed {
+        id: String,
+        video_ids: Vec<String>,
+        error: String,
+    },
+    DeleteFailed {
+        error: String,
+    },
+    AddedToPlaylist {
+        id: String,
+        video_ids: Vec<String>,
+        error: Option<String>,
+    },
+    AlreadyInPlaylist {
+        id: String,
+        tracks: Vec<Track>,
+    },
+    PlaylistsWith {
+        video_id: String,
+        ids: Option<HashSet<String>>,
+    },
+    PlaylistMoved {
+        id: String,
+        move_id: u64,
+        ok: bool,
+    },
+    Credits {
+        video_id: String,
+        credits: Option<Vec<ytm::Credit>>,
+    },
+    Collaboration(ytm::Collaboration),
+    PlayError {
+        generation: u64,
+        msg: String,
+        offer_backup_at: Option<Duration>,
+    },
+    PlayingAs {
+        generation: u64,
+        listed: String,
+        song: Option<Track>,
+    },
+    StagedSong {
+        generation: u64,
+        listed: String,
+        song: Track,
+    },
+    MusicVideo {
+        song: String,
+        video: Option<ytm::MusicVideo>,
+    },
+    LoggedIn(bool),
+    SearchForgotten,
+    SpeedDialChanged {
+        pinned: bool,
+    },
+    Error(String),
+    Offline,
+    LoadFailed {
+        load: u64,
+        failed: Box<Resp>,
+    },
+    Reachable(bool),
+}
+
+#[derive(Clone)]
+pub struct Backend {
+    rt: Arc<Runtime>,
+    api: Arc<ytmapi::Api>,
+    tx: Sender<Resp>,
+    audio: AudioHandle,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    data_dir: PathBuf,
+    ytm: Arc<YtmClient<WinHttpTransport>>,
+    stream_client: Arc<yourust_source::InnerTubeStreamClient<WinHttpTransport>>,
+    lyrics: Arc<LyricsService>,
+    sessions: Arc<SessionStore>,
+    cookie_guard: Arc<Mutex<Option<TempCookieFile>>>,
+    track_cache: Arc<Mutex<HashMap<String, Track>>>,
+    video_stream_cache: Arc<Mutex<HashMap<(String, u32), (innertube::VideoStream, Instant)>>>,
+}
+
+struct PlainSourceBridge(Arc<YtmClient<WinHttpTransport>>);
+
+impl LyricsProvider for PlainSourceBridge {
+    fn name(&self) -> &'static str {
+        "YouTube Music"
+    }
+
+    fn is_unofficial(&self) -> bool {
+        false
+    }
+
+    fn fetch(
+        &self,
+        query: &TrackQuery,
+    ) -> Result<Option<LyricsDocument>, yourust_lyrics::LyricsError> {
+        let Some(video_id) = query.track_id.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(Some(text)) = self.0.get_track_lyrics(&TrackId(video_id.to_owned())) else {
+            return Ok(None);
+        };
+        let Some(mut doc) = yourust_lyrics::parse_plain_lyrics(&text, "YouTube Music") else {
+            return Ok(None);
+        };
+        if doc.lines.is_empty() {
+            return Ok(None);
+        }
+        doc.matched_title = Some(query.title.clone());
+        doc.matched_artist = Some(query.artist.clone());
+        doc.duration_secs = query.duration_secs;
+        Ok(Some(doc))
+    }
+}
+
+impl Backend {
+    pub fn new(
+        storage: PathBuf,
+        tx: Sender<Resp>,
+        audio: AudioHandle,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&storage)?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("yourust-net")
+            .enable_all()
+            .build()?;
+
+        let app_paths = if std::env::var_os("YTM_DATA_DIR").is_some() {
+            AppPaths::from_roots(storage.clone(), storage.clone())
+        } else {
+            AppPaths::from_env()
+                .unwrap_or_else(|_| AppPaths::from_roots(storage.clone(), storage.clone()))
+        };
+        let sessions = Arc::new(SessionStore::new(&app_paths.data_dir));
+        let ytm_cache = app_paths.cache_dir.join("ytm");
+        let ytm = Arc::new(YtmClient::new(ytm_cache));
+
+        let mut cookie_guard = None;
+        if let Ok(Some((netscape, _))) = sessions.load_netscape_cookies() {
+            if let Some(auth) = AuthCookies::from_netscape_text(&netscape) {
+                ytm.set_auth_cookies(Some(auth));
+            }
+            if let Ok(guard) = TempCookieFile::create(&app_paths.data_dir, &netscape) {
+                audio.send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
+                cookie_guard = Some(guard);
+            }
+        }
+
+        let lyrics_cache = app_paths.cache_dir.join("lyrics");
+        let plain: Box<dyn LyricsProvider> = Box::new(PlainSourceBridge(ytm.clone()));
+        let lyrics = Arc::new(LyricsService::with_default_providers_and_plain(
+            lyrics_cache,
+            true,
+            Some(plain),
+        ));
+
+        Ok(Self {
+            rt: Arc::new(rt),
+            api: Arc::new(ytmapi::Api::default()),
+            tx,
+            audio,
+            wake,
+            data_dir: storage,
+            ytm,
+            stream_client: Arc::new(yourust_source::InnerTubeStreamClient::new()),
+            lyrics,
+            sessions,
+            cookie_guard: Arc::new(Mutex::new(cookie_guard)),
+            track_cache: Arc::new(Mutex::new(HashMap::new())),
+            video_stream_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn api(&self) -> Arc<ytmapi::Api> {
+        self.api.clone()
+    }
+
+    pub fn http(&self) {}
+
+    pub fn fetch_image(&self, url: &str) -> Result<(Vec<u8>, Option<String>), String> {
+        let transport = WinHttpTransport::default();
+        let resp = transport.get_bytes(url, &[]).map_err(|e| e.to_string())?;
+        if resp.status >= 400 {
+            return Err(format!("HTTP {}", resp.status));
+        }
+        Ok((resp.bytes, None))
+    }
+
+    pub async fn fetch_image_async(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        let this = self.clone();
+        let url = url.to_owned();
+        let (bytes, _) = tokio::task::spawn_blocking(move || this.fetch_image(&url))
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(bytes)
+    }
+
+    pub fn spawn<F: Future<Output = ()> + Send + 'static>(&self, f: F) {
+        self.rt.spawn(f);
+    }
+
+    pub fn wake(&self) {
+        (self.wake)()
+    }
+
+    pub fn check_offline_playlist(
+        &self,
+        _tracks: Vec<Track>,
+        _picked: Option<usize>,
+        _allow_song: bool,
+        _clean: bool,
+    ) -> crossbeam_channel::Receiver<crate::downloads::CheckedPlaylist> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let _ = tx.send(crate::downloads::CheckedPlaylist {
+            queue: None,
+            missing: HashSet::new(),
+        });
+        rx
+    }
+
+    pub fn request(&self, req: Req) {
+        self.send(req, None);
+    }
+
+    pub fn request_load(&self, req: Req, load: u64) {
+        self.send(req, Some(load));
+    }
+
+    pub fn request_now(&self, req: Req) {
+        self.send(req, None);
+    }
+
+    pub fn cancel_downloads(&self, _key: &str) {}
+    pub fn warm_signed_in(&self) {}
+
+    pub fn login_profile(&self) -> PathBuf {
+        self.data_dir.join("webview")
+    }
+
+    pub fn report_error(&self, msg: String) {
+        let _ = self.tx.send(Resp::Error(msg));
+        self.wake();
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    pub fn set_high_quality(&self, _on: bool) {}
+    pub fn set_backup_stream(&self, _on: bool) {}
+    pub fn set_hide_explicit(&self, _on: bool, _restricted: bool) {}
+    pub fn set_locale(&self, locale: crate::locale::Locale) {
+        self.ytm.set_locale(locale.hl, locale.gl);
+    }
+
+    pub fn playlist_cache_scope(&self) -> Option<(String, String)> {
+        self.is_logged_in()
+            .then(|| ("yourust".to_owned(), String::new()))
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        self.ytm.is_authenticated()
+    }
+
+    fn send(&self, req: Req, load: Option<u64>) {
+        let what = req.name();
+        let quiet = req.quiet();
+        let this = self.clone();
+
+        // Fast-path synchronous playback / prefetch dispatch before spawning worker
+        match &req {
+            Req::Play {
+                video_id,
+                generation,
+                at,
+                song,
+                ..
+            } => {
+                let play_id = song
+                    .as_ref()
+                    .map(|t| t.id.as_str())
+                    .unwrap_or(video_id.as_str());
+                let title = song
+                    .as_ref()
+                    .map(|t| t.title.clone())
+                    .or_else(|| {
+                        this.track_cache
+                            .lock()
+                            .unwrap()
+                            .get(play_id)
+                            .map(|t| t.title.clone())
+                    })
+                    .unwrap_or_else(|| play_id.to_owned());
+                this.audio.send(AudioCmd::PlayTrack {
+                    generation: *generation,
+                    video_id: play_id.to_owned(),
+                    title,
+                    at: *at,
+                });
+                return;
+            }
+            Req::Prefetch { video_id, .. } => {
+                this.audio.send(AudioCmd::Prefetch(vec![format!(
+                    "https://music.youtube.com/watch?v={video_id}"
+                )]));
+                return;
+            }
+            Req::StageNext { .. } | Req::GaplessStarted { .. } => return,
+            _ => {}
+        }
+
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || this.handle_sync(req)).await;
+            let resp = match res {
+                Ok(Ok(Some(r))) => Some(r),
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => {
+                    if matches!(e, SourceError::RateLimited) {
+                        api.set_limited(true);
+                    }
+                    let err_resp = if matches!(e, SourceError::Http(ref s) if s.contains("12007") || s.contains("12029")) {
+                        Resp::Offline
+                    } else if quiet {
+                        log::debug!("{what} failed: {e}");
+                        return;
+                    } else {
+                        Resp::Error(format!("{what}: {e}"))
+                    };
+                    Some(match load {
+                        Some(load) => Resp::LoadFailed {
+                            load,
+                            failed: Box::new(err_resp),
+                        },
+                        None => err_resp,
+                    })
+                }
+                Err(e) => (!quiet).then(|| Resp::Error(format!("{what}: {e}"))),
+            };
+            if let Some(r) = resp {
+                let _ = tx.send(r);
+                wake();
+            }
+        });
+    }
+
+    fn cache_tracks(&self, tracks: &[Track]) {
+        let mut cache = self.track_cache.lock().unwrap();
+        if cache.len() > 2000 {
+            cache.clear();
+        }
+        for t in tracks {
+            cache.insert(t.id.clone(), t.clone());
+        }
+    }
+
+    fn handle_sync(&self, req: Req) -> Result<Option<Resp>, SourceError> {
+        match req {
+            Req::Home(params) => {
+                let mut feed = self.ytm.get_home_page(params.as_deref())?;
+                if feed.sections.len() < 4 {
+                    if let Some(tok) = feed.continuation.clone() {
+                        if let Ok(more) = self.ytm.get_home_continuation(&tok) {
+                            feed.sections.extend(more.sections);
+                            feed.continuation = more.continuation;
+                        }
+                    }
+                }
+                let (page, tracks) = map_home_feed(feed);
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::Home(page)))
+            }
+            Req::HomeMore(token) => {
+                let feed = self.ytm.get_home_continuation(&token)?;
+                let (page, tracks) = map_home_feed(feed);
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::HomeMore(page)))
+            }
+            Req::MoreQuickPicks(seed) => Ok(Some(Resp::QuickPicksMore {
+                seed,
+                tracks: Vec::new(),
+            })),
+            Req::Explore(_) => {
+                let feed = self.ytm.get_explore()?;
+                let mut new_albums = Vec::new();
+                let mut charts = Vec::new();
+                let mut top = Vec::new();
+                for sec in feed.sections {
+                    let lower = sec.title.to_ascii_lowercase();
+                    if lower.contains("chart") || lower.contains("bảng xếp hạng") {
+                        charts.extend(sec.playlists.iter().map(map_playlist_card));
+                        charts.extend(sec.albums.iter().map(map_album_card));
+                    } else {
+                        new_albums.extend(sec.albums.iter().map(map_album_card));
+                        new_albums.extend(sec.playlists.iter().map(map_playlist_card));
+                    }
+                    top.extend(sec.tracks.iter().map(map_track));
+                }
+                self.cache_tracks(&top);
+                let moods = self
+                    .ytm
+                    .get_mood_categories()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|g| ytm::MoodGroup {
+                        title: g.title,
+                        moods: g
+                            .moods
+                            .into_iter()
+                            .map(|m| ytm::Mood {
+                                title: m.title,
+                                params: m.params,
+                                color: m.color,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                Ok(Some(Resp::Explore(Explore {
+                    new_albums,
+                    charts,
+                    top,
+                    moods,
+                })))
+            }
+            Req::Mood(params) => {
+                let page = self.ytm.get_mood_playlists(&params)?;
+                let (shelves, tracks) = map_sections_to_shelves(page.sections);
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::Mood(ytm::MoodPage {
+                    params,
+                    title: page.title,
+                    shelves,
+                })))
+            }
+            Req::Search(query) | Req::SearchSignedOut(query) => {
+                let r = self.ytm.search(&query)?;
+                Ok(Some(Resp::Search(self.map_search(
+                    query,
+                    ytm::Scope::Everywhere,
+                    r,
+                ))))
+            }
+            Req::SearchIn { query, scope } => {
+                let src_scope = match scope {
+                    ytm::Scope::Everywhere => SearchScope::Everywhere,
+                    ytm::Scope::Library => SearchScope::Library,
+                    ytm::Scope::Uploads => SearchScope::Uploads,
+                };
+                let r = self.ytm.search_scoped(&query, src_scope)?;
+                Ok(Some(Resp::SearchIn(self.map_search(query, scope, r))))
+            }
+            Req::SearchMore {
+                query,
+                scope,
+                section,
+                token,
+            } => {
+                let page = self.ytm.get_search_continuation(&query, &token)?;
+                let mut tracks: Vec<Track> = page.tracks.iter().map(map_track).collect();
+                if matches!(section, SearchSection::Videos) {
+                    for t in &mut tracks {
+                        t.video = true;
+                        t.music_video = true;
+                    }
+                }
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::SearchMore {
+                    query,
+                    scope,
+                    section,
+                    token,
+                    tracks,
+                    continuation: page.continuation,
+                }))
+            }
+            Req::Suggest { query, round } => {
+                let res = self.ytm.get_search_suggestions(&query)?;
+                let terms = res
+                    .terms
+                    .into_iter()
+                    .map(|t| ytm::Suggestion {
+                        text: t.text,
+                        forget: t.forget_token,
+                    })
+                    .collect();
+                let mut hits = Vec::new();
+                let mut tracks_to_cache = Vec::new();
+                for t in &res.tracks {
+                    let mt = map_track(t);
+                    tracks_to_cache.push(mt.clone());
+                    hits.push(Card {
+                        title: mt.title.clone(),
+                        subtitle: mt.artist_line(),
+                        thumbs: mt.thumbs.clone(),
+                        target: Target::Song(mt),
+                        round: false,
+                        links: Vec::new(),
+                        album: t.album.as_ref().map(|a| a.title.clone()),
+                    });
+                }
+                hits.extend(res.albums.iter().map(map_album_card));
+                hits.extend(res.artists.iter().map(map_artist_card));
+                hits.extend(res.playlists.iter().map(map_playlist_card));
+                self.cache_tracks(&tracks_to_cache);
+                Ok(Some(Resp::Suggest {
+                    query,
+                    round,
+                    terms,
+                    hits,
+                }))
+            }
+            Req::ForgetSearch(token) => {
+                self.ytm.forget_search_suggestion(&token)?;
+                Ok(Some(Resp::SearchForgotten))
+            }
+            Req::Album { id, load } => {
+                let a = self.ytm.get_album(&AlbumId(id))?;
+                let c = self.map_album_detail(a);
+                self.cache_tracks(&c.tracks);
+                Ok(Some(Resp::Collection {
+                    load,
+                    c,
+                    more: false,
+                }))
+            }
+            Req::Artist(id) => {
+                let a = self.ytm.get_artist(&ArtistId(id))?;
+                let page = self.map_artist_detail(a);
+                self.cache_tracks(&page.top);
+                Ok(Some(Resp::Artist(page)))
+            }
+            Req::Playlist { id, load, .. } => {
+                let detail = if id == "LM" || id == ytm::LIBRARY_SONGS {
+                    self.ytm.get_liked_songs()?
+                } else {
+                    self.ytm.get_playlist(&PlaylistId(id))?
+                };
+                let c = map_playlist_detail(detail);
+                self.cache_tracks(&c.tracks);
+                Ok(Some(Resp::Collection {
+                    load,
+                    c,
+                    more: false,
+                }))
+            }
+            Req::Library => {
+                let playlists = self
+                    .ytm
+                    .get_library_playlists()
+                    .map(|v| v.iter().map(map_playlist_card).collect::<Vec<_>>());
+                let albums = self
+                    .ytm
+                    .get_library_albums()
+                    .map(|v| v.iter().map(map_album_card).collect::<Vec<_>>());
+                let artists = self
+                    .ytm
+                    .get_library_artists()
+                    .map(|v| v.iter().map(map_artist_card).collect::<Vec<_>>());
+                Ok(Some(Resp::Library(Library {
+                    playlists: playlists.as_ref().cloned().unwrap_or_default(),
+                    albums: albums.as_ref().cloned().unwrap_or_default(),
+                    podcasts: Vec::new(),
+                    artists: artists.as_ref().cloned().unwrap_or_default(),
+                    playlists_failed: playlists.is_err(),
+                    albums_failed: albums.is_err(),
+                    artists_failed: artists.is_err(),
+                })))
+            }
+            Req::History => {
+                let tracks: Vec<Track> = self.ytm.get_history()?.iter().map(map_track).collect();
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::History(tracks)))
+            }
+            Req::Uploads => {
+                let tracks: Vec<Track> = self
+                    .ytm
+                    .get_uploaded_songs()?
+                    .iter()
+                    .map(map_track)
+                    .collect();
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::Uploads(tracks)))
+            }
+            Req::Account => {
+                if !self.is_logged_in() {
+                    return Ok(Some(Resp::Account {
+                        name: None,
+                        photo: None,
+                    }));
+                }
+                match self.ytm.get_account_info()? {
+                    Some(info) => Ok(Some(Resp::Account {
+                        name: info
+                            .name
+                            .or(info.handle)
+                            .or_else(|| Some("YouRust User".to_owned())),
+                        photo: info.photo_url,
+                    })),
+                    None => Ok(Some(Resp::Account {
+                        name: Some("YouRust User".to_owned()),
+                        photo: None,
+                    })),
+                }
+            }
+            Req::Channels => Ok(Some(Resp::Channels(Channels {
+                list: Vec::new(),
+                current: None,
+                epoch: self.api.epoch(),
+            }))),
+            Req::Radio {
+                seed,
+                song_of,
+                smart,
+                ask,
+                ..
+            } => {
+                let seed_id = song_of.as_ref().map(|t| t.id.as_str()).unwrap_or(&seed);
+                let tracks: Vec<Track> = self
+                    .ytm
+                    .get_radio_queue(&TrackId(seed_id.to_owned()))?
+                    .iter()
+                    .map(map_track)
+                    .collect();
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::Radio {
+                    seed,
+                    tracks,
+                    smart,
+                    ask,
+                }))
+            }
+            Req::MusicVideo(track) => {
+                let dur = track.duration;
+                let artist = track.artists.first().map(|a| a.name.as_str());
+                let res = self.ytm.resolve_counterpart(
+                    &TrackId(track.id.clone()),
+                    Some(&track.title),
+                    artist,
+                    dur,
+                )?;
+                let video = res
+                    .and_then(|cp| cp.video_id)
+                    .filter(|vid| !vid.trim().is_empty() && vid != &track.id)
+                    .map(|vid| ytm::MusicVideo {
+                        video: Track {
+                            id: vid,
+                            title: track.title.clone(),
+                            artists: track.artists.clone(),
+                            album: track.album.clone(),
+                            duration: track.duration,
+                            thumbs: track.thumbs.clone(),
+                            music_video: true,
+                            video: true,
+                            ..Default::default()
+                        },
+                        offset_ms: 0,
+                    });
+                Ok(Some(Resp::MusicVideo {
+                    song: track.id,
+                    video,
+                }))
+            }
+            Req::Like { video_id, like } => {
+                let status = if like {
+                    LikeStatus::Liked
+                } else {
+                    LikeStatus::Indifferent
+                };
+                self.ytm
+                    .set_like_status(&TrackId(video_id.clone()), status)?;
+                Ok(Some(Resp::Liked {
+                    video_id,
+                    like,
+                    other: None,
+                }))
+            }
+            Req::Lyrics(track) => {
+                let query = TrackQuery {
+                    track_id: Some(track.id.clone()),
+                    title: track.title.clone(),
+                    artist: track.artist_line(),
+                    album: track.album.as_ref().map(|a| a.name.clone()),
+                    duration_secs: track.duration,
+                };
+                let mut sources = Vec::new();
+                if let Ok(Some(doc)) = self.lyrics.fetch(&query) {
+                    sources.push(map_lyrics_doc(doc));
+                }
+                Ok(Some(Resp::Lyrics {
+                    video_id: track.id,
+                    lyrics: LyricsSet { sources },
+                }))
+            }
+            Req::Art { key, url } => {
+                let art = match url {
+                    Some(u) => match self.fetch_image(&u) {
+                        Ok((bytes, _)) => crate::art::process(&bytes).ok(),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
+                Ok(Some(Resp::Art { key, art }))
+            }
+            Req::SetCookie(cookie) => {
+                let netscape = if cookie.contains('\t') {
+                    cookie
+                } else {
+                    let parsed = parse_manual_cookies(&cookie)
+                        .map_err(|e| SourceError::InvalidInput(e.to_string()))?;
+                    format_netscape_cookie_file(&parsed)
+                };
+                let auth = AuthCookies::from_netscape_text(&netscape).ok_or_else(|| {
+                    SourceError::InvalidInput("Missing YouTube auth cookies".into())
+                })?;
+                self.sessions
+                    .save_netscape_cookies(&netscape)
+                    .map_err(|e| SourceError::Parse(e.to_string()))?;
+                self.ytm.set_auth_cookies(Some(auth));
+                let paths = AppPaths::from_env().ok();
+                if let Some(p) = paths
+                    && let Ok(guard) = TempCookieFile::create(&p.data_dir, &netscape)
+                {
+                    self.audio
+                        .send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
+                    *self.cookie_guard.lock().unwrap() = Some(guard);
+                }
+                self.api.bump_epoch();
+                Ok(Some(Resp::LoggedIn(true)))
+            }
+            Req::Logout => {
+                let _ = self.sessions.clear_session();
+                self.ytm.set_auth_cookies(None);
+                self.audio.send(AudioCmd::SetCookieFile(None));
+                *self.cookie_guard.lock().unwrap() = None;
+                self.api.bump_epoch();
+                Ok(Some(Resp::LoggedIn(false)))
+            }
+            Req::Reachable => Ok(Some(Resp::Reachable(true))),
+            // Unimplemented backend features return quiet/clean empty responses so UI never spins forever
+            Req::ArtistReleases {
+                id,
+                asked,
+                shelf,
+                source,
+            } => match self.ytm.get_artist_releases(
+                &source.browse_id,
+                &source.params,
+                source.continuation.as_deref(),
+            ) {
+                Ok(rel) => {
+                    let cards: Vec<Card> = rel.albums.iter().map(map_album_card).collect();
+                    Ok(Some(Resp::ArtistReleases {
+                        id,
+                        asked,
+                        shelf,
+                        page: Some((cards, rel.continuation)),
+                    }))
+                }
+                Err(e) => {
+                    if matches!(e, SourceError::RateLimited) {
+                        self.api.set_limited(true);
+                    }
+                    log::debug!("artist releases failed: {e}");
+                    Ok(Some(Resp::ArtistReleases {
+                        id,
+                        asked,
+                        shelf,
+                        page: None,
+                    }))
+                }
+            },
+            Req::SongRating { video_id, round } => {
+                let rating = self
+                    .ytm
+                    .get_track_rating(&TrackId(video_id.clone()))
+                    .ok()
+                    .flatten()
+                    .map(|r| match r {
+                        TrackRating::Like => ytm::SongRating::Like,
+                        TrackRating::Dislike => ytm::SongRating::Dislike,
+                        TrackRating::Indifferent => ytm::SongRating::Indifferent,
+                    });
+                Ok(Some(Resp::SongRating {
+                    video_id,
+                    round,
+                    rating,
+                }))
+            }
+            Req::Dislike {
+                video_id,
+                skip_generation,
+            } => {
+                let ok = self
+                    .ytm
+                    .set_track_rating(&TrackId(video_id.clone()), TrackRating::Dislike)
+                    .is_ok();
+                Ok(Some(Resp::Disliked {
+                    video_id,
+                    skip_generation,
+                    ok,
+                }))
+            }
+            Req::RemoveRating {
+                video_id,
+                was_disliked,
+            } => {
+                let ok = self
+                    .ytm
+                    .set_track_rating(&TrackId(video_id.clone()), TrackRating::Indifferent)
+                    .is_ok();
+                Ok(Some(Resp::RatingRemoved {
+                    video_id,
+                    was_disliked,
+                    ok,
+                }))
+            }
+            Req::LikeMany {
+                video_ids, like, ..
+            } => {
+                let status = if like {
+                    LikeStatus::Liked
+                } else {
+                    LikeStatus::Indifferent
+                };
+                let mut succeeded = Vec::new();
+                let mut failed = Vec::new();
+                for vid in &video_ids {
+                    if self
+                        .ytm
+                        .set_like_status(&TrackId(vid.clone()), status)
+                        .is_ok()
+                    {
+                        succeeded.push(vid.clone());
+                    } else {
+                        failed.push(vid.clone());
+                    }
+                }
+                Ok(Some(Resp::LikedMany {
+                    video_ids: succeeded,
+                    failed,
+                    like,
+                    others: Vec::new(),
+                }))
+            }
+            Req::SaveToLibrary { target, save } => {
+                let change = if save {
+                    PlaylistChange::SavedToLibrary
+                } else {
+                    PlaylistChange::RemovedFromLibrary
+                };
+                match target {
+                    Target::Playlist(id) => {
+                        self.ytm.save_playlist_to_library(&id, save)?;
+                        Ok(Some(Resp::PlaylistChanged { id, change }))
+                    }
+                    Target::Album(id) => {
+                        let olak = if let Some(cached_id) = ytm::album_playlist_id(&id) {
+                            cached_id
+                        } else {
+                            let alb = self.ytm.get_album(&AlbumId(id.clone()))?;
+                            alb.audio_playlist_id.ok_or_else(|| {
+                                SourceError::Parse(
+                                    "album has no audio playlist id for saving".to_string(),
+                                )
+                            })?
+                        };
+                        ytm::remember_album_playlist(&id, &olak);
+                        self.ytm.save_playlist_to_library(&olak, save)?;
+                        Ok(Some(Resp::PlaylistChanged { id, change }))
+                    }
+                    Target::Song(track) => {
+                        let status = if save {
+                            LikeStatus::Liked
+                        } else {
+                            LikeStatus::Indifferent
+                        };
+                        self.ytm
+                            .set_like_status(&TrackId(track.id.clone()), status)?;
+                        Ok(Some(Resp::PlaylistChanged {
+                            id: track.id,
+                            change,
+                        }))
+                    }
+                    Target::Artist(id) => {
+                        let ok = self.ytm.set_subscription(&id, save).is_ok();
+                        Ok(Some(Resp::Subscribed {
+                            channel_id: id,
+                            on: save,
+                            ok,
+                        }))
+                    }
+                }
+            }
+            Req::Subscribe { channel_id, on } => {
+                let ok = self.ytm.set_subscription(&channel_id, on).is_ok();
+                Ok(Some(Resp::Subscribed { channel_id, on, ok }))
+            }
+            Req::CreatePlaylist { title, video_ids } => {
+                let songs = video_ids.len();
+                let pid = self.ytm.create_playlist(&title, &video_ids)?;
+                Ok(Some(Resp::PlaylistCreated { id: pid.0, songs }))
+            }
+            Req::EditPlaylist {
+                id,
+                title,
+                description,
+                privacy,
+                ..
+            } => {
+                self.ytm.edit_playlist(
+                    &PlaylistId(id.clone()),
+                    &title,
+                    &description,
+                    privacy.as_deref(),
+                )?;
+                Ok(Some(Resp::PlaylistChanged {
+                    id,
+                    change: PlaylistChange::Updated,
+                }))
+            }
+            Req::DeletePlaylist(id) => match self.ytm.delete_playlist(&PlaylistId(id.clone())) {
+                Ok(()) => Ok(Some(Resp::PlaylistChanged {
+                    id,
+                    change: PlaylistChange::Deleted,
+                })),
+                Err(e) => Ok(Some(Resp::DeleteFailed {
+                    error: e.to_string(),
+                })),
+            },
+            Req::AddToPlaylist {
+                playlist_id,
+                tracks,
+                duplicates,
+            } => {
+                let video_ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+                let check_dupes =
+                    matches!(duplicates, ytm::Duplicates::Skip | ytm::Duplicates::Ask);
+                match self.ytm.add_playlist_items(
+                    &PlaylistId(playlist_id.clone()),
+                    &video_ids,
+                    check_dupes,
+                ) {
+                    Ok(()) => Ok(Some(Resp::AddedToPlaylist {
+                        id: playlist_id,
+                        video_ids,
+                        error: None,
+                    })),
+                    Err(e) => Ok(Some(Resp::AddedToPlaylist {
+                        id: playlist_id,
+                        video_ids,
+                        error: Some(e.to_string()),
+                    })),
+                }
+            }
+            Req::RemoveFromPlaylist { playlist_id, items } => {
+                let video_ids: Vec<String> = items.iter().map(|(v, _)| v.clone()).collect();
+                match self
+                    .ytm
+                    .remove_playlist_items(&PlaylistId(playlist_id.clone()), &items)
+                {
+                    Ok(()) => Ok(Some(Resp::PlaylistChanged {
+                        id: playlist_id,
+                        change: PlaylistChange::Removed,
+                    })),
+                    Err(e) => Ok(Some(Resp::RemoveFailed {
+                        id: playlist_id,
+                        video_ids,
+                        error: e.to_string(),
+                    })),
+                }
+            }
+            Req::MoveInPlaylist {
+                playlist_id,
+                move_id,
+                set_id,
+                before,
+            } => {
+                let ok = self
+                    .ytm
+                    .move_playlist_item(
+                        &PlaylistId(playlist_id.clone()),
+                        &set_id,
+                        before.as_deref(),
+                    )
+                    .is_ok();
+                Ok(Some(Resp::PlaylistMoved {
+                    id: playlist_id,
+                    move_id,
+                    ok,
+                }))
+            }
+            Req::Related {
+                video_id,
+                generation,
+                epoch,
+            } => match self.ytm.get_related(&TrackId(video_id)) {
+                Ok(sections) => {
+                    let (shelves, tracks) = map_sections_to_shelves(sections);
+                    self.cache_tracks(&tracks);
+                    Ok(Some(Resp::Related {
+                        generation,
+                        epoch,
+                        shelves: Some(shelves),
+                    }))
+                }
+                Err(e) => {
+                    if matches!(e, SourceError::RateLimited) {
+                        self.api.set_limited(true);
+                    }
+                    log::debug!("related failed: {e}");
+                    Ok(Some(Resp::Related {
+                        generation,
+                        epoch,
+                        shelves: None,
+                    }))
+                }
+            },
+            Req::Segments { video_id } => {
+                let segments = crate::sponsorblock::fetch(&video_id);
+                Ok(Some(Resp::Segments { video_id, segments }))
+            }
+            Req::ArtistPicture { id, .. } => Ok(Some(Resp::ArtistPicture { id, pic: None })),
+            Req::Canvas(track) => Ok(Some(Resp::Canvas {
+                video_id: track.id,
+                clip: None,
+            })),
+            Req::VideoStream {
+                video_id,
+                max_height,
+            } => {
+                let cap_h = if max_height == 0 {
+                    720
+                } else {
+                    max_height.clamp(144, 1080)
+                };
+                {
+                    let now = Instant::now();
+                    let mut cache = self.video_stream_cache.lock().unwrap();
+                    cache.retain(|_, (_, exp)| *exp > now);
+                    if let Some((cached, _)) = cache.get(&(video_id.clone(), cap_h)) {
+                        return Ok(Some(Resp::VideoStream {
+                            video_id,
+                            max_height,
+                            stream: Some(cached.clone()),
+                        }));
+                    }
+                }
+
+                let yt_dlp_path = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
+                    .filter(|p| p.exists());
+                let cookie_file = self
+                    .cookie_guard
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| c.path().to_path_buf()));
+                let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+
+                let resolved = self
+                    .stream_client
+                    .resolve_stream(&video_id, yourust_source::StreamMediaKind::Video);
+                let (stream, expires_at) = match resolved {
+                    Ok(direct) => {
+                        let now = Instant::now();
+                        let mut ttl =
+                            yourust_player::parse_stream_ttl(&direct.stream_url, now_unix);
+                        if let Some(exp_in) = direct.expires_in_secs {
+                            let clamped = exp_in.saturating_sub(300).clamp(60, 7200);
+                            ttl = ttl.min(Duration::from_secs(clamped));
+                        }
+                        let ready_at =
+                            yourust_player::stream_activation_delay(&direct.stream_url, None)
+                                .map(|d| now + d);
+                        (
+                            innertube::VideoStream {
+                                url: direct.stream_url,
+                                width: 0,
+                                height: max_height,
+                                init_end: 0,
+                                index: (0, 0),
+                                user_agent: Some(direct.user_agent),
+                                yt_dlp_path,
+                                cookie_file,
+                                ready_at,
+                                fallback_url: Some(watch_url),
+                            },
+                            Some(now + ttl),
+                        )
+                    }
+                    Err(_) => match yourust_player::resolve_video_only_via_yt_dlp(
+                        &video_id,
+                        cap_h,
+                        yt_dlp_path.as_deref(),
+                        "node",
+                        Some(&self.data_dir.join("ytdlp-cache")),
+                        cookie_file.as_deref(),
+                    ) {
+                        Ok(yt) => (
+                            innertube::VideoStream {
+                                url: yt.stream_url,
+                                width: 0,
+                                height: max_height,
+                                init_end: 0,
+                                index: (0, 0),
+                                user_agent: yt.user_agent,
+                                yt_dlp_path,
+                                cookie_file,
+                                ready_at: yt.ready_at,
+                                fallback_url: Some(watch_url),
+                            },
+                            Some(yt.expires_at),
+                        ),
+                        Err(_) => (
+                            innertube::VideoStream {
+                                url: watch_url,
+                                width: 0,
+                                height: max_height,
+                                init_end: 0,
+                                index: (0, 0),
+                                user_agent: None,
+                                yt_dlp_path,
+                                cookie_file,
+                                ready_at: None,
+                                fallback_url: None,
+                            },
+                            None,
+                        ),
+                    },
+                };
+
+                if let Some(exp) = expires_at {
+                    let now = Instant::now();
+                    if exp > now {
+                        let mut cache = self.video_stream_cache.lock().unwrap();
+                        cache.retain(|_, (_, e)| *e > now);
+                        if cache.len() >= 16 {
+                            if let Some(oldest_k) = cache
+                                .iter()
+                                .min_by_key(|(_, (_, e))| *e)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.remove(&oldest_k);
+                            }
+                        }
+                        cache.insert((video_id.clone(), cap_h), (stream.clone(), exp));
+                    }
+                }
+
+                Ok(Some(Resp::VideoStream {
+                    video_id,
+                    max_height,
+                    stream: Some(stream),
+                }))
+            }
+            Req::Credits(t) => Ok(Some(Resp::Credits {
+                video_id: t.id,
+                credits: Some(Vec::new()),
+            })),
+            Req::PlaylistsWith(video_id) => Ok(Some(Resp::PlaylistsWith {
+                video_id,
+                ids: Some(HashSet::new()),
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    fn map_search(
+        &self,
+        query: String,
+        scope: ytm::Scope,
+        r: SourceSearchResults,
+    ) -> SearchResults {
+        let tracks: Vec<Track> = r.tracks.iter().map(map_track).collect();
+        let videos: Vec<Track> = r
+            .videos
+            .iter()
+            .map(|t| {
+                let mut mt = map_track(t);
+                mt.video = true;
+                mt.music_video = true;
+                mt
+            })
+            .collect();
+        self.cache_tracks(&tracks);
+        self.cache_tracks(&videos);
+        SearchResults {
+            query,
+            scope,
+            tracks,
+            tracks_more: r.tracks_continuation,
+            tracks_more_loading: false,
+            videos,
+            videos_more: r.videos_continuation,
+            videos_more_loading: false,
+            albums: r.albums.iter().map(map_album_card).collect(),
+            artists: r.artists.iter().map(map_artist_card).collect(),
+            playlists: r.playlists.iter().map(map_playlist_card).collect(),
+            community: Vec::new(),
+            podcasts: Vec::new(),
+            episodes: Vec::new(),
+        }
+    }
+
+    fn map_album_detail(&self, a: AlbumDetail) -> Collection {
+        if let Some(ref pid) = a.audio_playlist_id {
+            ytm::remember_album_playlist(&a.id.0, pid);
+        }
+        let artists = a
+            .artists
+            .iter()
+            .map(|name| model::Link {
+                name: name.clone(),
+                id: None,
+            })
+            .collect();
+        let subtitle = match a.year {
+            Some(ref y) if !a.artists.is_empty() => format!("{} • {}", a.artists.join(", "), y),
+            Some(ref y) => y.clone(),
+            None => a.artists.join(", "),
+        };
+        let tracks: Vec<Track> = a.tracks.iter().map(map_track).collect();
+        let n = tracks.len();
+        Collection {
+            id: a.id.0,
+            is_album: true,
+            save_id: a.audio_playlist_id,
+            mix: None,
+            title: a.title,
+            subtitle,
+            artists,
+            description: None,
+            thumbs: a.thumbnails.iter().map(map_thumb).collect(),
+            tracks,
+            set_ids: vec![None; n],
+            count: Some(n as u64),
+            owned: false,
+            sorts: Vec::new(),
+        }
+    }
+
+    fn map_artist_detail(&self, a: ArtistDetail) -> ArtistPage {
+        let subscribers = a.subscribers.as_deref().and_then(parse_approx_count);
+        let top: Vec<Track> = a.top_tracks.iter().map(map_track).collect();
+        let mut releases = Vec::new();
+        let album_cards: Vec<Card> = a.albums.iter().map(map_album_card).collect();
+        let extras = *a.extras;
+        if !album_cards.is_empty() {
+            let load = match extras.albums_browse {
+                Some(b) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
+                    browse_id: b.browse_id,
+                    params: b.params,
+                    continuation: None,
+                    single: false,
+                }),
+                None => ArtistReleaseLoad::Exhausted,
+            };
+            releases.push(ArtistReleaseShelf {
+                title: crate::tr!("nav-albums").to_owned(),
+                cards: album_cards,
+                load,
+            });
+        }
+        let single_cards: Vec<Card> = extras.singles.iter().map(map_album_card).collect();
+        if !single_cards.is_empty() {
+            let load = match extras.singles_browse {
+                Some(b) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
+                    browse_id: b.browse_id,
+                    params: b.params,
+                    continuation: None,
+                    single: true,
+                }),
+                None => ArtistReleaseLoad::Exhausted,
+            };
+            releases.push(ArtistReleaseShelf {
+                title: "Singles & EPs".to_owned(),
+                cards: single_cards,
+                load,
+            });
+        }
+        let playlists: Vec<Card> = extras.playlists.iter().map(map_playlist_card).collect();
+        let similar: Vec<Card> = extras.similar_artists.iter().map(map_artist_card).collect();
+        ArtistPage {
+            id: a.id.0.clone(),
+            name: a.name,
+            banner: a.thumbnails.iter().map(map_thumb).collect(),
+            subscribers,
+            monthly_audience: None,
+            subscribed: extras.subscribed,
+            channel_id: extras.channel_id.or(Some(a.id.0)),
+            mix: None,
+            asked: std::time::Instant::now(),
+            description: a.description,
+            top,
+            top_playlist: None,
+            releases,
+            videos: Vec::new(),
+            library: Vec::new(),
+            playlists,
+            similar,
+        }
+    }
+}
+
+pub fn compact(n: u64) -> String {
+    if n < 1_000 {
+        return n.to_string();
+    }
+    let units = [(1e3, "K"), (1e6, "M"), (1e9, "B")];
+    let mut at = match n {
+        1_000..1_000_000 => 0,
+        1_000_000..1_000_000_000 => 1,
+        _ => 2,
+    };
+    let rounded = |at: usize| {
+        let v = n as f64 / units[at].0;
+        if v >= 99.95 {
+            format!("{v:.0}")
+        } else {
+            format!("{v:.1}")
+        }
+    };
+    let mut s = rounded(at);
+    if at + 1 < units.len() && s.parse::<f64>().is_ok_and(|v| v >= 1000.0) {
+        at += 1;
+        s = rounded(at);
+    }
+    format!("{}{}", s.strip_suffix(".0").unwrap_or(&s), units[at].1)
+}
+
+pub fn art_url(t: &Track) -> Option<String> {
+    model::pick(&t.thumbs, 120).map(|u| model::sized(u, 544))
+}
+
+fn map_thumb(t: &Thumbnail) -> Thumb {
+    Thumb {
+        url: t.url.clone(),
+        width: t.width.unwrap_or(544),
+        height: t.height.unwrap_or(544),
+    }
+}
+
+fn map_track(t: &TrackSummary) -> Track {
+    let artists = if t.artist_refs.is_empty() {
+        t.artists
+            .iter()
+            .map(|name| model::Link {
+                name: name.clone(),
+                id: None,
+            })
+            .collect()
+    } else {
+        t.artist_refs
+            .iter()
+            .map(|ar| model::Link {
+                name: ar.name.clone(),
+                id: ar.id.as_ref().map(|i| i.0.clone()),
+            })
+            .collect()
+    };
+    let album = t.album.as_ref().map(|a| model::Link {
+        name: a.title.clone(),
+        id: a.id.as_ref().map(|i| i.0.clone()),
+    });
+    Track {
+        id: t.id.0.clone(),
+        title: t.title.clone(),
+        artists,
+        album,
+        duration: t.duration_secs,
+        thumbs: t.thumbnails.iter().map(map_thumb).collect(),
+        ..Default::default()
+    }
+}
+
+fn map_album_card(a: &AlbumSummary) -> Card {
+    let subtitle = match a.year {
+        Some(ref y) if !a.artists.is_empty() => format!("{} • {}", a.artists.join(", "), y),
+        Some(ref y) => y.clone(),
+        None => a.artists.join(", "),
+    };
+    Card {
+        title: a.title.clone(),
+        subtitle,
+        thumbs: a.thumbnails.iter().map(map_thumb).collect(),
+        target: Target::Album(a.id.0.clone()),
+        round: false,
+        links: Vec::new(),
+        album: None,
+    }
+}
+
+fn map_playlist_card(p: &PlaylistSummary) -> Card {
+    Card {
+        title: p.title.clone(),
+        subtitle: p.subtitle.clone().unwrap_or_default(),
+        thumbs: p.thumbnails.iter().map(map_thumb).collect(),
+        target: Target::Playlist(p.id.0.clone()),
+        round: false,
+        links: Vec::new(),
+        album: None,
+    }
+}
+
+fn map_artist_card(a: &ArtistSummary) -> Card {
+    Card {
+        title: a.name.clone(),
+        subtitle: a.subscribers.clone().unwrap_or_default(),
+        thumbs: a.thumbnails.iter().map(map_thumb).collect(),
+        target: Target::Artist(a.id.0.clone()),
+        round: true,
+        links: Vec::new(),
+        album: None,
+    }
+}
+
+fn map_playlist_detail(p: PlaylistDetail) -> Collection {
+    let tracks: Vec<Track> = p.tracks.iter().map(map_track).collect();
+    let n = tracks.len();
+    let mut set_ids = p.set_video_ids;
+    if set_ids.len() != n {
+        set_ids.resize(n, None);
+    }
+    Collection {
+        id: p.id.0,
+        is_album: false,
+        save_id: None,
+        mix: None,
+        title: p.title,
+        subtitle: p.subtitle.unwrap_or_default(),
+        artists: Vec::new(),
+        description: None,
+        thumbs: p.thumbnails.iter().map(map_thumb).collect(),
+        tracks,
+        set_ids,
+        count: Some(n as u64),
+        owned: p.owned,
+        sorts: Vec::new(),
+    }
+}
+
+fn map_sections_to_shelves(sections: Vec<HomeSection>) -> (Vec<Shelf>, Vec<Track>) {
+    let mut shelves = Vec::new();
+    let mut cached = Vec::new();
+    for sec in sections {
+        let own =
+            sec.strap_thumb.is_some() && sec.strapline.as_deref().is_some_and(|s| !s.is_empty());
+        if !sec.tracks.is_empty()
+            && sec.albums.is_empty()
+            && sec.playlists.is_empty()
+            && sec.artists.is_empty()
+        {
+            let tracks: Vec<Track> = sec.tracks.iter().map(map_track).collect();
+            cached.extend(tracks.iter().cloned());
+            shelves.push(Shelf {
+                title: sec.title,
+                strapline: sec.strapline,
+                strap_thumb: sec.strap_thumb,
+                own,
+                speed_dial: false,
+                kind: ShelfKind::Songs { tracks, rows: 4 },
+            });
+        } else {
+            let mut cards: Vec<Card> = Vec::new();
+            for t in &sec.tracks {
+                let mt = map_track(t);
+                cached.push(mt.clone());
+                cards.push(Card {
+                    title: mt.title.clone(),
+                    subtitle: mt.artist_line(),
+                    thumbs: mt.thumbs.clone(),
+                    target: Target::Song(mt),
+                    round: false,
+                    links: Vec::new(),
+                    album: t.album.as_ref().map(|a| a.title.clone()),
+                });
+            }
+            cards.extend(sec.albums.iter().map(map_album_card));
+            cards.extend(sec.playlists.iter().map(map_playlist_card));
+            cards.extend(sec.artists.iter().map(map_artist_card));
+            if !cards.is_empty() {
+                shelves.push(Shelf {
+                    title: sec.title,
+                    strapline: sec.strapline,
+                    strap_thumb: sec.strap_thumb,
+                    own,
+                    speed_dial: false,
+                    kind: ShelfKind::Cards(cards),
+                });
+            }
+        }
+    }
+    (shelves, cached)
+}
+
+fn map_home_feed(feed: HomeFeed) -> (ytm::HomePage, Vec<Track>) {
+    let chips = feed
+        .chips
+        .into_iter()
+        .map(|c| model::Chip {
+            title: c.title,
+            params: c.params,
+            selected: c.selected,
+        })
+        .collect();
+    let (shelves, cached) = map_sections_to_shelves(feed.sections);
+    (
+        ytm::HomePage {
+            chips,
+            shelves,
+            continuation: feed.continuation,
+        },
+        cached,
+    )
+}
+
+const INSTRUMENTAL_GAP_MS: i32 = 5_000;
+
+fn map_lyrics_doc(doc: LyricsDocument) -> Lyrics {
+    let provider = match (doc.provider.to_ascii_lowercase().as_str(), doc.format) {
+        (p, LyricFormat::WordSynced) if p.contains("better") => Provider::BLyricsRich,
+        (p, _) if p.contains("better") => Provider::BLyricsSynced,
+        (p, LyricFormat::WordSynced) if p.contains("unison") => Provider::UnisonRich,
+        (p, LyricFormat::LineSynced) if p.contains("unison") => Provider::UnisonSynced,
+        (p, _) if p.contains("unison") => Provider::UnisonPlain,
+        (p, LyricFormat::WordSynced) if p.contains("bini") => Provider::BinimumRich,
+        (p, _) if p.contains("bini") => Provider::BinimumSynced,
+        (p, LyricFormat::LineSynced) if p.contains("lrclib") => Provider::LrclibSynced,
+        (p, _) if p.contains("lrclib") => Provider::LrclibPlain,
+        (p, _) if p.contains("qq") => Provider::PortatoRich,
+        (p, _) if p.contains("kugou") => Provider::LegatoSynced,
+        (p, LyricFormat::WordSynced) if p.contains("netease") => Provider::NeteaseWord,
+        (p, LyricFormat::LineSynced) if p.contains("netease") => Provider::NeteaseSynced,
+        (p, _) if p.contains("netease") => Provider::NeteasePlain,
+        _ => Provider::YoutubePlain,
+    };
+    let sync = match doc.format {
+        LyricFormat::Plain => LyricSync::None,
+        LyricFormat::LineSynced => LyricSync::Line,
+        LyricFormat::WordSynced => LyricSync::Word,
+    };
+    let mut lines: Vec<Line> = doc
+        .lines
+        .into_iter()
+        .map(|l| {
+            let start = i32::try_from(l.start_ms).unwrap_or(i32::MAX);
+            let raw_end = l.end_ms.filter(|&e| e > l.start_ms).or_else(|| {
+                l.words
+                    .iter()
+                    .map(|w| w.end_ms)
+                    .max()
+                    .filter(|&e| e > l.start_ms)
+            });
+            let dur = raw_end
+                .map(|e| i32::try_from(e.saturating_sub(l.start_ms)).unwrap_or(i32::MAX))
+                .unwrap_or(0);
+            let parts = l
+                .words
+                .iter()
+                .map(|w| Part {
+                    start: i32::try_from(w.start_ms).unwrap_or(i32::MAX),
+                    dur: i32::try_from(w.end_ms.saturating_sub(w.start_ms)).unwrap_or(i32::MAX),
+                    text: w.text.clone(),
+                    bg: false,
+                })
+                .collect();
+            let translations = l
+                .translation
+                .map(|t| vec![("vi".to_owned(), t)])
+                .unwrap_or_default();
+            Line {
+                start,
+                dur,
+                text: l.text,
+                parts,
+                agent: None,
+                instrumental: false,
+                translations,
+                romanization: l.roman,
+                timed_roman: Vec::new(),
+            }
+        })
+        .collect();
+    if sync != LyricSync::None {
+        lines = insert_instrumental_breaks(lines);
+    }
+    Lyrics {
+        lines,
+        sync,
+        provider,
+        language: doc.language,
+        songwriters: Vec::new(),
+        unison: None,
+    }
+}
+
+fn insert_instrumental_breaks(lines: Vec<Line>) -> Vec<Line> {
+    enum PrevEnd {
+        BeforeFirst,
+        Known(i32),
+        Unknown,
+    }
+
+    let mut out = Vec::with_capacity(lines.len() + 2);
+    let mut prev_end = PrevEnd::BeforeFirst;
+
+    for line in lines {
+        if line.text.trim().is_empty() && line.parts.is_empty() {
+            if matches!(prev_end, PrevEnd::Unknown) {
+                prev_end = PrevEnd::Known(line.start);
+            }
+            continue;
+        }
+
+        match prev_end {
+            PrevEnd::BeforeFirst if line.start > INSTRUMENTAL_GAP_MS => {
+                out.push(Line {
+                    start: 0,
+                    dur: line.start,
+                    instrumental: true,
+                    ..Line::default()
+                });
+            }
+            PrevEnd::Known(end) if line.start.saturating_sub(end) > INSTRUMENTAL_GAP_MS => {
+                out.push(Line {
+                    start: end,
+                    dur: line.start - end,
+                    instrumental: true,
+                    ..Line::default()
+                });
+            }
+            _ => {}
+        }
+
+        let part_end = line
+            .parts
+            .iter()
+            .map(|p| p.start.saturating_add(p.dur.max(0)))
+            .max()
+            .filter(|&end| end > line.start);
+        prev_end = if line.dur > 0 {
+            PrevEnd::Known(line.end())
+        } else if let Some(end) = part_end {
+            PrevEnd::Known(end)
+        } else {
+            PrevEnd::Unknown
+        };
+
+        out.push(line);
+    }
+
+    out
+}
+
+fn parse_approx_count(s: &str) -> Option<u64> {
+    let trimmed = s.split_whitespace().next().unwrap_or(s).trim();
+    if let Some(m) = trimmed
+        .strip_suffix('M')
+        .or_else(|| trimmed.strip_suffix('m'))
+    {
+        m.parse::<f64>().ok().map(|v| (v * 1_000_000.0) as u64)
+    } else if let Some(k) = trimmed
+        .strip_suffix('K')
+        .or_else(|| trimmed.strip_suffix('k'))
+    {
+        k.parse::<f64>().ok().map(|v| (v * 1_000.0) as u64)
+    } else {
+        trimmed.replace(',', "").parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_lyrics_doc;
+    use yourust_lyrics::{LyricFormat, LyricLine, LyricsDocument};
+
+    fn make_doc(format: LyricFormat, lines: Vec<LyricLine>) -> LyricsDocument {
+        LyricsDocument {
+            provider: "betterlyrics".to_owned(),
+            format,
+            lines,
+            offset_ms: 0,
+            matched_title: None,
+            matched_artist: None,
+            duration_secs: None,
+            language: None,
+            attribution: None,
+        }
+    }
+
+    fn sung_line(start_ms: u64, end_ms: Option<u64>, text: &str) -> LyricLine {
+        LyricLine {
+            start_ms,
+            end_ms,
+            text: text.to_owned(),
+            words: Vec::new(),
+            roman: None,
+            translation: None,
+        }
+    }
+
+    #[test]
+    fn map_lyrics_doc_inserts_intro_instrumental_when_first_line_after_5s() {
+        let doc = make_doc(
+            LyricFormat::LineSynced,
+            vec![sung_line(12_000, Some(16_000), "First sung line")],
+        );
+        let mapped = map_lyrics_doc(doc);
+        assert_eq!(mapped.lines.len(), 2);
+        assert!(mapped.lines[0].instrumental);
+        assert_eq!(mapped.lines[0].start, 0);
+        assert_eq!(mapped.lines[0].dur, 12_000);
+        assert!(!mapped.lines[1].instrumental);
+        assert_eq!(mapped.lines[1].text, "First sung line");
+    }
+
+    #[test]
+    fn map_lyrics_doc_skips_intro_instrumental_when_first_line_within_5s() {
+        let doc = make_doc(
+            LyricFormat::LineSynced,
+            vec![sung_line(3_500, Some(7_000), "Early line")],
+        );
+        let mapped = map_lyrics_doc(doc);
+        assert_eq!(mapped.lines.len(), 1);
+        assert!(!mapped.lines[0].instrumental);
+    }
+
+    #[test]
+    fn map_lyrics_doc_inserts_interlude_only_for_gaps_over_5s() {
+        let doc = make_doc(
+            LyricFormat::WordSynced,
+            vec![
+                sung_line(0, Some(10_000), "Line 1"),
+                sung_line(14_000, Some(20_000), "Line 2"),
+                sung_line(32_000, Some(38_000), "Line 3"),
+            ],
+        );
+        let mapped = map_lyrics_doc(doc);
+        assert_eq!(mapped.lines.len(), 4);
+        assert_eq!(mapped.lines[0].text, "Line 1");
+        assert_eq!(mapped.lines[1].text, "Line 2");
+        assert!(mapped.lines[2].instrumental);
+        assert_eq!(mapped.lines[2].start, 20_000);
+        assert_eq!(mapped.lines[2].dur, 12_000);
+        assert_eq!(mapped.lines[3].text, "Line 3");
+    }
+
+    #[test]
+    fn map_lyrics_doc_uses_empty_timestamp_line_to_close_unbounded_line() {
+        let with_marker = map_lyrics_doc(make_doc(
+            LyricFormat::LineSynced,
+            vec![
+                sung_line(10_000, None, "Line 1"),
+                sung_line(15_000, None, "   "),
+                sung_line(25_000, None, "Line 2"),
+            ],
+        ));
+        assert_eq!(with_marker.lines.len(), 4);
+        assert!(with_marker.lines[0].instrumental);
+        assert_eq!(with_marker.lines[0].start, 0);
+        assert_eq!(with_marker.lines[0].dur, 10_000);
+        assert_eq!(with_marker.lines[1].text, "Line 1");
+        assert!(with_marker.lines[2].instrumental);
+        assert_eq!(with_marker.lines[2].start, 15_000);
+        assert_eq!(with_marker.lines[2].dur, 10_000);
+        assert_eq!(with_marker.lines[3].text, "Line 2");
+
+        let without_marker = map_lyrics_doc(make_doc(
+            LyricFormat::LineSynced,
+            vec![
+                sung_line(10_000, None, "Line 1"),
+                sung_line(25_000, None, "Line 2"),
+            ],
+        ));
+        assert_eq!(without_marker.lines.len(), 3);
+        assert!(without_marker.lines[0].instrumental);
+        assert!(!without_marker.lines[1].instrumental);
+        assert!(!without_marker.lines[2].instrumental);
+    }
+
+    #[test]
+    fn map_lyrics_doc_plain_lyrics_never_insert_instrumental() {
+        let doc = make_doc(
+            LyricFormat::Plain,
+            vec![
+                sung_line(12_000, Some(15_000), "Verse 1"),
+                sung_line(30_000, Some(35_000), "Verse 2"),
+            ],
+        );
+        let mapped = map_lyrics_doc(doc);
+        assert_eq!(mapped.lines.len(), 2);
+        assert!(mapped.lines.iter().all(|l| !l.instrumental));
+    }
+}

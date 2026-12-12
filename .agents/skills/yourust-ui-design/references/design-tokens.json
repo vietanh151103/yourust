@@ -10,12 +10,9 @@
       "textPrimary": "#F4F4F6",
       "textSecondary": "#A8A8B0",
       "textTertiary": "#82828B",
-      "accentDefault": "#FF375F",
-      "onAccent": "#0F0F11",
+      "accentDefault": "#E2572B",
       "danger": "#FF6B6B",
-      "onDanger": "#0F0F11",
-      "success": "#4ADE80",
-      "focusRing": "#FF375F"
+      "success": "#4ADE80"
     },
     "light": {
       "bg": "#F5F5F7",
@@ -26,12 +23,9 @@
       "textPrimary": "#1B1B1E",
       "textSecondary": "#5B5B63",
       "textTertiary": "#74747C",
-      "accentDefault": "#D60017",
-      "onAccent": "#FFFFFF",
+      "accentDefault": "#C2410C",
       "danger": "#C62828",
-      "onDanger": "#FFFFFF",
-      "success": "#15803D",
-      "focusRing": "#D60017"
+      "success": "#15803D"
     },
     "contrast": {
       "textMin": 4.5,
@@ -90,11 +84,8 @@
       "headline": 1.2,
       "lyric": 1.25
     },
-    "numeric": {
-      "tabularFixedWidthSlots": true
-    },
     "lyric": {
-      "activeSize": 34,
+      "activeSize": 40,
       "inactiveSize": 28,
       "activeWeight": 700,
       "inactiveWeight": 600,
@@ -107,7 +98,25 @@
         0.26,
         0.18
       ],
-      "sizeScalesWithWindow": true
+      "sizeScalesWithWindow": true,
+      "translationActiveSize": 20,
+      "translationInactiveSize": 17,
+      "blurByDistancePx": [
+        0,
+        1.2,
+        2.5,
+        4,
+        5
+      ],
+      "opacityByDistance": [
+        1.0,
+        0.55,
+        0.45,
+        0.3,
+        0.2
+      ],
+      "anchorFromTop": 0.38,
+      "resumeAutoScrollAfterSeconds": 6
     }
   },
   "spacing": {
@@ -143,13 +152,14 @@
       120
     ],
     "sidebar": {
-      "width": 220,
+      "width": 200,
       "collapsedWidth": 64,
       "collapseBelowWindowWidth": 1000
     },
     "playerBar": {
-      "height": 76,
-      "coverSize": 52
+      "height": 112,
+      "coverSize": 112,
+      "coverFlush": true
     },
     "rowHeight": {
       "track": 56,
@@ -161,32 +171,45 @@
       "fetchPx": 120
     },
     "nowPlaying": {
-      "coverMax": 480,
+      "coverMax": 380,
       "twoColumnFromWindowWidth": 1000,
-      "lyricMaxWidth": 720
+      "lyricMaxWidth": 720,
+      "coverMin": 300
     },
     "hitTargetMin": 32,
     "focusRing": {
       "width": 2,
-      "offset": 2,
-      "colorDark": "#FF375F",
-      "colorLight": "#D60017"
+      "offset": 2
+    },
+    "avatar": {
+      "artistList": 36,
+      "albumList": 36
+    },
+    "topBar": {
+      "height": 40,
+      "searchWidthMax": 420,
+      "searchShape": "pill"
+    },
+    "queuePanel": {
+      "width": 280,
+      "autoCloseBelowWindowWidth": 1100,
+      "rowHeight": 52
     }
   },
   "elevation": {
     "policy": "Prefer surface brightness steps over shadows. Shadows only on cover and popups, baked/static, never real-time blurred.",
-    "surfaceStyle": {
-      "default": "flat",
-      "optional": [
-        "flat",
-        "glass"
-      ],
-      "note": "Flat brightness-stepped surfaces are default; Liquid Glass / frosted effects are opt-in and off by default."
-    },
     "coverShadow": {
       "y": 8,
       "blur": 24,
       "alpha": 0.35
+    },
+    "coverGlow": {
+      "enabled": true,
+      "kind": "baked-colored-glow",
+      "blurPx": 40,
+      "alpha": 0.45,
+      "computeOn": "track-change-only",
+      "note": "Static image generated once per track from the downscaled cover. Never real-time blur."
     }
   },
   "motion": {
@@ -220,12 +243,108 @@
       "window minimized",
       "window fully occluded",
       "battery saver on",
-      "hidden to tray"
+      "hidden to tray",
+      "system animation effects off (downgrade preset)"
     ]
   },
   "presets": {
-    "full": "lyric scroll + per-word highlight + shader background",
-    "light": "lyric scroll + opacity change + static gradient",
-    "off": "current-line color change only"
+    "full": {
+      "default": true,
+      "animatedBackground": true,
+      "maxBackgroundFps": 30,
+      "lyricBlurByDistance": true,
+      "coverGlow": true,
+      "perWordHighlight": true,
+      "targetRamMbMax": 400,
+      "ramNote": "Temporary ceiling 300-400 MB; optimize later (T13)."
+    },
+    "light": {
+      "animatedBackground": false,
+      "lyricBlurByDistance": false,
+      "targetRamMb": [
+        40,
+        80
+      ]
+    },
+    "off": {
+      "animatedBackground": false,
+      "lyricBlurByDistance": false,
+      "targetRamMb": [
+        40,
+        80
+      ]
+    }
+  },
+  "layout": {
+    "style": "flat-on-blur",
+    "note": "Superseded floating-cards. Panels are translucent overlays on one full-window blurred gradient.",
+    "titleBarHeight": 40,
+    "sidebarWidth": 200,
+    "sidebarCollapsedWidth": 64,
+    "queuePanelWidth": 280,
+    "playerBarHeight": 112,
+    "progressLineHeight": 3,
+    "progressLineHoverHeight": 6,
+    "shell": {
+      "avatarSize": 24,
+      "iconSize": 20,
+      "playSize": 54,
+      "playIconSize": 24,
+      "volumeWidth": 96,
+      "trackTitleSize": 18,
+      "titleSideWidth": 232,
+      "resizeGrip": 6,
+      "edgeSeekTarget": 16,
+      "coverZoom": 1.13,
+      "compactGap": 4,
+      "gap": 8,
+      "padding": 12,
+      "sectionGap": 16,
+      "contentInset": 28,
+      "selectedAlpha": 0.14,
+      "railAlpha": 0.28,
+      "gradientDegrees": 135,
+      "darkStart": "#21182F",
+      "darkEnd": "#4E3251",
+      "lightStart": "#F3EBF8",
+      "lightEnd": "#E5D2E9",
+      "playSymbol": "#302441",
+      "favoriteFill": "#FF8A65"
+    },
+    "overlayAlpha": {
+      "sidebar": 0.16,
+      "queue": 0.2,
+      "playerBar": 0.3
+    }
+  },
+  "tabs": {
+    "nowPlayingRight": [
+      "upNext",
+      "lyrics",
+      "related"
+    ],
+    "default": "lyrics",
+    "indicator": {
+      "kind": "underline",
+      "thickness": 2,
+      "color": "accent"
+    },
+    "label": {
+      "caseStyle": "uppercase",
+      "letterSpacing": 0.08,
+      "size": 12
+    }
+  },
+  "accentUsage": "Primary actions, progress and active lyric are white; toggles on use coral #ff8a65. Background hue follows the cover.",
+  "themes": {
+    "default": "yourust",
+    "list": [
+      "yourust",
+      "minimal",
+      "glass",
+      "light",
+      "highContrast"
+    ],
+    "rule": "A theme only changes tokens and flags (animatedBackground, blurStrength, overlayAlpha). Never layout or logic. Each theme must pass the contrast checks."
   }
 }

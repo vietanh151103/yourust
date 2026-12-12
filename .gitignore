@@ -35,3 +35,15 @@ config.local.toml
 /deps/
 /t0-poc/deps/
 /t0-poc/last-run.log
+
+# Local UI verification screenshots
+/docs/screens/
+
+# Third-party installed agent skills (keep project-specific yourust-* skills)
+/.agents/skills/banner-design/
+/.agents/skills/brand/
+/.agents/skills/design/
+/.agents/skills/design-system/
+/.agents/skills/slides/
+/.agents/skills/ui-styling/
+/.agents/skills/ui-ux-pro-max/

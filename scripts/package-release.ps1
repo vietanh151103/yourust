@@ -22,12 +22,13 @@ try {
     }
 
     $ExeSrc = Join-Path $Root "target\release\yourust.exe"
+    $EguiExeSrc = Join-Path $Root "target\release\yourust-egui.exe"
     $MpvSrc = Join-Path $Root "bin\libmpv-2.dll"
     $WebViewSrc = Join-Path $Root "bin\WebView2Loader.dll"
     $YtDlpSrc = Join-Path $Root "bin\yt-dlp.exe"
     $ConfigSrc = Join-Path $Root "config.example.toml"
 
-    foreach ($req in @($ExeSrc, $MpvSrc, $WebViewSrc, $YtDlpSrc, $ConfigSrc)) {
+    foreach ($req in @($ExeSrc, $EguiExeSrc, $MpvSrc, $WebViewSrc, $YtDlpSrc, $ConfigSrc)) {
         if (-not (Test-Path $req)) {
             Write-Error "Missing required package input: $req"
         }
@@ -40,6 +41,7 @@ try {
     New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 
     Copy-Item $ExeSrc (Join-Path $Dest "yourust.exe")
+    Copy-Item $EguiExeSrc (Join-Path $Dest "yourust-egui.exe")
     Copy-Item $MpvSrc (Join-Path $Dest "libmpv-2.dll")
     Copy-Item $WebViewSrc (Join-Path $Dest "WebView2Loader.dll")
     Copy-Item $YtDlpSrc (Join-Path $Dest "yt-dlp.exe")

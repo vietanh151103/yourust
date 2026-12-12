@@ -4,10 +4,13 @@
 [general]
 log_level = "info"
 theme = "system"
-surface_style = "flat"
+surface_style = "glass"
+app_theme = "apple_music"
+visualizer_enabled = true
 
 [playback]
 volume = 80
+order = "off"
 js_runtime = "node"
 
 [lyrics]

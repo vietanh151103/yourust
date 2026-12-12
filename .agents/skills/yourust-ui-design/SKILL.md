@@ -8,6 +8,7 @@ description: Visual and UX design system for YouRust, a native Windows music pla
 Mục tiêu: đẹp kiểu Apple Music (sạch, ảnh bìa là nhân vật chính, lyric lớn, chuyển động mượt) nhưng **tự thiết kế**, và vẫn **siêu nhẹ**. Luật hiệu năng nằm ở skill `yourust-lightweight-ui` và SPEC.md; khi mâu thuẫn, hiệu năng thắng.
 
 ## Nguyên tắc
+0. **Preset "Đầy đủ" ưu tiên đẹp** (xem mục 11 của final-design.md); preset Nhẹ/Tắt ưu tiên nhẹ.
 1. **Ảnh bìa dẫn dắt**: màu nhấn và nền đổi theo ảnh bìa, phần còn lại trung tính.
 2. **Ít thứ, nhiều khoảng thở**: ít viền, ít đường kẻ; phân tầng bằng độ sáng nền, không bằng đổ bóng nặng.
 3. **Chữ là thành phần chính**: phân cấp bằng cỡ chữ và độ đậm, không bằng nhiều màu.
@@ -16,7 +17,7 @@ Mục tiêu: đẹp kiểu Apple Music (sạch, ảnh bìa là nhân vật chín
 6. **Không sao chép Apple**: không dùng font SF, biểu tượng, hình ảnh hay tên "Apple Music". Chỉ lấy cảm hứng về bố cục và cảm giác.
 
 ## Quy trình mỗi lần làm giao diện
-1. Đọc `references/design-tokens.json` (nguồn sự thật duy nhất về màu, chữ, khoảng cách, chuyển động) và `references/screens.md` cho màn hình cần làm.
+1. Đọc `references/final-design.md` (THIẾT KẾ CHỐT, thắng khi mâu thuẫn), rồi `references/design-tokens.json` (nguồn sự thật duy nhất về màu, chữ, khoảng cách, chuyển động) và `references/screens.md` cho màn hình cần làm.
 2. Tạo hoặc cập nhật **một module theme** trong code ánh xạ từ tokens; mọi màu, cỡ chữ, khoảng cách phải lấy từ đó, không viết số trực tiếp trong từng widget. Đổi framework UI thì chỉ viết lại phần ánh xạ.
 3. Dựng màn hình với **đủ trạng thái**: bình thường, đang tải (khung xương), rỗng, lỗi, mất mạng; hover, nhấn, focus bàn phím, vô hiệu.
 4. Kiểm tra bằng ảnh chụp **chỉ cửa sổ của app** (không chụp toàn màn hình, vì có thể lộ nội dung khác của người dùng; chụp toàn màn hình cần xin phép). Lưu vào `docs/screens/` trong dự án. Chụp tối thiểu: sáng và tối; 100% và 150% DPI; cỡ cửa sổ nhỏ nhất; lyric dài tiếng Việt có dấu, tiếng Trung và tiếng Hàn.

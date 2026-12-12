@@ -20,6 +20,8 @@ const MIN_STREAM_TTL_SECS: u64 = 60;
 const MAX_STREAM_TTL_SECS: u64 = 7200;
 const TTL_SAFETY_MARGIN_SECS: u64 = 300;
 const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(300);
+/// Server-side activation wait required by YouTube when a stream URL carries `epbp=1` (6s + margin).
+pub const EPBP_ACTIVATION_DELAY: Duration = Duration::from_millis(6200);
 const YT_DLP_PRINT_TEMPLATE: &str =
     "%(id)s\t%(duration)s\t%(http_headers)j\t%(requested_formats.0.url)s\t%(requested_formats.1.url)s\t%(url)s";
 
@@ -42,6 +44,8 @@ pub struct ResolvedStream {
     pub user_agent: Option<String>,
     pub duration_secs: Option<f64>,
     pub expires_at: Instant,
+    /// Earliest instant `mpv` may request the stream without hitting HTTP 403 (`epbp=1` delay).
+    pub ready_at: Option<Instant>,
     /// Diagnostic source identifier (e.g. `"innertube:ANDROID_VR"`, `"innertube:IOS_HLS"`, `"yt-dlp"`).
     pub source: Option<String>,
 }
@@ -122,8 +126,12 @@ impl YtDlpBackend {
 
     fn select_format_expr(mode: MediaMode, use_hls: bool) -> &'static str {
         match (mode, use_hls) {
-            (MediaMode::Audio, true) => "bestaudio[protocol*=m3u8]/best[ext=mp4]/bestaudio/best",
-            (MediaMode::Audio, false) => "bestaudio/best",
+            (MediaMode::Audio, true) => {
+                "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[protocol*=m3u8]/best[ext=mp4]/bestaudio/best"
+            }
+            (MediaMode::Audio, false) => {
+                "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio/best"
+            }
             (MediaMode::Video, true) => {
                 "bestvideo[height<=1080][protocol*=m3u8][vcodec!=av01]+bestaudio[protocol*=m3u8]/bestvideo[height<=1080][protocol*=m3u8]+bestaudio[protocol*=m3u8]/best[height<=1080]/best"
             }
@@ -673,7 +681,8 @@ impl StreamResolver {
                     mode,
                     prefer_hls,
                     cookie_file.as_deref(),
-                    &mut |resolved_id, stream| {
+                    &mut |resolved_id, mut stream| {
+                        stamp_ready_at(&mut stream);
                         let resolved_key = if resolved_id == thread_video_id {
                             resolved_target = true;
                             (resolved_id, mode)
@@ -916,7 +925,8 @@ fn run_prefetch_worker(shared: Arc<ResolverShared>) {
             batch_mode,
             false,
             cookie_file.as_deref(),
-            &mut |resolved_id, stream| {
+            &mut |resolved_id, mut stream| {
+                stamp_ready_at(&mut stream);
                 if claimed_ref.contains(&resolved_id) {
                     let mut done = resolved_ids.lock().unwrap_or_else(|p| p.into_inner());
                     done.insert(resolved_id.clone());
@@ -998,6 +1008,148 @@ fn is_valid_video_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Returns `true` when `url` carries YouTube's `epbp=1` query param or `/epbp/1` path segment.
+/// Direct `VISIONOS` / `IOS_PRODUCER` URLs serve HTTP 206 immediately at T=0s, so no delay is needed.
+pub fn url_has_epbp_delay(url: &str) -> bool {
+    if let Some((_, query)) = url.split_once('?') {
+        let query_no_frag = query.split('#').next().unwrap_or(query);
+        let mut has_epbp = false;
+        let mut instant_client = false;
+        for pair in query_no_frag.split('&') {
+            if pair.eq_ignore_ascii_case("epbp=1") {
+                has_epbp = true;
+            } else if pair.eq_ignore_ascii_case("c=VISIONOS")
+                || pair.eq_ignore_ascii_case("c=IOS_PRODUCER")
+            {
+                instant_client = true;
+            }
+        }
+        if has_epbp && !instant_client {
+            return true;
+        }
+    }
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    let mut segments = path_only.split('/');
+    while let Some(seg) = segments.next() {
+        if seg.eq_ignore_ascii_case("epbp") && segments.next() == Some("1") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the required server-side activation wait when either URL carries `epbp=1`.
+pub fn stream_activation_delay(stream_url: &str, audio_url: Option<&str>) -> Option<Duration> {
+    if url_has_epbp_delay(stream_url) || audio_url.is_some_and(url_has_epbp_delay) {
+        Some(EPBP_ACTIVATION_DELAY)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn select_video_only_format_expr(max_height: u32) -> String {
+    let cap_h = if max_height == 0 {
+        720
+    } else {
+        max_height.clamp(144, 1080)
+    };
+    format!(
+        "bestvideo[height<={cap_h}][vcodec!=av01][protocol^=http][protocol!*=m3u8]/bestvideo[height<={cap_h}][protocol^=http][protocol!*=m3u8]/best[height<={cap_h}][protocol^=http][protocol!*=m3u8]/bestvideo[height<={cap_h}]/best[height<={cap_h}]/best"
+    )
+}
+
+/// Resolves a direct video stream for `video_id` via `yt-dlp --print`, preferring non-AV1 HTTPS.
+pub fn resolve_video_only_via_yt_dlp(
+    video_id: &str,
+    max_height: u32,
+    yt_dlp_path: Option<&Path>,
+    js_runtime: &str,
+    cache_dir: Option<&Path>,
+    cookie_file: Option<&Path>,
+) -> Result<ResolvedStream, String> {
+    let trimmed = video_id.trim();
+    if trimmed.is_empty() {
+        return Err("video id cannot be empty".to_string());
+    }
+    let format_expr = select_video_only_format_expr(max_height);
+    let watch_url = format!("https://www.youtube.com/watch?v={trimmed}");
+    let exe = yt_dlp_path.unwrap_or_else(|| Path::new("yt-dlp"));
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--socket-timeout",
+        "15",
+        "-f",
+        format_expr.as_str(),
+        "--print",
+        YT_DLP_PRINT_TEMPLATE,
+    ]);
+
+    if let Some(dir) = cache_dir {
+        let ytdlp_cache = dir.join("yt-dlp");
+        let _ = std::fs::create_dir_all(&ytdlp_cache);
+        cmd.arg("--cache-dir").arg(&ytdlp_cache);
+    }
+
+    let js_rt = js_runtime.trim();
+    if !js_rt.is_empty() {
+        cmd.arg("--js-runtimes").arg(js_rt);
+    }
+
+    if let Some(cookie_path) = cookie_file {
+        // Never log cookie paths or contents.
+        cmd.arg("--cookies").arg(cookie_path);
+    }
+
+    cmd.arg(&watch_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to launch yt-dlp: {e}"))?;
+    let stdout_text = String::from_utf8_lossy(&output.stdout);
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+
+    if detect_rate_limit_or_bot_check(&stderr_text) {
+        return Err("yt-dlp hit rate limit or verification challenge".to_string());
+    }
+
+    let now_unix = current_unix_secs();
+    for line in stdout_text.lines() {
+        if let Some((_, stream)) = parse_yt_dlp_print_line(line, now_unix) {
+            return Ok(stream);
+        }
+    }
+
+    let first_err = stderr_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string);
+    Err(first_err.unwrap_or_else(|| "yt-dlp returned no playable video stream".to_string()))
+}
+
+fn stamp_ready_at(stream: &mut ResolvedStream) {
+    if stream.ready_at.is_none() {
+        if let Some(delay) =
+            stream_activation_delay(&stream.stream_url, stream.audio_url.as_deref())
+        {
+            stream.ready_at = Some(Instant::now() + delay);
+        }
+    }
 }
 
 /// Parses `expire=<unix>` (query parameter) or `/expire/<unix>/` (HLS manifest path) and returns a safe TTL.
@@ -1140,13 +1292,16 @@ pub fn parse_yt_dlp_print_line(line: &str, now_unix_secs: u64) -> Option<(String
         Some(a) => main_ttl.min(parse_stream_ttl(a, now_unix_secs)),
         None => main_ttl,
     };
+    let now = Instant::now();
+    let ready_at = stream_activation_delay(&stream_url, audio_url.as_deref()).map(|d| now + d);
 
     let stream = ResolvedStream {
         stream_url,
         audio_url,
         user_agent,
         duration_secs,
-        expires_at: Instant::now() + ttl,
+        expires_at: now + ttl,
+        ready_at,
         source: Some("yt-dlp".to_string()),
     };
     Some((raw_id.to_string(), stream))
@@ -1235,6 +1390,7 @@ mod tests {
                             user_agent: Some("MockAgent/1.0".to_string()),
                             duration_secs: Some(215.0),
                             expires_at: Instant::now() + Duration::from_secs(3600),
+                            ready_at: None,
                             source: Some("mock".to_string()),
                         },
                     );
@@ -1414,6 +1570,7 @@ mod tests {
                     user_agent: None,
                     duration_secs: None,
                     expires_at: now + Duration::from_secs(600),
+                    ready_at: None,
                     source: Some("mock".to_string()),
                 },
                 0,
@@ -1530,6 +1687,7 @@ mod tests {
                                 user_agent: Some(self.name.to_string()),
                                 duration_secs: Some(200.0),
                                 expires_at: Instant::now() + Duration::from_secs(1800),
+                                ready_at: None,
                                 source: Some(self.name.to_string()),
                             },
                         );
@@ -1617,5 +1775,125 @@ mod tests {
             .expect_err("rate limit must abort chain");
         assert!(err.contains("429"));
         assert!(fallback.call_snapshot().is_empty());
+    }
+
+    #[test]
+    fn audio_retry_format_prefers_direct_https_over_broken_hls() {
+        let retry_fmt = YtDlpBackend::select_format_expr(MediaMode::Audio, true);
+        let direct_pos = retry_fmt
+            .find("bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]")
+            .expect("direct https webm clause");
+        let hls_pos = retry_fmt
+            .find("bestaudio[protocol*=m3u8]")
+            .expect("hls fallback clause");
+        assert!(direct_pos < hls_pos);
+    }
+
+    #[test]
+    fn detects_epbp_activation_delay_for_query_and_path_flags() {
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&epbp=1&expire=1700003600",
+                None
+            ),
+            Some(EPBP_ACTIVATION_DELAY)
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?epbp=1#frag",
+                None
+            ),
+            Some(EPBP_ACTIVATION_DELAY)
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/epbp/1/index.m3u8",
+                None
+            ),
+            Some(EPBP_ACTIVATION_DELAY)
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/EPBP/1",
+                None
+            ),
+            Some(EPBP_ACTIVATION_DELAY)
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=137",
+                Some("https://rr1.googlevideo.com/videoplayback?itag=251&epbp=1")
+            ),
+            Some(EPBP_ACTIVATION_DELAY)
+        );
+        // Must ignore non-1 values and unrelated URLs.
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&epbp=0",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&epbp=10",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&expire=1700003600",
+                None
+            ),
+            None
+        );
+        // VISIONOS and IOS_PRODUCER unlock immediately at T=0s (no 6s sleep), while TVHTML5 waits.
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS&epbp=1",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=140&c=IOS_PRODUCER&epbp=1",
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            stream_activation_delay(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&c=TVHTML5&epbp=1",
+                None
+            ),
+            Some(EPBP_ACTIVATION_DELAY)
+        );
+    }
+
+    #[test]
+    fn parse_yt_dlp_print_line_sets_ready_at_only_when_epbp_present() {
+        let normal = "M83nVWOlQ0k\t208\tNA\thttps://rr1.googlevideo.com/videoplayback?itag=251&expire=1700003600\n";
+        let (_, normal_stream) =
+            parse_yt_dlp_print_line(normal, 1_700_000_000).expect("normal line");
+        assert!(normal_stream.ready_at.is_none());
+
+        let delayed = "w4nihuYVTW0\t208\tNA\thttps://rr1.googlevideo.com/videoplayback?itag=251&epbp=1&expire=1700003600\n";
+        let (_, delayed_stream) =
+            parse_yt_dlp_print_line(delayed, 1_700_000_000).expect("epbp=1 line");
+        assert!(delayed_stream.ready_at.is_some());
+    }
+
+    #[test]
+    fn video_only_format_expr_avoids_av1_and_prefers_direct_https_over_hls() {
+        let expr = select_video_only_format_expr(720);
+        let direct_no_av1 = expr
+            .find("bestvideo[height<=720][vcodec!=av01][protocol^=http][protocol!*=m3u8]")
+            .expect("direct https non-av1 clause");
+        let fallback_any = expr
+            .find("bestvideo[height<=720]/best[height<=720]/best")
+            .expect("fallback clause");
+        assert!(direct_no_av1 < fallback_any);
     }
 }

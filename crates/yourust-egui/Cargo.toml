@@ -1,0 +1,45 @@
+[package]
+name = "yourust-egui"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-only"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "system_fonts", "links", "clipboard", "accesskit", "persistence"] }
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.37.0", default-features = false, features = ["image"] }
+env_logger = { version = "0.11.11", default-features = false, features = ["humantime"] }
+fluent-templates = "0.15.1"
+global-hotkey = "0.9"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+log.workspace = true
+raw-window-handle = "0.6"
+rfd = "0.17.2"
+serde.workspace = true
+serde_json.workspace = true
+skrifa = "0.44.0"
+souvlaki = "0.8.3"
+sys-locale = "0.3.2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+unicode-bidi = "0.3"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
+url = "2.5.8"
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"] }
+yourust-lyrics.workspace = true
+yourust-platform.workspace = true
+yourust-player.workspace = true
+yourust-source.workspace = true
+yourust-translit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+egui_system_font_provider = "0.37.0"
+
+[lints]

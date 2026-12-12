@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const YT_ORIGIN: &str = "https://www.youtube.com";
-const DEFAULT_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(300);
+const DEFAULT_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// Media playback flavor requested from InnerTube `/player`.
@@ -51,7 +51,7 @@ struct InnerTubeClientProfile {
     needs_visitor_data: bool,
 }
 
-const CLIENT_PROFILES: [InnerTubeClientProfile; 3] = [
+const CLIENT_PROFILES: [InnerTubeClientProfile; 4] = [
     InnerTubeClientProfile {
         client_name: "VISIONOS",
         client_id_header: "101",
@@ -62,7 +62,20 @@ const CLIENT_PROFILES: [InnerTubeClientProfile; 3] = [
         os_name: "visionOS",
         os_version: "26.5.23O471",
         android_sdk_version: None,
-        prefer_hls_manifest: true,
+        prefer_hls_manifest: false,
+        needs_visitor_data: true,
+    },
+    InnerTubeClientProfile {
+        client_name: "IOS_PRODUCER",
+        client_id_header: "92",
+        client_version: "0.147.945",
+        user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        device_make: "Apple",
+        device_model: "iPhone16,2",
+        os_name: "iPhone",
+        os_version: "18.3.2.22D82",
+        android_sdk_version: None,
+        prefer_hls_manifest: false,
         needs_visitor_data: true,
     },
     InnerTubeClientProfile {
@@ -267,7 +280,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         Ok(visitor)
     }
 
-    /// Resolves a direct stream URL for `video_id` using InnerTube clients (`VISIONOS` -> `IOS` -> `ANDROID_VR`).
+    /// Resolves a direct stream URL for `video_id` using InnerTube clients (`VISIONOS` -> `IOS_PRODUCER` -> `IOS` -> `ANDROID_VR`).
     pub fn resolve_stream(
         &self,
         video_id: &str,
@@ -284,10 +297,19 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         }
 
         let mut last_err: Option<SourceError> = None;
+        let mut cached_visitor_data: Option<Option<String>> = None;
 
         for profile in CLIENT_PROFILES {
             let visitor_data = if profile.needs_visitor_data {
-                match self.get_or_fetch_visitor_data()? {
+                let fetched = match cached_visitor_data {
+                    Some(ref cached) => cached.clone(),
+                    None => {
+                        let v = self.get_or_fetch_visitor_data()?;
+                        cached_visitor_data = Some(v.clone());
+                        v
+                    }
+                };
+                match fetched {
                     Some(vd) => Some(vd),
                     None => {
                         debug!(
@@ -392,6 +414,18 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
                                     "HLS master playlist fetch for {trimmed} failed ({err}); keeping manifest URL"
                                 );
                             }
+                        }
+                        if url_has_epbp_flag(&stream.stream_url)
+                            || stream.audio_url.as_deref().is_some_and(url_has_epbp_flag)
+                        {
+                            debug!(
+                                "InnerTube {} HLS stream for {trimmed} carries epbp=1 (broken 404); deferring to fallback",
+                                profile.client_name
+                            );
+                            return Err(SourceError::Parse(
+                                "InnerTube HLS stream carries epbp=1; deferring to fallback"
+                                    .to_string(),
+                            ));
                         }
                     }
                     return Ok(stream);
@@ -943,6 +977,25 @@ fn extract_path_itag(uri: &str) -> Option<u32> {
     num_part.parse::<u32>().ok()
 }
 
+fn url_has_epbp_flag(url: &str) -> bool {
+    if let Some((_, query)) = url.split_once('?') {
+        let query_no_frag = query.split('#').next().unwrap_or(query);
+        for pair in query_no_frag.split('&') {
+            if pair.eq_ignore_ascii_case("epbp=1") {
+                return true;
+            }
+        }
+    }
+    let path_only = url.split(['?', '#']).next().unwrap_or(url);
+    let mut segments = path_only.split('/');
+    while let Some(seg) = segments.next() {
+        if seg.eq_ignore_ascii_case("epbp") && segments.next() == Some("1") {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1399,5 +1452,142 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/401/playlist/ind
             "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/index.m3u8"
         );
         assert_eq!(resolved.audio_url, None);
+    }
+
+    #[test]
+    fn skips_broken_epbp_visionos_hls_stream_so_caller_falls_back_to_yt_dlp() {
+        let epbp_master = "\
+#EXTM3U
+#EXT-X-MEDIA:URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/epbp/1/playlist/index.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Default\",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=130000,CODECS=\"mp4a.40.2\",AUDIO=\"234\"
+https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/epbp/1/playlist/index.m3u8
+";
+        let visionos_payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "208" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/w4nihuYVTW0/index.m3u8"
+            }
+        });
+        let transport = QueueMockTransport::with_bytes(
+            vec![
+                Ok(HttpResponse {
+                    status: 200,
+                    body: json!({
+                        "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+                    })
+                    .to_string(),
+                }),
+                Ok(HttpResponse {
+                    status: 200,
+                    body: visionos_payload.to_string(),
+                }),
+            ],
+            vec![Ok(HttpBytesResponse {
+                status: 200,
+                bytes: epbp_master.as_bytes().to_vec(),
+            })],
+        );
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        let err = client
+            .resolve_stream("w4nihuYVTW0", StreamMediaKind::Audio)
+            .expect_err("epbp=1 HLS sub-playlist should defer immediately to fallback");
+        assert!(matches!(err, SourceError::Parse(msg) if msg.contains("epbp=1")));
+        // Should not waste requests on IOS / ANDROID_VR after VISIONOS yields epbp=1 HLS.
+        assert_eq!(client.network_requests(), 2);
+
+        assert!(url_has_epbp_flag(
+            "https://rr1.googlevideo.com/videoplayback?itag=251&epbp=1&expire=1700"
+        ));
+        assert!(!url_has_epbp_flag(
+            "https://rr1.googlevideo.com/videoplayback?itag=251&epbp=10"
+        ));
+        assert!(!url_has_epbp_flag(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/epbp/0/index.m3u8"
+        ));
+    }
+
+    #[test]
+    fn prefers_visionos_direct_adaptive_formats_over_hls_and_falls_back_to_ios_producer() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let visionos_both = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "208" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/id/w4nihuYVTW0/index.m3u8",
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 135000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS&epbp=1"
+                    }
+                ]
+            }
+        });
+        let transport_direct = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: visionos_both.to_string(),
+            }),
+        ]);
+        let client_direct = InnerTubeStreamClient::with_transport(transport_direct, Duration::ZERO);
+        let direct = client_direct
+            .resolve_stream("w4nihuYVTW0", StreamMediaKind::Audio)
+            .expect("VISIONOS should choose direct adaptive itag 251 over HLS");
+        assert!(!direct.is_hls);
+        assert_eq!(direct.client_name, "VISIONOS");
+        assert_eq!(direct.itag, Some(251));
+        assert_eq!(client_direct.network_requests(), 2);
+
+        // When VISIONOS fails playability, IOS_PRODUCER serves direct AAC itag 140.
+        let visionos_refused = json!({
+            "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Video unavailable" }
+        });
+        let ios_producer_ok = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "208" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 129000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140&c=IOS_PRODUCER&epbp=1"
+                    }
+                ]
+            }
+        });
+        let transport_fb = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: visionos_refused.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: ios_producer_ok.to_string(),
+            }),
+        ]);
+        let client_fb = InnerTubeStreamClient::with_transport(transport_fb, Duration::ZERO);
+        let fb_stream = client_fb
+            .resolve_stream("KIDS_TRACK1", StreamMediaKind::Audio)
+            .expect("IOS_PRODUCER fallback should succeed");
+        assert!(!fb_stream.is_hls);
+        assert_eq!(fb_stream.client_name, "IOS_PRODUCER");
+        assert_eq!(fb_stream.itag, Some(140));
+        assert_eq!(client_fb.network_requests(), 3);
     }
 }

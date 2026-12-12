@@ -1,39 +1,45 @@
 //! Lightweight Apple Music-inspired desktop UI built with `iced` (`wgpu` + `tokio`).
 
 use crate::artwork::{
-    artwork_candidate_urls, prepare_large_cover, prepare_thumbnail, DynamicPalette, PreparedCover,
-    PreparedThumbnail,
+    artwork_candidate_urls, extract_palette_from_rgba, load_current_cover, make_vinyl_disc_rgba,
+    prepare_thumbnail, video_artwork_url, DynamicPalette, PreparedCover, PreparedThumbnail,
 };
-use crate::config::{AppConfig, SurfaceStyle, ThemeMode, UiFont};
+use crate::config::{AppConfig, AppTheme, SurfaceStyle, ThemeMode, UiFont};
 use crate::icons::{icon, IconKind, IconTone};
 use crate::integration::{build_discord_activity, DiscordWorker};
 use crate::now_playing_bg::GradientBgProgram;
+use crate::now_playing_view::{
+    baked_cover_glow, lyric_anchor, lyric_row_id, track_lyric_scroll, visible_queue_rows,
+    LyricBlurCache,
+};
 use crate::stream_backend::build_fast_resolve_backend;
 use crate::theme_glass::{
-    accent_color, app_backdrop_style, apple_lcd_pill_style, apple_right_drawer_style,
-    apple_segmented_pill_style, apple_sidebar_flat_style, apple_topbar_style,
-    apple_transport_icon_btn_style, better_lyrics_dock_btn_style, better_lyrics_dock_style,
-    better_lyrics_menu_item_style, better_lyrics_menu_style, brand_badge_style, dynamic_hero_style,
-    dynamic_workspace_backdrop_style, empty_state_card_style, eyebrow_badge_style,
-    flat_dock_info_style, glass_action_pill_style, glass_card_style, glass_hero_style,
-    glass_overlay_pill_style, glass_placeholder_style, glass_scrollable_style,
-    glass_search_input_style, glass_slider_style, glass_track_row_style,
+    accent_color, app_backdrop_style, apple_segmented_pill_style, apple_transport_icon_btn_style,
+    avatar_circle_btn_style, better_lyrics_menu_item_style, better_lyrics_menu_style,
+    bottom_player_bar_style, command_palette_card_style, command_trigger_btn_style,
+    dynamic_hero_style, empty_state_card_style, eyebrow_badge_style, frameless_shelf_card_style,
+    glass_action_pill_style, glass_hero_style, glass_overlay_pill_style, glass_placeholder_style,
+    glass_scrollable_style, glass_search_input_style, glass_slider_style,
     glass_track_row_style_striped, hairline_divider_color, icon_circle_accent_btn_style,
-    lyrics_edge_shade_style, muted_text_color, nav_pill_style, now_playing_mini_card_style,
-    play_circle_btn_style, segmented_tray_style, set_active_surface_style, settings_card_style,
-    skeleton_block_style,
+    mood_chip_btn_style, muted_text_color, now_playing_top_btn_style, segmented_tray_style,
+    set_active_app_theme, set_active_surface_style, settings_card_style, settings_nav_btn_style,
+    shell_avatar_style, shell_backdrop_style, shell_control_style, shell_overlay_style,
+    shell_play_style, shell_progress_style, shell_search_style, shell_volume_style,
+    skeleton_block_style, slim_seek_slider_style, theme_preview_card_style, top_nav_bar_style,
+    visualizer_bar_style, SHELL,
 };
 use iced::futures::SinkExt;
-use iced::widget::scrollable::{Direction, RelativeOffset, Scrollbar};
+use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
 use iced::widget::{
-    button, column, container, image, mouse_area, rich_text, row, scrollable, slider, span, stack,
-    text as iced_text, text_input, Shader, Space,
+    button, column, container, image, mouse_area, progress_bar, rich_text, row, scrollable, slider,
+    span, stack, text as iced_text, text_input, tooltip, Shader, Space,
 };
 use iced::{
     clipboard, event, keyboard, mouse, window, Alignment, Background, Border, Color, ContentFit,
     Element, Event, Length, Point, Shadow, Size, Subscription, Task, Theme, Vector,
 };
 use log::{debug, info, warn};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -50,8 +56,8 @@ use yourust_platform::{
     TempCookieFile,
 };
 use yourust_player::{
-    EndReason, MediaMode, PlaybackState, PlayerConfig, PlayerEvent, PlayerHandle, QueueItem,
-    RepeatMode,
+    extract_youtube_video_id, EndReason, MediaMode, PlaybackState, PlayerConfig, PlayerEvent,
+    PlayerHandle, QueueEdit, QueueItem, RepeatMode,
 };
 use yourust_source::{
     select_thumbnail, AlbumDetail, AlbumId, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary,
@@ -63,14 +69,11 @@ const MAX_THUMBS_PER_BATCH: usize = 24;
 const MAX_MEM_THUMBNAILS: usize = 72;
 const THUMB_TARGET_PX: u32 = 200;
 const THUMB_FETCH_PX: u32 = 544;
-const LARGE_COVER_MAX_PX: u32 = 720;
+const LARGE_COVER_MAX_PX: u32 = 960;
 const LARGE_COVER_FETCH_PX: u32 = 1080;
-const PALETTE_TRANSITION_SECS: f32 = 0.65;
 const PAGE_TRANSITION_SECS: f32 = 0.30;
 const SECTION_TRANSITION_SECS: f32 = 0.28;
-const DRAWER_TRANSITION_SECS: f32 = 0.26;
 const PLAY_PULSE_SECS: f32 = 0.26;
-const LYRIC_SCROLL_ANIM_SECS: f32 = 0.44;
 const ACTIVE_LINE_ANIM_SECS: f32 = 0.40;
 const MAX_LOCAL_POS_INTERP_SECS: f64 = 0.75;
 const MAIN_WINDOW_SIZE: (f32, f32) = (1180.0, 780.0);
@@ -109,9 +112,9 @@ fn text_bold<'a>(content: impl iced_text::IntoFragment<'a>) -> iced_text::Text<'
 /// Navigation items in the left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavSection {
+    #[default]
     ListenNow,
     Browse,
-    #[default]
     Search,
     Library,
     Playlists,
@@ -119,7 +122,7 @@ pub enum NavSection {
 }
 
 impl NavSection {
-    const DISCOVER: [Self; 3] = [Self::ListenNow, Self::Browse, Self::Search];
+    const DISCOVER: [Self; 2] = [Self::ListenNow, Self::Browse];
     const LIBRARY: [Self; 2] = [Self::Library, Self::Playlists];
 
     fn icon_kind(self) -> IconKind {
@@ -135,8 +138,8 @@ impl NavSection {
 
     fn label(self) -> &'static str {
         match self {
-            Self::ListenNow => "Nghe ngay",
-            Self::Browse => "Duyệt",
+            Self::ListenNow => "Trang chủ",
+            Self::Browse => "Khám phá",
             Self::Search => "Tìm kiếm",
             Self::Library => "Thư viện",
             Self::Playlists => "Playlist",
@@ -144,6 +147,70 @@ impl NavSection {
         }
     }
 }
+
+/// Active category tab inside the dedicated Settings page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Account,
+    Appearance,
+    Playback,
+    Lyrics,
+    System,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 5] = [
+        Self::Account,
+        Self::Appearance,
+        Self::Playback,
+        Self::Lyrics,
+        Self::System,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Account => "Tài khoản",
+            Self::Appearance => "Giao diện & Theme",
+            Self::Playback => "Phát nhạc",
+            Self::Lyrics => "Lời bài hát",
+            Self::System => "Hệ thống & Thông tin",
+        }
+    }
+
+    const fn icon_kind(self) -> IconKind {
+        match self {
+            Self::Account => IconKind::Person,
+            Self::Appearance => IconKind::Sparkles,
+            Self::Playback => IconKind::Volume,
+            Self::Lyrics => IconKind::Lyrics,
+            Self::System => IconKind::Settings,
+        }
+    }
+
+    const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Account => "Đăng nhập tài khoản YouTube Music để đồng bộ thư viện và playlist",
+            Self::Appearance => "Chọn 7 bộ theme, hiệu ứng kính mờ, sóng nhạc và phông chữ",
+            Self::Playback => "Cấu hình âm thanh, Music Video, phát liên tục và lặp lại",
+            Self::Lyrics => "Tùy chỉnh nguồn lời karaoke, hiệu ứng chuyển động và lớp hiển thị",
+            Self::System => "Khay hệ thống, SMTC, phím tắt nhanh và thông tin ứng dụng",
+        }
+    }
+}
+
+const HOME_MOODS: [(&str, Option<&str>); 10] = [
+    ("Tất cả", None),
+    ("Năng lượng", Some("Energize music")),
+    ("Tập luyện", Some("Workout music")),
+    ("Thư giãn", Some("Relax chill music")),
+    ("Tập trung", Some("Focus study music")),
+    ("Vui vẻ", Some("Feel good music")),
+    ("Lãng mạn", Some("Romance love songs")),
+    ("Tiệc tùng", Some("Party hits")),
+    ("Buồn", Some("Sad songs")),
+    ("Ngủ ngon", Some("Sleep ambient music")),
+];
 
 /// Active tab inside the Library page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -173,6 +240,24 @@ pub enum LyricLayerKind {
 struct LargeCoverArt {
     url: String,
     handle: image::Handle,
+    vinyl_handle: Option<image::Handle>,
+}
+
+/// Actions dispatched by the `Ctrl+K` quick command palette.
+#[derive(Debug, Clone)]
+pub enum CommandAction {
+    Section(NavSection),
+    SettingsTab(SettingsTab),
+    Theme(AppTheme),
+    ToggleThemeMode,
+    ToggleNowPlaying,
+    TogglePause,
+    NextTrack,
+    PrevTrack,
+    ToggleVisualizer,
+    ToggleArtworkOnly,
+    ToggleMiniPlayer,
+    Search(String),
 }
 
 /// Optional drill-down detail page overlaid in the main pane.
@@ -182,6 +267,24 @@ enum DetailView {
     Album(AlbumDetail),
     Artist(ArtistDetail),
     Playlist(PlaylistDetail),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellRoute {
+    Section(NavSection),
+    NowPlaying,
+    Album(AlbumId),
+    Artist(ArtistId),
+    Playlist(PlaylistId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WindowControl {
+    Drag,
+    Minimize,
+    Maximize,
+    Close,
+    Resize(u32),
 }
 
 /// Initialization parameters passed from CLI/startup into the GUI.
@@ -216,7 +319,16 @@ struct TrackContextMenu {
 /// UI and background messages processed by [`YouRustApp`].
 #[derive(Debug, Clone)]
 pub enum Message {
+    NavigateHistory(bool),
+    WindowControl(WindowControl),
+    EnforceWindowMinimum(Size),
+    PlayerProgressHovered(bool),
+    ToggleMute,
+    ScrollVolume(mouse::ScrollDelta),
     SelectSection(NavSection),
+    SelectSettingsTab(SettingsTab),
+    OpenSettingsTab(SettingsTab),
+    SelectHomeMood(Option<&'static str>),
     CloseDetail,
     RefreshCurrentPage,
     SelectLibraryTab(LibraryTab),
@@ -244,7 +356,7 @@ pub enum Message {
     PlaylistLoaded(Result<PlaylistDetail, String>),
     StartRadio(TrackId),
     RadioLoaded {
-        auto_append: bool,
+        autoplay_request: Option<u64>,
         result: Result<Vec<TrackSummary>, String>,
     },
     ToggleLikeCurrent,
@@ -279,6 +391,14 @@ pub enum Message {
     CloseTrackContextMenu,
     EscapePressed,
     JumpQueueIndex(usize),
+    QueueViewport(scrollable::Viewport),
+    QueueHover(usize, bool),
+    QueueRowClicked(usize),
+    StartQueueDrag(usize),
+    FinishQueueDrag(bool),
+    RemoveQueueRow(usize),
+    ClearQueue,
+    OpenQueueTrackContext(usize),
     CycleRepeatMode,
     ToggleAutoplay,
     TogglePause,
@@ -314,6 +434,17 @@ pub enum Message {
     AdjustLyricOffset(i64),
     ResetLyricOffset,
     SeekToLyricLine(u64),
+    LyricViewport {
+        viewport: scrollable::Viewport,
+        manual: bool,
+    },
+    LyricAnchorResolved {
+        index: usize,
+        target: Option<f32>,
+    },
+    LyricResumeTimer,
+    ResumeLyricScroll,
+    ChangeLyricFontSize(i8),
     RetryLyrics,
     ToggleUnofficialLyricsProviders,
     ToggleLyricsSettingsPopup,
@@ -330,6 +461,14 @@ pub enum Message {
     SetThemeMode(ThemeMode),
     ToggleThemeMode,
     SetSurfaceStyle(SurfaceStyle),
+    SetAppTheme(AppTheme),
+    ToggleVisualizer,
+    ToggleArtworkOnly,
+    OpenCommandPalette,
+    CloseCommandPalette,
+    CommandPaletteInputChanged(String),
+    CommandPaletteExecute(CommandAction),
+    CommandPaletteSubmit,
     SystemEventReceived(SystemEvent),
     WindowCloseRequested(window::Id),
     MainWindowResolved(Option<window::Id>),
@@ -347,12 +486,22 @@ pub enum Message {
 
 struct YouRustApp {
     section: NavSection,
+    settings_tab: SettingsTab,
+    selected_home_mood: Option<&'static str>,
     detail: DetailView,
     library_tab: LibraryTab,
     theme_mode: ThemeMode,
     surface_style: SurfaceStyle,
+    app_theme: AppTheme,
     ui_font: UiFont,
+    visualizer_enabled: bool,
+    artwork_only_mode: bool,
+    vinyl_angle_rad: f32,
+    command_palette_open: bool,
+    command_palette_query: String,
+    command_palette_input_id: text_input::Id,
     app_config: AppConfig,
+    config_path: PathBuf,
     search_query: String,
     search_request_seq: u64,
     searching: bool,
@@ -383,10 +532,21 @@ struct YouRustApp {
     counterpart_cache: HashMap<String, Option<String>>,
     resolving_counterpart_for: Option<String>,
     queue_tracks: Vec<TrackSummary>,
+    queue_viewport: Option<scrollable::Viewport>,
+    queue_hovered: Option<usize>,
+    queue_drag: Option<usize>,
+    queue_click: Option<(usize, Instant)>,
+    queue_clear_pending: bool,
     queue_index: Option<usize>,
+    shuffled_indices: Option<Vec<usize>>,
     repeat_mode: RepeatMode,
+    player_progress_hovered: bool,
+    last_audible_volume: u8,
+    shell_history: Vec<ShellRoute>,
+    shell_history_index: usize,
     autoplay_enabled: bool,
-    autoplay_pending_seed: Option<String>,
+    autoplay_request_serial: u64,
+    autoplay_pending_request: Option<u64>,
     up_next_request_seq: u64,
     up_next_seed_id: Option<String>,
     up_next_loading: bool,
@@ -395,9 +555,13 @@ struct YouRustApp {
     current_artist: String,
     current_album: Option<String>,
     current_thumb_url: Option<String>,
+    dock_cover: Option<image::Handle>,
     current_large_cover_url: Option<String>,
-    current_large_cover_candidates: Vec<String>,
+    current_cover_thumbnails: Vec<Thumbnail>,
+    current_cover_album: Option<AlbumId>,
     current_large_cover: Option<LargeCoverArt>,
+    cover_glow: Option<image::Handle>,
+    cover_reveal_started: Option<Instant>,
     loading_large_cover_url: Option<String>,
     now_playing_open: bool,
     now_playing_tab: NowPlayingTab,
@@ -410,6 +574,7 @@ struct YouRustApp {
     section_anim_start: Option<Instant>,
     drawer_anim_start: Option<Instant>,
     play_pulse_start: Option<Instant>,
+    favorite_pulse_start: Option<Instant>,
     eq_phase_secs: f32,
     window_focused: bool,
     window_minimized: bool,
@@ -436,6 +601,9 @@ struct YouRustApp {
     lyrics_scroll_from_y: f32,
     lyrics_scroll_target_y: f32,
     lyrics_scroll_anim_start: Option<Instant>,
+    lyrics_viewport: Option<scrollable::Viewport>,
+    lyrics_manual_until: Option<Instant>,
+    lyric_blur: RefCell<LyricBlurCache>,
     demo_lyrics_mode: bool,
     position_secs: f64,
     position_updated_at: Instant,
@@ -477,10 +645,15 @@ impl YouRustApp {
             Some(Box::new(ytm_plain)),
         ));
         let session_store = Arc::new(SessionStore::new(&init.data_dir));
-        let auth_status = session_store.status();
-
-        let (loaded_auth, temp_cookie, initial_cookie_path) =
-            load_auth_artifacts(&session_store, &init.data_dir);
+        let (auth_status, (loaded_auth, temp_cookie, initial_cookie_path)) =
+            if cfg!(test) || init.demo_lyrics {
+                (SessionStatus::default(), (None, None, None))
+            } else {
+                (
+                    session_store.status(),
+                    load_auth_artifacts(&session_store, &init.data_dir),
+                )
+            };
         source.set_auth_cookies(loaded_auth);
 
         let player_cfg = PlayerConfig {
@@ -531,15 +704,28 @@ impl YouRustApp {
         set_active_ui_font(ui_font);
         let surface_style = init.app_config.general.surface_style;
         set_active_surface_style(surface_style);
+        let app_theme = init.app_config.general.app_theme;
+        set_active_app_theme(app_theme);
+        let visualizer_enabled = init.app_config.general.visualizer_enabled;
 
         let mut app = Self {
-            section: NavSection::Search,
+            section: NavSection::ListenNow,
+            settings_tab: SettingsTab::Account,
+            selected_home_mood: None,
             detail: DetailView::None,
             library_tab: LibraryTab::Liked,
             theme_mode: init.app_config.general.theme,
             surface_style,
+            app_theme,
             ui_font,
+            visualizer_enabled,
+            artwork_only_mode: false,
+            vinyl_angle_rad: 0.0,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_input_id: text_input::Id::new("command-palette-input"),
             app_config: init.app_config.clone(),
+            config_path: init.data_dir.join("config.toml"),
             search_query: String::new(),
             search_request_seq: 0,
             searching: false,
@@ -570,10 +756,29 @@ impl YouRustApp {
             counterpart_cache: HashMap::new(),
             resolving_counterpart_for: None,
             queue_tracks: Vec::new(),
+            queue_viewport: None,
+            queue_hovered: None,
+            queue_drag: None,
+            queue_click: None,
+            queue_clear_pending: false,
             queue_index: None,
-            repeat_mode: RepeatMode::Off,
+            shuffled_indices: None,
+            repeat_mode: init.app_config.playback.order.into(),
+            player_progress_hovered: false,
+            last_audible_volume: if init.app_config.playback.volume == 0 {
+                crate::config::PlaybackConfig::default().volume
+            } else {
+                init.app_config.playback.volume
+            },
+            shell_history: vec![if init.start_in_now_playing {
+                ShellRoute::NowPlaying
+            } else {
+                ShellRoute::Section(NavSection::ListenNow)
+            }],
+            shell_history_index: 0,
             autoplay_enabled: true,
-            autoplay_pending_seed: None,
+            autoplay_request_serial: 0,
+            autoplay_pending_request: None,
             up_next_request_seq: 0,
             up_next_seed_id: None,
             up_next_loading: false,
@@ -582,9 +787,13 @@ impl YouRustApp {
             current_artist,
             current_album: None,
             current_thumb_url: None,
+            dock_cover: None,
             current_large_cover_url: None,
-            current_large_cover_candidates: Vec::new(),
+            current_cover_thumbnails: Vec::new(),
+            current_cover_album: None,
             current_large_cover: None,
+            cover_glow: None,
+            cover_reveal_started: None,
             loading_large_cover_url: None,
             now_playing_open: init.start_in_now_playing,
             now_playing_tab: NowPlayingTab::Lyrics,
@@ -597,6 +806,7 @@ impl YouRustApp {
             section_anim_start: None,
             drawer_anim_start: None,
             play_pulse_start: None,
+            favorite_pulse_start: None,
             eq_phase_secs: 0.0,
             window_focused: true,
             window_minimized: false,
@@ -623,6 +833,9 @@ impl YouRustApp {
             lyrics_scroll_from_y: 0.0,
             lyrics_scroll_target_y: 0.0,
             lyrics_scroll_anim_start: None,
+            lyrics_viewport: None,
+            lyrics_manual_until: None,
+            lyric_blur: RefCell::default(),
             demo_lyrics_mode: init.demo_lyrics,
             position_secs: 0.0,
             position_updated_at: now,
@@ -643,13 +856,20 @@ impl YouRustApp {
             last_discord_key: None,
         };
 
+        if let Some(player) = &app.player {
+            let _ = player.set_repeat(app.repeat_mode);
+        }
+
         if init.system_integration {
             app.start_system_integrations(&init.app_config);
         }
 
         if let Some(url) = init.autoplay_url {
             if let Some(ref player) = app.player {
-                let item = QueueItem::from_url(url.clone());
+                let mut item = QueueItem::from_url(url.clone());
+                if !app.demo_lyrics_mode {
+                    item.id = extract_youtube_video_id(&url);
+                }
                 if let Err(err) = player.set_queue(vec![item], 0) {
                     app.status_message = Some(format!("Không thể phát URL khởi động: {err}"));
                 } else if !app.demo_lyrics_mode {
@@ -660,6 +880,13 @@ impl YouRustApp {
         }
 
         let mut init_tasks = vec![window::get_oldest().map(Message::MainWindowResolved)];
+        if init.system_integration
+            && !init.demo_lyrics
+            && !init.start_in_now_playing
+            && init.exit_after_secs.is_none()
+        {
+            init_tasks.push(app.load_section_if_needed(false));
+        }
         if let Some(secs) = init.exit_after_secs {
             init_tasks.push(Task::perform(
                 tokio::time::sleep(Duration::from_secs(secs)),
@@ -789,6 +1016,8 @@ impl YouRustApp {
         self.pause_all_animations();
         // Release decoded artwork buffers while hidden in the tray to lower idle memory.
         self.current_large_cover = None;
+        self.cover_glow = None;
+        self.lyric_blur.get_mut().clear();
         self.loading_large_cover_url = None;
         let keep_thumb = self.current_thumb_url.clone();
         self.thumbnails
@@ -925,6 +1154,16 @@ impl YouRustApp {
         let events_sub = event::listen_with(filter_window_and_escape);
         let close_sub = window::close_requests().map(Message::WindowCloseRequested);
         let mut subs = vec![player_sub, events_sub, close_sub];
+        if self.queue_drag.is_some() {
+            subs.push(event::listen_with(|event, _, _| match event {
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    Some(Message::FinishQueueDrag(true))
+                }
+                Event::Mouse(mouse::Event::CursorLeft)
+                | Event::Window(window::Event::Unfocused) => Some(Message::FinishQueueDrag(false)),
+                _ => None,
+            }));
+        }
         if self.system.is_some() {
             let sys_slot = Arc::clone(&self.system_rx);
             subs.push(Subscription::run_with_id(
@@ -958,10 +1197,10 @@ impl YouRustApp {
             ));
         }
         if self.has_active_animation() {
-            let interval_ms = if self.is_micro_animating() {
-                16
-            } else if self.is_full_live_animating() {
+            let interval_ms = if self.is_full_live_animating() {
                 33
+            } else if self.is_micro_animating() {
+                16
             } else {
                 66
             };
@@ -1000,7 +1239,9 @@ impl YouRustApp {
             || self.section_anim_start.is_some()
             || self.drawer_anim_start.is_some()
             || self.play_pulse_start.is_some()
+            || self.favorite_pulse_start.is_some()
             || self.lyrics_scroll_anim_start.is_some()
+            || self.cover_reveal_started.is_some()
             || self.active_line_anim_start.is_some()
     }
 
@@ -1036,8 +1277,9 @@ impl YouRustApp {
         match self.palette_anim_start {
             Some(start) => {
                 let raw = (now.saturating_duration_since(start).as_secs_f32()
-                    / PALETTE_TRANSITION_SECS)
-                    .clamp(0.0, 1.0);
+                    / Duration::from_millis(SHELL.motion.duration_ms.background_crossfade)
+                        .as_secs_f32())
+                .clamp(0.0, 1.0);
                 let t = ease_out_quint(raw);
                 self.palette_from.lerp(&self.palette_to, t)
             }
@@ -1069,26 +1311,109 @@ impl YouRustApp {
     }
 
     fn right_drawer_width(&self, now: Instant) -> f32 {
-        const DRAWER_FULL_WIDTH: f32 = 276.0;
+        let full_width = SHELL.layout.queue_panel_width;
         match self.drawer_anim_start {
             Some(start) => {
                 let raw = (now.saturating_duration_since(start).as_secs_f32()
-                    / DRAWER_TRANSITION_SECS)
-                    .clamp(0.0, 1.0);
+                    / Duration::from_millis(SHELL.motion.duration_ms.page).as_secs_f32())
+                .clamp(0.0, 1.0);
                 let eased = ease_out_quint(raw);
                 if self.right_drawer_open {
-                    DRAWER_FULL_WIDTH * eased
+                    full_width * eased
                 } else {
-                    DRAWER_FULL_WIDTH * (1.0 - eased)
+                    full_width * (1.0 - eased)
                 }
             }
             None => {
                 if self.right_drawer_open {
-                    DRAWER_FULL_WIDTH
+                    full_width
                 } else {
                     0.0
                 }
             }
+        }
+    }
+
+    fn drawer_available(&self) -> bool {
+        load_window_size().width >= SHELL.size.queue_panel.auto_close_below_window_width
+    }
+
+    fn queue_order(&self) -> Option<&[usize]> {
+        self.shuffled_indices
+            .as_deref()
+            .filter(|order| order.len() == self.queue_tracks.len())
+    }
+
+    fn queue_index_at(&self, position: usize) -> Option<usize> {
+        (position < self.queue_tracks.len())
+            .then(|| self.queue_order().map_or(position, |order| order[position]))
+    }
+
+    fn edit_queue(&mut self, edit: QueueEdit) {
+        let Some(player) = &self.player else { return };
+        if self.queue_clear_pending {
+            return;
+        }
+        if let Err(error) = player.edit_queue(edit) {
+            self.status_message = Some(format!("Không sửa được hàng chờ: {error}"));
+            return;
+        }
+        match edit {
+            QueueEdit::Move { from, to }
+                if from < self.queue_tracks.len() && to < self.queue_tracks.len() =>
+            {
+                if self.queue_order().is_some() {
+                    if let Some(order) = &mut self.shuffled_indices {
+                        if let (Some(source), Some(destination)) = (
+                            order.iter().position(|&index| index == from),
+                            order.iter().position(|&index| index == to),
+                        ) {
+                            order.remove(source);
+                            order.insert(destination, from);
+                        }
+                    }
+                } else if self.repeat_mode != RepeatMode::Shuffle {
+                    let track = self.queue_tracks.remove(from);
+                    self.queue_tracks.insert(to, track);
+                    self.queue_index = self
+                        .queue_index
+                        .map(|index| QueueEdit::index_after_move(index, from, to));
+                }
+            }
+            QueueEdit::Remove(index) if index < self.queue_tracks.len() => {
+                self.queue_tracks.remove(index);
+                self.queue_index = self.queue_index.and_then(|current| {
+                    (current != index).then_some(current - usize::from(current > index))
+                });
+                if let Some(order) = &mut self.shuffled_indices {
+                    order.retain(|&item| item != index);
+                    for item in order {
+                        *item -= usize::from(*item > index);
+                    }
+                }
+            }
+            QueueEdit::KeepCurrent => {
+                self.queue_clear_pending = true;
+                self.autoplay_pending_request = None;
+                self.up_next_request_seq = self.up_next_request_seq.wrapping_add(1);
+                self.up_next_seed_id = None;
+                self.up_next_loading = false;
+            }
+            _ => {}
+        }
+        self.queue_click = None;
+        self.queue_hovered = None;
+    }
+
+    fn sidebar_collapsed(&self) -> bool {
+        load_window_size().width < SHELL.size.sidebar.collapse_below_window_width
+    }
+
+    fn sidebar_width(&self) -> f32 {
+        if self.sidebar_collapsed() {
+            SHELL.layout.sidebar_collapsed_width
+        } else {
+            SHELL.layout.sidebar_width
         }
     }
 
@@ -1097,8 +1422,7 @@ impl YouRustApp {
             return;
         }
         let now = Instant::now();
-        if self.window_focused
-            && self.now_playing_open
+        if self.is_window_visible_and_active()
             && self.effective_effect_preset() != LyricEffectPreset::Off
         {
             self.palette_from = self.current_palette(now);
@@ -1112,8 +1436,22 @@ impl YouRustApp {
     }
 
     fn settle_animations(&mut self, now: Instant) {
+        if self.cover_reveal_started.is_some_and(|start| {
+            now.saturating_duration_since(start)
+                >= Duration::from_millis(SHELL.motion.duration_ms.standard)
+        }) {
+            self.cover_reveal_started = None;
+        }
+        if self.favorite_pulse_start.is_some_and(|start| {
+            now.saturating_duration_since(start)
+                >= Duration::from_millis(SHELL.motion.duration_ms.micro)
+        }) {
+            self.favorite_pulse_start = None;
+        }
         if let Some(start) = self.palette_anim_start {
-            if now.saturating_duration_since(start).as_secs_f32() >= PALETTE_TRANSITION_SECS {
+            if now.saturating_duration_since(start)
+                >= Duration::from_millis(SHELL.motion.duration_ms.background_crossfade)
+            {
                 self.palette_from = self.palette_to;
                 self.palette_anim_start = None;
             }
@@ -1124,12 +1462,13 @@ impl YouRustApp {
             }
         }
         if let Some(start) = self.lyrics_scroll_anim_start {
-            let raw = now.saturating_duration_since(start).as_secs_f32() / LYRIC_SCROLL_ANIM_SECS;
+            let raw = now.saturating_duration_since(start).as_secs_f32()
+                / Duration::from_millis(SHELL.motion.duration_ms.lyric_line).as_secs_f32();
             if raw >= 1.0 {
                 self.lyrics_scroll_current_y = self.lyrics_scroll_target_y;
                 self.lyrics_scroll_anim_start = None;
             } else {
-                let eased = ease_out_quint(raw);
+                let eased = ease_out_expo(raw);
                 self.lyrics_scroll_current_y = self.lyrics_scroll_from_y
                     + (self.lyrics_scroll_target_y - self.lyrics_scroll_from_y) * eased;
             }
@@ -1145,7 +1484,9 @@ impl YouRustApp {
             }
         }
         if let Some(start) = self.drawer_anim_start {
-            if now.saturating_duration_since(start).as_secs_f32() >= DRAWER_TRANSITION_SECS {
+            if now.saturating_duration_since(start)
+                >= Duration::from_millis(SHELL.motion.duration_ms.page)
+            {
                 self.drawer_anim_start = None;
             }
         }
@@ -1184,14 +1525,15 @@ impl YouRustApp {
         self.section_anim_start = None;
         self.drawer_anim_start = None;
         self.play_pulse_start = None;
+        self.favorite_pulse_start = None;
         self.prev_active_lyric_line = None;
         self.active_line_anim_start = None;
-        self.lyrics_scroll_current_y = self.lyrics_scroll_target_y;
         self.lyrics_scroll_anim_start = None;
+        self.cover_reveal_started = None;
     }
 
     fn ensure_large_cover_loaded(&mut self) -> Task<Message> {
-        if !self.now_playing_open && !self.mini_mode {
+        if self.window_hidden || (!self.now_playing_open && !self.mini_mode) {
             return Task::none();
         }
         let Some(ref target_url) = self.current_large_cover_url else {
@@ -1209,33 +1551,30 @@ impl YouRustApp {
         }
 
         let url = target_url.clone();
-        let candidates = if self.current_large_cover_candidates.is_empty() {
-            vec![url.clone()]
-        } else {
-            self.current_large_cover_candidates.clone()
+        let Some(track_id) = self.current_track_id.clone() else {
+            return Task::none();
         };
-        let track_id = self.current_track_id.clone();
+        let thumbnails = self.current_cover_thumbnails.clone();
+        let album = self.current_cover_album.clone();
         let source = Arc::clone(&self.source);
         self.loading_large_cover_url = Some(url.clone());
 
         Task::perform(
             async move {
+                let track = TrackId(track_id.clone());
                 let cover = tokio::task::spawn_blocking(move || {
-                    for candidate in candidates {
-                        if let Ok(raw) = source.fetch_cover_art(&candidate) {
-                            if let Some(prepared) =
-                                prepare_large_cover(&raw, LARGE_COVER_MAX_PX, 0.055)
-                            {
-                                return Some(prepared);
-                            }
-                        }
-                    }
-                    None
+                    load_current_cover(
+                        &*source,
+                        &track,
+                        album.as_ref(),
+                        &thumbnails,
+                        LARGE_COVER_MAX_PX,
+                    )
                 })
                 .await
                 .ok()
                 .flatten();
-                (track_id, url, cover)
+                (Some(track_id), url, cover)
             },
             |(track_id, url, cover)| Message::LargeCoverLoaded {
                 track_id,
@@ -1322,38 +1661,28 @@ impl YouRustApp {
         }
         self.prev_active_lyric_line = self.last_active_lyric_line;
         self.last_active_lyric_line = active;
-        if let Some(idx) = active {
-            if self.effective_effect_preset() == LyricEffectPreset::Full
-                && self.is_window_visible_and_active()
-            {
-                self.active_line_anim_start = Some(Instant::now());
-            } else {
-                self.active_line_anim_start = None;
-            }
-            let denom = doc.lines.len().saturating_sub(1).max(1) as f32;
-            let y = (idx as f32 / denom).clamp(0.0, 1.0);
-            if self.effective_effect_preset() == LyricEffectPreset::Off
-                || !self.is_window_visible_and_active()
-            {
-                self.lyrics_scroll_anim_start = None;
-                self.lyrics_scroll_current_y = y;
-                self.lyrics_scroll_target_y = y;
-                return scrollable::snap_to(
-                    self.lyrics_scroll_id.clone(),
-                    RelativeOffset { x: 0.0, y },
-                );
-            }
-            if (y - self.lyrics_scroll_current_y).abs() <= 1e-4 {
-                self.lyrics_scroll_anim_start = None;
-                self.lyrics_scroll_current_y = y;
-                self.lyrics_scroll_target_y = y;
-                return Task::none();
-            }
-            self.lyrics_scroll_from_y = self.lyrics_scroll_current_y;
-            self.lyrics_scroll_target_y = y;
-            self.lyrics_scroll_anim_start = Some(Instant::now());
+        self.active_line_anim_start = None;
+        self.request_lyric_anchor()
+    }
+
+    fn request_lyric_anchor(&self) -> Task<Message> {
+        if !self.now_playing_open || self.lyrics_manual_until.is_some() || self.window_hidden {
+            return Task::none();
         }
-        Task::none()
+        let Some(index) = self.last_active_lyric_line else {
+            return Task::none();
+        };
+        lyric_anchor(self.lyrics_scroll_id.clone(), index)
+            .map(move |target| Message::LyricAnchorResolved { index, target })
+    }
+
+    fn scroll_lyrics_to(&self, y: f32) -> Task<Message> {
+        scrollable::scroll_to(self.lyrics_scroll_id.clone(), AbsoluteOffset { x: 0.0, y })
+    }
+
+    fn resume_lyric_scroll(&mut self) -> Task<Message> {
+        self.lyrics_manual_until = None;
+        self.request_lyric_anchor()
     }
 
     fn sync_auth_to_services(&mut self) {
@@ -1511,8 +1840,14 @@ impl YouRustApp {
 
         let queue_items: Vec<QueueItem> = tracks.iter().map(track_to_queue_item).collect();
         self.queue_tracks = tracks;
+        self.queue_clear_pending = false;
+        self.queue_viewport = None;
+        self.queue_hovered = None;
+        self.queue_drag = None;
+        self.queue_click = None;
         self.queue_index = Some(idx);
-        self.autoplay_pending_seed = None;
+        self.shuffled_indices = None;
+        self.autoplay_pending_request = None;
         self.up_next_request_seq = self.up_next_request_seq.wrapping_add(1);
         self.up_next_seed_id = None;
         self.up_next_loading = false;
@@ -1592,6 +1927,13 @@ impl YouRustApp {
             select_sharp_thumb_candidates(&track.thumbnails, THUMB_FETCH_PX).map(|(k, _)| k);
 
         if track_changed {
+            self.autoplay_pending_request = None;
+            self.favorite_pulse_start = None;
+            self.lyrics_viewport = None;
+            self.lyrics_manual_until = None;
+            self.lyrics_scroll_anim_start = None;
+            self.lyrics_scroll_current_y = 0.0;
+            self.lyric_blur.get_mut().clear();
             self.current_lyrics = None;
             self.lyrics_query = None;
             self.lyrics_loading = false;
@@ -1600,21 +1942,24 @@ impl YouRustApp {
             self.prev_active_lyric_line = None;
             self.active_line_anim_start = None;
         }
-
-        let (upgraded, candidates) =
-            match select_sharp_thumb_candidates(&track.thumbnails, LARGE_COVER_FETCH_PX) {
-                Some((key, cands)) => (Some(key), cands),
-                None => (None, Vec::new()),
-            };
-        if upgraded != self.current_large_cover_url {
+        let upgraded = select_sharp_thumb_candidates(&track.thumbnails, LARGE_COVER_FETCH_PX)
+            .map(|(key, _)| key)
+            .or_else(|| video_artwork_url(&track.id));
+        self.current_cover_thumbnails.clone_from(&track.thumbnails);
+        self.current_cover_album = track.album.as_ref().and_then(|album| album.id.clone());
+        if track_changed || upgraded != self.current_large_cover_url {
             // Release previous track's large cover immediately to avoid retaining unused RGBA memory.
             self.current_large_cover = None;
+            self.cover_glow = None;
+            self.cover_reveal_started = None;
             self.loading_large_cover_url = None;
             self.current_large_cover_url = upgraded;
-            self.current_large_cover_candidates = candidates;
             if self.current_large_cover_url.is_none() {
                 self.start_palette_transition(DynamicPalette::default_dark());
             }
+        }
+        if track_changed {
+            self.refresh_dock_cover();
         }
 
         self.position_secs = 0.0;
@@ -1630,9 +1975,71 @@ impl YouRustApp {
         self.page_anim_start = None;
     }
 
+    fn refresh_dock_cover(&mut self) {
+        self.dock_cover = None;
+        let Some(image::Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        }) = self
+            .current_thumb_url
+            .as_ref()
+            .and_then(|url| self.thumbnails.get(url))
+        else {
+            return;
+        };
+        let side = width.min(height);
+        let edge = ((*side as f32 / SHELL.layout.shell.cover_zoom) as u32).max(1);
+        let (x, y) = ((*width - edge) / 2, (*height - edge) / 2);
+        let mut square = Vec::with_capacity((edge * edge * 4) as usize);
+        for row in y..y + edge {
+            let start = ((row * width + x) * 4) as usize;
+            square.extend_from_slice(&pixels[start..start + (edge * 4) as usize]);
+        }
+        let palette = extract_palette_from_rgba(edge, edge, &square);
+        self.dock_cover = Some(image::Handle::from_rgba(edge, edge, square));
+        if self.current_large_cover.is_none() {
+            self.start_palette_transition(palette);
+        }
+    }
+
+    fn detail_route(&self) -> ShellRoute {
+        match &self.detail {
+            DetailView::None => ShellRoute::Section(self.section),
+            DetailView::Album(album) => ShellRoute::Album(album.id.clone()),
+            DetailView::Artist(artist) => ShellRoute::Artist(artist.id.clone()),
+            DetailView::Playlist(playlist) => ShellRoute::Playlist(playlist.id.clone()),
+        }
+    }
+
+    fn record_shell_route(&mut self, route: ShellRoute) {
+        const MAX_HISTORY: usize = 32;
+        if self.shell_history.get(self.shell_history_index) == Some(&route) {
+            return;
+        }
+        self.shell_history.truncate(self.shell_history_index + 1);
+        self.shell_history.push(route);
+        if self.shell_history.len() > MAX_HISTORY {
+            self.shell_history.remove(0);
+        }
+        self.shell_history_index = self.shell_history.len() - 1;
+    }
+
+    fn open_shell_route(&mut self, route: ShellRoute) -> Task<Message> {
+        let message = match route {
+            ShellRoute::Section(section) => Message::SelectSection(section),
+            ShellRoute::Album(id) => Message::OpenAlbum(id),
+            ShellRoute::Artist(id) => Message::OpenArtist(id),
+            ShellRoute::Playlist(id) => Message::OpenPlaylist(id),
+            ShellRoute::NowPlaying if !self.now_playing_open => Message::ToggleNowPlaying,
+            ShellRoute::NowPlaying => return Task::none(),
+        };
+        self.update(message)
+    }
+
     fn save_app_config(&self) {
-        let cfg_path = self.data_dir.join("config.toml");
-        if let Err(err) = self.app_config.save_to_path(&cfg_path) {
+        if let Err(err) = self.app_config.save_to_path(&self.config_path) {
             warn!("failed to save preference to config.toml: {err}");
         }
     }
@@ -1652,7 +2059,67 @@ impl YouRustApp {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::NavigateHistory(forward) => {
+                let next = if forward {
+                    (self.shell_history_index + 1 < self.shell_history.len())
+                        .then_some(self.shell_history_index + 1)
+                } else {
+                    self.shell_history_index.checked_sub(1)
+                };
+                if let Some(next) = next {
+                    self.shell_history_index = next;
+                    return self.open_shell_route(self.shell_history[next].clone());
+                }
+                Task::none()
+            }
+            Message::WindowControl(control) => {
+                let Some(id) = self.main_window_id else {
+                    return Task::none();
+                };
+                match control {
+                    WindowControl::Drag => window::drag(id),
+                    WindowControl::Minimize => {
+                        self.window_minimized = true;
+                        self.pause_all_animations();
+                        window::minimize(id, true)
+                    }
+                    WindowControl::Maximize => window::toggle_maximize(id),
+                    WindowControl::Close => self.update(Message::WindowCloseRequested(id)),
+                    WindowControl::Resize(edge) => resize_native_window(id, edge),
+                }
+            }
+            Message::EnforceWindowMinimum(size) => {
+                if !self.mini_mode {
+                    if let Some(id) = self.main_window_id {
+                        let min = SHELL.size.window_min();
+                        return window::resize(
+                            id,
+                            Size::new(size.width.max(min.width), size.height.max(min.height)),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::PlayerProgressHovered(hovered) => {
+                self.player_progress_hovered = hovered;
+                Task::none()
+            }
+            Message::ToggleMute => self.update(Message::VolumeChanged(if self.volume == 0 {
+                self.last_audible_volume
+            } else {
+                0
+            })),
+            Message::ScrollVolume(delta) => {
+                let dy = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => y,
+                };
+                let step = (dy.signum() * 4.0) as i16;
+                self.update(Message::VolumeChanged(
+                    (i16::from(self.volume) + step).clamp(0, 100) as u8,
+                ))
+            }
             Message::SelectSection(section) => {
+                self.record_shell_route(ShellRoute::Section(section));
                 if self.now_playing_open
                     || self.section != section
                     || !matches!(self.detail, DetailView::None)
@@ -1661,21 +2128,63 @@ impl YouRustApp {
                 }
                 self.close_now_playing_immediate();
                 self.section = section;
+                if section != NavSection::Search {
+                    self.selected_home_mood = None;
+                }
                 self.detail = DetailView::None;
                 self.track_context_menu = None;
                 self.load_section_if_needed(false)
             }
+            Message::SelectSettingsTab(tab) => {
+                self.settings_tab = tab;
+                self.track_context_menu = None;
+                Task::none()
+            }
+            Message::OpenSettingsTab(tab) => {
+                self.settings_tab = tab;
+                self.update(Message::SelectSection(NavSection::Settings))
+            }
+            Message::SelectHomeMood(mood) => {
+                self.selected_home_mood = mood;
+                self.track_context_menu = None;
+                match mood {
+                    None => {
+                        self.record_shell_route(ShellRoute::Section(NavSection::ListenNow));
+                        self.close_now_playing_immediate();
+                        self.section = NavSection::ListenNow;
+                        self.detail = DetailView::None;
+                        self.load_section_if_needed(false)
+                    }
+                    Some(query) => {
+                        self.search_query = query.to_string();
+                        self.search_request_seq = self.search_request_seq.wrapping_add(1);
+                        let seq = self.search_request_seq;
+                        self.launch_search(query.to_string(), seq, 6)
+                    }
+                }
+            }
             Message::CloseDetail => {
+                self.record_shell_route(ShellRoute::Section(self.section));
                 self.detail = DetailView::None;
                 self.track_context_menu = None;
                 self.trigger_section_transition();
                 Task::none()
             }
             Message::RefreshCurrentPage => {
-                self.detail = DetailView::None;
-                self.load_section_if_needed(true)
+                if self.now_playing_open {
+                    return self.update(Message::RetryLyrics);
+                }
+                match self.detail_route() {
+                    ShellRoute::Section(NavSection::Search) => self.update(Message::SubmitSearch),
+                    ShellRoute::Section(_) => self.load_section_if_needed(true),
+                    route => self.open_shell_route(route),
+                }
             }
             Message::SelectLibraryTab(tab) => {
+                self.record_shell_route(ShellRoute::Section(NavSection::Library));
+                self.close_now_playing_immediate();
+                self.section = NavSection::Library;
+                self.detail = DetailView::None;
                 self.library_tab = tab;
                 self.load_section_if_needed(false)
             }
@@ -1693,6 +2202,7 @@ impl YouRustApp {
                     return Task::none();
                 }
                 let seq = self.search_request_seq;
+                self.record_shell_route(ShellRoute::Section(NavSection::Search));
                 self.close_now_playing_immediate();
                 self.section = NavSection::Search;
                 self.detail = DetailView::None;
@@ -1866,6 +2376,7 @@ impl YouRustApp {
                 }
             }
             Message::OpenAlbum(id) => {
+                self.record_shell_route(ShellRoute::Album(id.clone()));
                 self.close_now_playing_immediate();
                 self.loading_page = true;
                 self.status_message = Some("Đang tải album...".to_string());
@@ -1879,6 +2390,11 @@ impl YouRustApp {
                 self.loading_page = false;
                 match res {
                     Ok(album) => {
+                        if self.shell_history.get(self.shell_history_index)
+                            != Some(&ShellRoute::Album(album.id.clone()))
+                        {
+                            return Task::none();
+                        }
                         self.status_message = Some(format!(
                             "Album: {} ({} bài)",
                             album.title,
@@ -1903,6 +2419,7 @@ impl YouRustApp {
                 }
             }
             Message::OpenArtist(id) => {
+                self.record_shell_route(ShellRoute::Artist(id.clone()));
                 self.close_now_playing_immediate();
                 self.loading_page = true;
                 self.status_message = Some("Đang tải nghệ sĩ...".to_string());
@@ -1916,6 +2433,11 @@ impl YouRustApp {
                 self.loading_page = false;
                 match res {
                     Ok(artist) => {
+                        if self.shell_history.get(self.shell_history_index)
+                            != Some(&ShellRoute::Artist(artist.id.clone()))
+                        {
+                            return Task::none();
+                        }
                         self.status_message = Some(format!("Nghệ sĩ: {}", artist.name));
                         let mut pairs = collect_thumb_candidates_from_tracks(&artist.top_tracks);
                         if let Some(p) =
@@ -1943,6 +2465,7 @@ impl YouRustApp {
                 }
             }
             Message::OpenPlaylist(id) => {
+                self.record_shell_route(ShellRoute::Playlist(id.clone()));
                 self.close_now_playing_immediate();
                 self.loading_page = true;
                 self.status_message = Some("Đang tải playlist...".to_string());
@@ -1956,6 +2479,11 @@ impl YouRustApp {
                 self.loading_page = false;
                 match res {
                     Ok(pl) => {
+                        if self.shell_history.get(self.shell_history_index)
+                            != Some(&ShellRoute::Playlist(pl.id.clone()))
+                        {
+                            return Task::none();
+                        }
                         self.status_message =
                             Some(format!("Playlist: {} ({} bài)", pl.title, pl.tracks.len()));
                         let mut pairs = collect_thumb_candidates_from_tracks(&pl.tracks);
@@ -1982,19 +2510,24 @@ impl YouRustApp {
                 Task::perform(
                     async move { spawn_blocking_source(move || source.get_radio_queue(&seed_id)).await },
                     |result| Message::RadioLoaded {
-                        auto_append: false,
+                        autoplay_request: None,
                         result,
                     },
                 )
             }
             Message::RadioLoaded {
-                auto_append,
+                autoplay_request,
                 result,
             } => {
-                self.autoplay_pending_seed = None;
+                if let Some(request) = autoplay_request {
+                    if self.autoplay_pending_request != Some(request) {
+                        return Task::none();
+                    }
+                    self.autoplay_pending_request = None;
+                }
                 match result {
                     Ok(tracks) if !tracks.is_empty() => {
-                        if auto_append {
+                        if autoplay_request.is_some() {
                             let existing: HashSet<String> =
                                 self.queue_tracks.iter().map(|t| t.id.0.clone()).collect();
                             let fresh: Vec<TrackSummary> = tracks
@@ -2084,6 +2617,12 @@ impl YouRustApp {
                     Ok(()) => {
                         match target {
                             LikeStatus::Liked => {
+                                if self.current_track_id.as_ref() == Some(&track_id)
+                                    && self.is_window_visible_and_active()
+                                    && self.effective_effect_preset() != LyricEffectPreset::Off
+                                {
+                                    self.favorite_pulse_start = Some(Instant::now());
+                                }
                                 self.liked_track_ids.insert(track_id);
                                 self.status_message = Some("Đã thêm vào Bài đã thích.".to_string());
                             }
@@ -2104,6 +2643,7 @@ impl YouRustApp {
             Message::ThumbnailLoaded { url, thumb } => {
                 self.loading_thumbs.remove(&url);
                 if let Some(prepared) = thumb {
+                    let is_current = self.current_thumb_url.as_deref() == Some(url.as_str());
                     if self.thumbnails.len() >= MAX_MEM_THUMBNAILS {
                         let keep = self.current_thumb_url.clone();
                         self.thumbnails
@@ -2113,6 +2653,9 @@ impl YouRustApp {
                         url,
                         image::Handle::from_rgba(prepared.width, prepared.height, prepared.rgba),
                     );
+                    if is_current {
+                        self.refresh_dock_cover();
+                    }
                 }
                 Task::none()
             }
@@ -2194,7 +2737,13 @@ impl YouRustApp {
                     }
                 }
             }
+            Message::JumpQueueIndex(_) | Message::EnqueueTrack(_) | Message::PlayNextTrack(_)
+                if self.queue_clear_pending =>
+            {
+                Task::none()
+            }
             Message::EnqueueTrack(track) => {
+                self.autoplay_pending_request = None;
                 self.track_context_menu = None;
                 let title = track.title.clone();
                 let thumb_task = self.schedule_thumbnails_from_tracks(std::slice::from_ref(&track));
@@ -2209,6 +2758,7 @@ impl YouRustApp {
                 thumb_task
             }
             Message::PlayNextTrack(track) => {
+                self.autoplay_pending_request = None;
                 self.track_context_menu = None;
                 let title = track.title.clone();
                 let thumb_task = self.schedule_thumbnails_from_tracks(std::slice::from_ref(&track));
@@ -2282,6 +2832,11 @@ impl YouRustApp {
                 Task::none()
             }
             Message::EscapePressed => {
+                if self.command_palette_open {
+                    self.command_palette_open = false;
+                    self.command_palette_query.clear();
+                    return Task::none();
+                }
                 if self.track_context_menu.is_some() {
                     self.track_context_menu = None;
                     return Task::none();
@@ -2297,6 +2852,7 @@ impl YouRustApp {
                 self.update(Message::CloseNowPlaying)
             }
             Message::JumpQueueIndex(idx) => {
+                self.autoplay_pending_request = None;
                 if let Some(tr) = self.queue_tracks.get(idx).cloned() {
                     self.apply_current_track_meta(&tr);
                     self.queue_index = Some(idx);
@@ -2312,19 +2868,89 @@ impl YouRustApp {
                 }
                 Task::none()
             }
+            Message::QueueViewport(viewport) => {
+                self.queue_viewport = Some(viewport);
+                if self.queue_drag.is_some() {
+                    let position = load_cursor_pos();
+                    let bounds = viewport.bounds();
+                    self.queue_hovered = bounds
+                        .contains(position)
+                        .then(|| {
+                            let y = position.y - bounds.y + viewport.absolute_offset().y;
+                            (y / SHELL.size.queue_panel.row_height) as usize
+                        })
+                        .and_then(|index| self.queue_index_at(index));
+                }
+                Task::none()
+            }
+            Message::QueueHover(index, entered) => {
+                if entered {
+                    self.queue_hovered = Some(index);
+                } else if self.queue_hovered == Some(index) {
+                    self.queue_hovered = None;
+                }
+                Task::none()
+            }
+            Message::QueueRowClicked(index) => {
+                let now = Instant::now();
+                if self.queue_click.take().is_some_and(|(first, at)| {
+                    first == index
+                        && now.duration_since(at)
+                            <= Duration::from_millis(crate::theme_glass::QUEUE_DOUBLE_CLICK_MS)
+                }) {
+                    return self.update(Message::JumpQueueIndex(index));
+                }
+                self.queue_click = Some((index, now));
+                Task::none()
+            }
+            Message::StartQueueDrag(index) => {
+                self.queue_click = None;
+                self.queue_drag = Some(index);
+                self.queue_hovered = Some(index);
+                Task::none()
+            }
+            Message::FinishQueueDrag(commit) => {
+                if let (Some(from), Some(to)) = (self.queue_drag.take(), self.queue_hovered) {
+                    if commit && from != to {
+                        self.edit_queue(QueueEdit::Move { from, to });
+                    }
+                }
+                Task::none()
+            }
+            Message::RemoveQueueRow(index) => {
+                if self.queue_index != Some(index) {
+                    self.edit_queue(QueueEdit::Remove(index));
+                }
+                Task::none()
+            }
+            Message::ClearQueue => {
+                self.edit_queue(QueueEdit::KeepCurrent);
+                Task::none()
+            }
+            Message::OpenQueueTrackContext(index) => self.update(Message::OpenTrackContextMenu {
+                tracks: self.queue_tracks.clone(),
+                index,
+                use_up_next_radio: false,
+            }),
             Message::CycleRepeatMode => {
                 self.repeat_mode = match self.repeat_mode {
                     RepeatMode::Off => RepeatMode::All,
-                    RepeatMode::All => RepeatMode::One,
-                    RepeatMode::One => RepeatMode::Off,
+                    RepeatMode::All => RepeatMode::Once,
+                    RepeatMode::Once | RepeatMode::One => RepeatMode::Shuffle,
+                    RepeatMode::Shuffle => RepeatMode::Off,
                 };
                 if let Some(ref player) = self.player {
                     let _ = player.set_repeat(self.repeat_mode);
                 }
+                self.app_config.playback.order = self.repeat_mode.into();
+                self.save_app_config();
                 Task::none()
             }
             Message::ToggleAutoplay => {
                 self.autoplay_enabled = !self.autoplay_enabled;
+                if !self.autoplay_enabled {
+                    self.autoplay_pending_request = None;
+                }
                 Task::none()
             }
             Message::TogglePause => {
@@ -2373,6 +2999,9 @@ impl YouRustApp {
             }
             Message::VolumeChanged(vol) => {
                 self.volume = vol.min(100);
+                if self.volume > 0 {
+                    self.last_audible_volume = self.volume;
+                }
                 if let Some(ref player) = self.player {
                     if let Err(err) = player.set_volume(self.volume) {
                         warn!("set_volume failed: {err}");
@@ -2472,6 +3101,11 @@ impl YouRustApp {
             }
             Message::ToggleNowPlaying => {
                 self.now_playing_open = !self.now_playing_open;
+                self.record_shell_route(if self.now_playing_open {
+                    ShellRoute::NowPlaying
+                } else {
+                    self.detail_route()
+                });
                 if !self.now_playing_open {
                     self.lyrics_settings_open = false;
                     self.lyrics_provider_menu_open = false;
@@ -2499,6 +3133,7 @@ impl YouRustApp {
                 self.lyrics_provider_menu_open = false;
                 if self.now_playing_open {
                     self.now_playing_open = false;
+                    self.record_shell_route(self.detail_route());
                     if self.is_window_visible_and_active()
                         && self.effective_effect_preset() != LyricEffectPreset::Off
                     {
@@ -2526,6 +3161,9 @@ impl YouRustApp {
             Message::ToggleRightDrawer => {
                 self.right_drawer_open = !self.right_drawer_open;
                 self.track_context_menu = None;
+                self.queue_hovered = None;
+                self.queue_drag = None;
+                self.queue_click = None;
                 if self.is_window_visible_and_active()
                     && self.effective_effect_preset() != LyricEffectPreset::Off
                 {
@@ -2540,13 +3178,26 @@ impl YouRustApp {
                 url,
                 cover,
             } => {
-                if self.loading_large_cover_url.as_deref() == Some(url.as_str()) {
-                    self.loading_large_cover_url = None;
+                if track_id != self.current_track_id
+                    || self.current_large_cover_url.as_deref() != Some(url.as_str())
+                    || self.loading_large_cover_url.as_deref() != Some(url.as_str())
+                {
+                    return Task::none();
                 }
-                if track_id != self.current_track_id {
+                self.loading_large_cover_url = None;
+                if self.window_hidden || (!self.now_playing_open && !self.mini_mode) {
                     return Task::none();
                 }
                 if let Some(prepared) = cover {
+                    self.cover_glow = Some(baked_cover_glow(prepared.palette));
+                    self.cover_reveal_started = (self.is_window_visible_and_active()
+                        && self.effective_effect_preset() != LyricEffectPreset::Off)
+                        .then(Instant::now);
+                    let vinyl_handle = (self.app_theme == AppTheme::SpinningRecord).then(|| {
+                        let vinyl_rgba =
+                            make_vinyl_disc_rgba(&prepared.rgba, prepared.width, prepared.height);
+                        image::Handle::from_rgba(prepared.width, prepared.height, vinyl_rgba)
+                    });
                     self.current_large_cover = Some(LargeCoverArt {
                         url,
                         handle: image::Handle::from_rgba(
@@ -2554,6 +3205,7 @@ impl YouRustApp {
                             prepared.height,
                             prepared.rgba,
                         ),
+                        vinyl_handle,
                     });
                     self.start_palette_transition(prepared.palette);
                 }
@@ -2569,6 +3221,11 @@ impl YouRustApp {
                             .clamp(0.0, 0.1);
                         if self.is_full_live_animating() {
                             self.shader_elapsed_secs += dt;
+                            self.eq_phase_secs += dt;
+                            if self.app_theme == AppTheme::SpinningRecord {
+                                self.vinyl_angle_rad = (self.vinyl_angle_rad + dt * 0.65)
+                                    % (2.0 * std::f32::consts::PI);
+                            }
                         }
                         if animating_eq {
                             self.eq_phase_secs += dt;
@@ -2584,13 +3241,7 @@ impl YouRustApp {
 
                 let mut tasks = Vec::new();
                 if was_scrolling {
-                    tasks.push(scrollable::snap_to(
-                        self.lyrics_scroll_id.clone(),
-                        RelativeOffset {
-                            x: 0.0,
-                            y: self.lyrics_scroll_current_y,
-                        },
-                    ));
+                    tasks.push(self.scroll_lyrics_to(self.lyrics_scroll_current_y));
                 }
                 if self.is_full_live_animating() {
                     let display_pos = self.current_display_position_secs(now);
@@ -2636,8 +3287,7 @@ impl YouRustApp {
                     }
                     Ok(None) => {
                         self.current_lyrics = None;
-                        self.lyrics_status =
-                            Some("Chưa tìm thấy lời bài hát phù hợp cho bài này.".to_string());
+                        self.lyrics_status = Some("Chưa có lời bài hát".to_string());
                         Task::none()
                     }
                     Err(err) => {
@@ -2649,6 +3299,89 @@ impl YouRustApp {
             }
             Message::AdjustLyricOffset(delta_ms) => self.apply_lyric_offset_update(Some(delta_ms)),
             Message::ResetLyricOffset => self.apply_lyric_offset_update(None),
+            Message::LyricViewport { viewport, manual } => {
+                let y = viewport.absolute_offset().y;
+                let old = self.lyrics_viewport.replace(viewport);
+                if self
+                    .current_lyrics
+                    .as_ref()
+                    .is_none_or(|doc| doc.format == LyricFormat::Plain)
+                {
+                    return Task::none();
+                }
+                if !manual
+                    && old.is_none_or(|old| {
+                        old.bounds().size() != viewport.bounds().size()
+                            || old.content_bounds().height != viewport.content_bounds().height
+                    })
+                {
+                    self.lyrics_scroll_current_y = y;
+                    self.lyrics_scroll_anim_start = None;
+                    return self.request_lyric_anchor();
+                }
+                if manual {
+                    self.lyrics_scroll_current_y = y;
+                    self.lyrics_scroll_anim_start = None;
+                    let delay = Duration::from_secs(
+                        SHELL.typography.lyric.resume_auto_scroll_after_seconds,
+                    );
+                    let first = self
+                        .lyrics_manual_until
+                        .replace(Instant::now() + delay)
+                        .is_none();
+                    if first {
+                        return Task::perform(
+                            async move { tokio::time::sleep(delay).await },
+                            |_| Message::LyricResumeTimer,
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::LyricAnchorResolved { index, target } => {
+                if !self.now_playing_open
+                    || self.last_active_lyric_line != Some(index)
+                    || self.lyrics_manual_until.is_some()
+                {
+                    return Task::none();
+                }
+                let Some(target) = target else {
+                    return Task::none();
+                };
+                self.lyrics_scroll_target_y = target;
+                if self.effective_effect_preset() == LyricEffectPreset::Off
+                    || !self.is_window_visible_and_active()
+                {
+                    self.lyrics_scroll_current_y = target;
+                    self.lyrics_scroll_anim_start = None;
+                    return self.scroll_lyrics_to(target);
+                }
+                self.lyrics_scroll_from_y = self.lyrics_scroll_current_y;
+                self.lyrics_scroll_anim_start =
+                    ((self.lyrics_scroll_from_y - target).abs() > 1.0).then(Instant::now);
+                Task::none()
+            }
+            Message::LyricResumeTimer => match self.lyrics_manual_until {
+                Some(until) if until > Instant::now() => Task::perform(
+                    async move {
+                        tokio::time::sleep(until.saturating_duration_since(Instant::now())).await
+                    },
+                    |_| Message::LyricResumeTimer,
+                ),
+                Some(_) => self.resume_lyric_scroll(),
+                None => Task::none(),
+            },
+            Message::ResumeLyricScroll => self.resume_lyric_scroll(),
+            Message::ChangeLyricFontSize(step) => {
+                self.app_config.lyrics.size_step = self
+                    .app_config
+                    .lyrics
+                    .size_step
+                    .saturating_add(step)
+                    .clamp(-3, 4);
+                self.save_app_config();
+                Task::none()
+            }
             Message::SeekToLyricLine(start_ms) => {
                 let offset_ms = self
                     .current_lyrics
@@ -2789,6 +3522,63 @@ impl YouRustApp {
                 set_active_surface_style(style);
                 self.save_app_config();
                 Task::none()
+            }
+            Message::SetAppTheme(theme) => {
+                self.app_theme = theme;
+                self.app_config.general.app_theme = theme;
+                set_active_app_theme(theme);
+                self.save_app_config();
+                if theme == AppTheme::SpinningRecord
+                    && self
+                        .current_large_cover
+                        .as_ref()
+                        .is_some_and(|art| art.vinyl_handle.is_none())
+                {
+                    self.current_large_cover = None;
+                    self.loading_large_cover_url = None;
+                    return self.ensure_large_cover_loaded();
+                }
+                Task::none()
+            }
+            Message::ToggleVisualizer => {
+                self.visualizer_enabled = !self.visualizer_enabled;
+                self.app_config.general.visualizer_enabled = self.visualizer_enabled;
+                self.save_app_config();
+                Task::none()
+            }
+            Message::ToggleArtworkOnly => {
+                self.artwork_only_mode = !self.artwork_only_mode;
+                Task::none()
+            }
+            Message::OpenCommandPalette => {
+                self.command_palette_open = true;
+                self.command_palette_query.clear();
+                self.track_context_menu = None;
+                text_input::focus(self.command_palette_input_id.clone())
+            }
+            Message::CloseCommandPalette => {
+                self.command_palette_open = false;
+                self.command_palette_query.clear();
+                Task::none()
+            }
+            Message::CommandPaletteInputChanged(query) => {
+                self.command_palette_query = query;
+                Task::none()
+            }
+            Message::CommandPaletteExecute(action) => self.execute_command_action(action),
+            Message::CommandPaletteSubmit => {
+                let matches = self.filtered_command_items();
+                if let Some((_, _, action)) = matches.into_iter().next() {
+                    self.execute_command_action(action)
+                } else {
+                    let q = self.command_palette_query.trim().to_string();
+                    if q.is_empty() {
+                        self.command_palette_open = false;
+                        Task::none()
+                    } else {
+                        self.execute_command_action(CommandAction::Search(q))
+                    }
+                }
             }
             Message::SetLyricEffectPreset(preset) => {
                 self.effect_preset = preset;
@@ -3040,15 +3830,33 @@ impl YouRustApp {
                 item,
                 duration_secs,
             } => {
+                let mut current_thumb = None;
                 if let Some(ref id) = item.id {
-                    self.current_track_id = Some(id.clone());
-                    if let Some(found) = self.queue_tracks.iter().find(|t| &t.id.0 == id).cloned() {
+                    let metadata = self
+                        .queue_tracks
+                        .iter()
+                        .find(|t| &t.id.0 == id)
+                        .or_else(|| {
+                            self.search_results
+                                .as_ref()?
+                                .tracks
+                                .iter()
+                                .find(|t| &t.id.0 == id)
+                        });
+                    if let Some(found) = metadata.cloned() {
+                        current_thumb =
+                            select_sharp_thumb_candidates(&found.thumbnails, THUMB_FETCH_PX);
                         self.apply_current_track_meta(&found);
-                    } else if let Some(ref results) = self.search_results {
-                        if let Some(found) = results.tracks.iter().find(|t| &t.id.0 == id).cloned()
-                        {
-                            self.apply_current_track_meta(&found);
-                        }
+                    } else if self.current_track_id.as_ref() != Some(id) {
+                        self.apply_current_track_meta(&TrackSummary {
+                            id: TrackId(id.clone()),
+                            title: item.title.clone().unwrap_or_default(),
+                            artists: Vec::new(),
+                            artist_refs: Vec::new(),
+                            album: None,
+                            duration_secs: None,
+                            thumbnails: Vec::new(),
+                        });
                     }
                 }
                 if !self.demo_lyrics_mode {
@@ -3067,6 +3875,7 @@ impl YouRustApp {
                     return self.snap_lyrics_if_changed(0.0);
                 }
                 return Task::batch([
+                    self.schedule_thumbnail_candidates(current_thumb.into_iter().collect()),
                     self.ensure_large_cover_loaded(),
                     self.ensure_lyrics_loaded(),
                 ]);
@@ -3086,9 +3895,39 @@ impl YouRustApp {
             }
             PlayerEvent::VolumeChanged(v) => {
                 self.volume = v;
+                if v > 0 {
+                    self.last_audible_volume = v;
+                }
             }
-            PlayerEvent::QueueChanged { current_index, .. } => {
+            PlayerEvent::QueueChanged {
+                current_index,
+                shuffled_indices,
+                ..
+            } => {
                 self.queue_index = current_index;
+                self.shuffled_indices = shuffled_indices;
+            }
+            PlayerEvent::QueueRetained { previous_index } => {
+                if self.queue_clear_pending {
+                    let current =
+                        previous_index.and_then(|index| self.queue_tracks.get(index).cloned());
+                    self.queue_tracks = current.into_iter().collect();
+                    self.queue_index = (!self.queue_tracks.is_empty()).then_some(0);
+                    self.shuffled_indices = None;
+                    self.queue_viewport = None;
+                    self.queue_clear_pending = false;
+                    return scrollable::scroll_to(
+                        scrollable::Id::new("play-queue"),
+                        AbsoluteOffset::default(),
+                    );
+                }
+            }
+            PlayerEvent::RepeatOnceConsumed => {
+                if self.repeat_mode == RepeatMode::Once {
+                    self.repeat_mode = RepeatMode::Off;
+                    self.app_config.playback.order = self.repeat_mode.into();
+                    self.save_app_config();
+                }
             }
             PlayerEvent::TrackEnded { item, reason } => {
                 debug!("track ended: {reason:?}");
@@ -3096,32 +3935,35 @@ impl YouRustApp {
                     self.status_message = Some("Không phát được bài hát hiện tại.".to_string());
                 } else if reason == EndReason::Eof
                     && self.autoplay_enabled
-                    && self.repeat_mode == RepeatMode::Off
+                    && self.autoplay_pending_request.is_none()
+                    && matches!(self.repeat_mode, RepeatMode::Off | RepeatMode::Shuffle)
                 {
-                    let at_end = match (self.queue_index, self.queue_tracks.len()) {
-                        (Some(idx), len) => idx + 1 >= len,
-                        (None, _) => true,
-                    };
+                    let at_end = self
+                        .queue_tracks
+                        .len()
+                        .checked_sub(1)
+                        .and_then(|last| self.queue_index_at(last))
+                        == self.queue_index;
                     if at_end {
                         if let Some(seed) = item
                             .and_then(|i| i.id)
                             .or_else(|| self.current_track_id.clone())
                         {
-                            if self.autoplay_pending_seed.as_deref() != Some(seed.as_str()) {
-                                self.autoplay_pending_seed = Some(seed.clone());
-                                let source = Arc::clone(&self.source);
-                                return Task::perform(
-                                    async move {
-                                        let id = TrackId(seed);
-                                        spawn_blocking_source(move || source.get_radio_queue(&id))
-                                            .await
-                                    },
-                                    |result| Message::RadioLoaded {
-                                        auto_append: true,
-                                        result,
-                                    },
-                                );
-                            }
+                            self.autoplay_request_serial =
+                                self.autoplay_request_serial.wrapping_add(1);
+                            let request = self.autoplay_request_serial;
+                            self.autoplay_pending_request = Some(request);
+                            let source = Arc::clone(&self.source);
+                            return Task::perform(
+                                async move {
+                                    let id = TrackId(seed);
+                                    spawn_blocking_source(move || source.get_radio_queue(&id)).await
+                                },
+                                move |result| Message::RadioLoaded {
+                                    autoplay_request: Some(request),
+                                    result,
+                                },
+                            );
                         }
                     }
                 }
@@ -3149,14 +3991,16 @@ impl YouRustApp {
             return Space::new(Length::Fill, Length::Fill).into();
         }
         if self.mini_mode {
-            return self.view_mini_player();
+            return column![self.view_title_bar(), self.view_mini_player()].into();
         }
         let now = Instant::now();
         let reveal = self.now_playing_reveal(now);
-        let workspace_palette = self.current_palette(now);
+        let workspace_palette = self
+            .current_track_id
+            .as_ref()
+            .map(|_| self.current_palette(now));
 
         let sidebar = self.view_sidebar();
-        let top_bar = self.view_player_bar();
 
         let main_stage: Element<'_, Message> = if reveal >= 0.999 {
             self.view_now_playing_overlay(now, 1.0)
@@ -3172,34 +4016,21 @@ impl YouRustApp {
             self.view_main_content()
         };
 
-        let center_col = column![
-            top_bar,
-            container(Space::new(Length::Fill, 1.0)).style(|t| container::Style {
-                background: Some(Background::Color(hairline_divider_color(t))),
-                ..Default::default()
-            }),
-            container(main_stage)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |t| dynamic_workspace_backdrop_style(t, workspace_palette)),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        let v_divider = || {
-            container(Space::new(1.0, Length::Fill)).style(|t| container::Style {
-                background: Some(Background::Color(hairline_divider_color(t))),
-                ..Default::default()
-            })
-        };
-
-        let mut shell_row = row![sidebar, v_divider(), center_col]
+        let center_col = container(main_stage)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let drawer_w = self.right_drawer_width(now);
-        if drawer_w > 0.5 {
-            shell_row = shell_row.push(v_divider()).push(
+        let drawer_w = if self.drawer_available() {
+            self.right_drawer_width(now)
+        } else {
+            0.0
+        };
+        let mut shell_row = row![sidebar, center_col]
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if drawer_w > 0.5 && reveal < 0.999 {
+            shell_row = shell_row.push(
                 container(self.view_right_drawer())
                     .width(drawer_w)
                     .height(Length::Fill)
@@ -3207,17 +4038,82 @@ impl YouRustApp {
             );
         }
 
-        let content: Element<'_, Message> = container(shell_row)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(app_backdrop_style)
-            .into();
+        let upper_stage: Element<'_, Message> = if reveal >= 0.999 {
+            let np = self.view_now_playing_overlay(now, 1.0);
+            if self.drawer_available() && drawer_w > 0.5 && self.right_drawer_open {
+                row![
+                    np,
+                    container(self.view_right_drawer())
+                        .width(drawer_w)
+                        .height(Length::Fill)
+                        .clip(true),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            } else {
+                np
+            }
+        } else if reveal > 0.001 {
+            stack![shell_row, self.view_now_playing_overlay(now, reveal)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            shell_row.into()
+        };
+
+        let body = container(column![
+            container(self.view_title_bar())
+                .width(Length::Fill)
+                .style(top_nav_bar_style),
+            upper_stage,
+            self.view_player_bar()
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let use_cover_shader = reveal > 0.001
+            && (self.app_theme.uses_animated_backdrop()
+                || self.surface_style == SurfaceStyle::Glass)
+            && self.theme_mode != ThemeMode::Light
+            && self.effective_effect_preset() == LyricEffectPreset::Full
+            && self.is_window_visible_and_active();
+        let use_flat_backdrop = (self.app_theme == AppTheme::Flat
+            && self.surface_style == SurfaceStyle::Flat)
+            || (self.effect_preset == LyricEffectPreset::Off && reveal <= 0.001);
+
+        let content: Element<'_, Message> = if use_cover_shader {
+            stack![self.view_cover_background(now, reveal), body]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else if use_flat_backdrop {
+            body.style(app_backdrop_style).into()
+        } else {
+            body.style(move |t| shell_backdrop_style(t, workspace_palette))
+                .into()
+        };
+        let mut content = self.with_resize_grips(content);
 
         if let Some(ref menu) = self.track_context_menu {
             let backdrop = mouse_area(Space::new(Length::Fill, Length::Fill))
                 .on_press(Message::CloseTrackContextMenu)
                 .on_right_press(Message::CloseTrackContextMenu);
-            stack![content, backdrop, self.view_track_context_menu(menu)]
+            content = stack![content, backdrop, self.view_track_context_menu(menu)]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+        if self.command_palette_open {
+            let backdrop = mouse_area(
+                container(Space::new(Length::Fill, Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(|theme| shell_overlay_style(theme, 0.56)),
+            )
+            .on_press(Message::CloseCommandPalette);
+            stack![content, backdrop, self.view_command_palette()]
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -3226,7 +4122,61 @@ impl YouRustApp {
         }
     }
 
+    fn with_resize_grips<'a>(&self, content: Element<'a, Message>) -> Element<'a, Message> {
+        #[cfg(windows)]
+        {
+            use mouse::Interaction::{
+                ResizingDiagonallyDown, ResizingDiagonallyUp, ResizingHorizontally,
+                ResizingVertically,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+                WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+            };
+            use Alignment::{Center, End, Start};
+
+            let mut frame = stack![content].width(Length::Fill).height(Length::Fill);
+            let grip = SHELL.layout.shell.resize_grip;
+            for (edge, horizontal, vertical, cursor) in [
+                (WMSZ_LEFT, Start, Center, ResizingHorizontally),
+                (WMSZ_RIGHT, End, Center, ResizingHorizontally),
+                (WMSZ_TOP, Center, Start, ResizingVertically),
+                (WMSZ_BOTTOM, Center, End, ResizingVertically),
+                (WMSZ_TOPLEFT, Start, Start, ResizingDiagonallyDown),
+                (WMSZ_TOPRIGHT, End, Start, ResizingDiagonallyUp),
+                (WMSZ_BOTTOMLEFT, Start, End, ResizingDiagonallyUp),
+                (WMSZ_BOTTOMRIGHT, End, End, ResizingDiagonallyDown),
+            ] {
+                let width = if horizontal == Center {
+                    Length::Fill
+                } else {
+                    Length::Fixed(grip)
+                };
+                let height = if vertical == Center {
+                    Length::Fill
+                } else {
+                    Length::Fixed(grip)
+                };
+                frame = frame.push(
+                    container(
+                        mouse_area(Space::new(width, height))
+                            .interaction(cursor)
+                            .on_press(Message::WindowControl(WindowControl::Resize(edge))),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(horizontal)
+                    .align_y(vertical),
+                );
+            }
+            frame.into()
+        }
+        #[cfg(not(windows))]
+        content
+    }
+
     fn launch_search(&mut self, query: String, seq: u64, prefetch_limit: usize) -> Task<Message> {
+        self.record_shell_route(ShellRoute::Section(NavSection::Search));
         self.section = NavSection::Search;
         self.detail = DetailView::None;
         self.track_context_menu = None;
@@ -3377,13 +4327,13 @@ impl YouRustApp {
             .into()
     }
 
-    fn view_now_playing_overlay(&self, now: Instant, reveal: f32) -> Element<'_, Message> {
+    fn view_cover_background(&self, now: Instant, reveal: f32) -> Element<'_, Message> {
         let palette = self.current_palette(now);
         let dark_mode = !matches!(self.theme_mode, ThemeMode::Light);
         let eff_preset = self.effective_effect_preset();
         let low_res_animated = eff_preset == LyricEffectPreset::Full;
 
-        let bg = Shader::new(GradientBgProgram {
+        Shader::new(GradientBgProgram {
             palette,
             reveal_alpha: reveal,
             dark_mode,
@@ -3395,20 +4345,291 @@ impl YouRustApp {
             low_res_animated,
         })
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(Length::Fill)
+        .into()
+    }
 
+    fn view_now_playing_overlay(&self, now: Instant, reveal: f32) -> Element<'_, Message> {
         let subtle_text = Color::from_rgba(1.0, 1.0, 1.0, 0.72 * reveal);
         let title_color = Color::from_rgba(1.0, 1.0, 1.0, 0.98 * reveal);
 
-        let foreground =
-            container(self.view_now_playing_lyrics(now, reveal, title_color, subtle_text))
-                .width(Length::Fill)
-                .height(Length::Fill);
+        let window_size = load_window_size();
+        let metrics = &SHELL.layout.shell;
+        let cover_sizes = &SHELL.size.now_playing;
+        let drawer_width = if self.drawer_available() && self.right_drawer_open {
+            self.right_drawer_width(now)
+        } else {
+            0.0
+        };
+        let stage_width = (window_size.width - drawer_width).max(360.0);
+        let side = (stage_width * crate::theme_glass::NOW_PLAYING_COVER_FRACTION)
+            .min(
+                window_size.height
+                    - SHELL.layout.player_bar_height
+                    - SHELL.layout.title_bar_height
+                    - crate::theme_glass::NOW_PLAYING_TEXT_RESERVE,
+            )
+            .clamp(cover_sizes.cover_min, cover_sizes.cover_max);
 
-        stack![bg, foreground]
+        let top_controls = row![
+            button(
+                row![
+                    icon(IconKind::ChevronDown, IconTone::Light, 14.0),
+                    text_semibold("Thu gọn").size(12).color(title_color),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(|t, s| now_playing_top_btn_style(t, s, false))
+            .on_press(Message::CloseNowPlaying),
+            Space::with_width(Length::Fill),
+            button(
+                row![
+                    icon(IconKind::Sparkles, IconTone::Light, 13.0),
+                    text_semibold(if self.artwork_only_mode {
+                        "Hiện lời"
+                    } else {
+                        "Chỉ ảnh bìa"
+                    })
+                    .size(12),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(move |t, s| now_playing_top_btn_style(t, s, self.artwork_only_mode))
+            .on_press(Message::ToggleArtworkOnly),
+            button(
+                row![
+                    icon(IconKind::Sliders, IconTone::Light, 13.0),
+                    text_semibold("Sóng nhạc").size(12),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(move |t, s| now_playing_top_btn_style(t, s, self.visualizer_enabled))
+            .on_press(Message::ToggleVisualizer),
+            button(icon(IconKind::Settings, IconTone::Light, 14.0))
+                .padding([7, 10])
+                .style(|t, s| now_playing_top_btn_style(t, s, false))
+                .on_press(Message::SelectSection(NavSection::Settings)),
+        ]
+        .spacing(8)
+        .padding([metrics.gap, metrics.padding])
+        .align_y(Alignment::Center);
+
+        let media = row![
+            button(
+                text_semibold("Bài hát")
+                    .size(SHELL.typography.scale.body)
+                    .color(title_color)
+            )
+            .style(move |t, status| {
+                glass_overlay_pill_style(t, status, self.media_mode == MediaMode::Audio, reveal)
+            })
+            .on_press(Message::SetMediaMode(MediaMode::Audio)),
+            button(text("Video").size(SHELL.typography.scale.body).color(
+                if self.media_mode == MediaMode::Video {
+                    title_color
+                } else {
+                    subtle_text
+                }
+            ))
+            .style(move |t, status| {
+                glass_overlay_pill_style(t, status, self.media_mode == MediaMode::Video, reveal)
+            })
+            .on_press(Message::SetMediaMode(MediaMode::Video)),
+        ]
+        .spacing(metrics.compact_gap);
+
+        let cover_side = if self.app_theme == AppTheme::SpinningRecord {
+            (side * 0.94).min(360.0)
+        } else if self.artwork_only_mode {
+            (side * 1.12).min(420.0)
+        } else {
+            side
+        };
+        let cover = self.view_large_cover(cover_side, reveal, now);
+        let artwork = column![
+            container(media)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            cover,
+            column![
+                text_bold(truncate_label(&self.current_title, 52))
+                    .size(SHELL.typography.scale.title)
+                    .color(title_color),
+                text(truncate_label(&self.current_artist, 54))
+                    .size(SHELL.typography.scale.body)
+                    .color(subtle_text),
+            ]
+            .width(Length::Fill)
+            .align_x(if self.artwork_only_mode {
+                Alignment::Center
+            } else {
+                Alignment::Start
+            })
+            .padding([0.0, metrics.padding])
+            .spacing(metrics.compact_gap),
+        ]
+        .width(cover_side + 2.0 * metrics.padding)
+        .align_x(Alignment::Center)
+        .spacing(metrics.gap);
+
+        let main_columns: Element<'_, Message> = if self.artwork_only_mode {
+            container(artwork)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
+        } else {
+            let lyric_width =
+                (stage_width - cover_side - 4.0 * metrics.padding - metrics.section_gap)
+                    .clamp(280.0, cover_sizes.lyric_max_width);
+            let lyrics =
+                self.view_now_playing_lyrics(now, reveal, title_color, subtle_text, lyric_width);
+            let artwork_col = container(artwork)
+                .height(Length::Fill)
+                .padding([metrics.gap, metrics.padding])
+                .align_y(Alignment::Center);
+            container(
+                row![artwork_col, lyrics]
+                    .spacing(metrics.section_gap)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .padding([0.0, metrics.padding])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+        };
+
+        let mut overlay_col = column![top_controls, main_columns]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if self.visualizer_enabled {
+            overlay_col = overlay_col.push(self.view_audio_visualizer(now, reveal));
+        }
+
+        let foreground: Element<'_, Message> = overlay_col.into();
+        let backdrop_shader = (self.app_theme.uses_animated_backdrop()
+            || self.surface_style == SurfaceStyle::Glass)
+            && self.theme_mode == ThemeMode::Light;
+        if backdrop_shader {
+            stack![self.view_cover_background(now, reveal), foreground]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            foreground
+        }
+    }
+
+    fn view_current_cover(&self, size: f32, reveal: f32, large: bool) -> Element<'_, Message> {
+        let small_handle = self
+            .current_thumb_url
+            .as_ref()
+            .and_then(|url| self.thumbnails.get(url));
+        let large_handle = self.current_large_cover.as_ref().map(|art| &art.handle);
+        if let Some(handle) = large_handle.or(small_handle) {
+            image(handle.clone())
+                .width(size)
+                .height(size)
+                .content_fit(ContentFit::Cover)
+                .opacity(reveal)
+                .into()
+        } else if large {
+            now_playing_cover_placeholder(size, reveal)
+        } else {
+            thumb_placeholder(size)
+        }
+    }
+
+    fn view_large_cover(&self, side: f32, reveal: f32, now: Instant) -> Element<'_, Message> {
+        let progress = self.cover_reveal_started.map_or(1.0, |start| {
+            ease_out_quint(
+                (now.saturating_duration_since(start).as_secs_f32()
+                    / Duration::from_millis(SHELL.motion.duration_ms.standard).as_secs_f32())
+                .clamp(0.0, 1.0),
+            )
+        });
+        let glow = self
+            .cover_glow
+            .as_ref()
+            .filter(|_| self.effective_effect_preset() == LyricEffectPreset::Full);
+        let background: Element<'_, Message> = if self.current_large_cover.is_some() {
+            Space::new(side, side).into()
+        } else {
+            now_playing_cover_placeholder(side, reveal)
+        };
+        let mut art = stack![background];
+        if progress < 1.0 {
+            if let Some(thumb) = self
+                .current_thumb_url
+                .as_ref()
+                .and_then(|url| self.thumbnails.get(url))
+            {
+                art = art.push(
+                    image(thumb.clone())
+                        .width(side)
+                        .height(side)
+                        .content_fit(ContentFit::Cover)
+                        .opacity(reveal),
+                );
+            }
+        }
+        if let Some(cover) = &self.current_large_cover {
+            let mut img = if self.app_theme == AppTheme::SpinningRecord {
+                image(cover.vinyl_handle.as_ref().unwrap_or(&cover.handle).clone())
+                    .width(side)
+                    .height(side)
+                    .content_fit(ContentFit::Cover)
+                    .opacity(reveal * progress)
+            } else {
+                image(cover.handle.clone())
+                    .width(side)
+                    .height(side)
+                    .content_fit(ContentFit::Cover)
+                    .opacity(reveal * progress)
+            };
+            if self.app_theme == AppTheme::SpinningRecord {
+                img = img.rotation(iced::Rotation::Floating(iced::Radians(
+                    self.vinyl_angle_rad,
+                )));
+            }
+            art = art.push(img);
+        } else if let Some(thumb) = self
+            .current_thumb_url
+            .as_ref()
+            .and_then(|url| self.thumbnails.get(url))
+        {
+            art = art.push(
+                image(thumb.clone())
+                    .width(side)
+                    .height(side)
+                    .content_fit(ContentFit::Cover)
+                    .opacity(reveal),
+            );
+        }
+        let bloom = SHELL.layout.shell.padding;
+        let extent = side + 2.0 * bloom;
+        let art = container(art.width(side).height(side)).center(extent);
+        if let Some(glow) = glow {
+            stack![
+                Space::new(extent, extent),
+                image(glow.clone())
+                    .width(extent)
+                    .height(extent)
+                    .opacity(reveal * progress),
+                art,
+            ]
+            .into()
+        } else {
+            art.into()
+        }
     }
 
     fn view_now_playing_lyrics(
@@ -3417,9 +4638,20 @@ impl YouRustApp {
         reveal: f32,
         title_color: Color,
         subtle_text: Color,
+        lyric_width: f32,
     ) -> Element<'_, Message> {
         let eff_preset = self.effective_effect_preset();
-        let bold_font = self.ui_font.iced_font(iced::font::Weight::Bold);
+        let tokens = &SHELL.typography.lyric;
+        let metrics = &SHELL.layout.shell;
+        let size_delta = f32::from(self.app_config.lyrics.size_step.clamp(-3, 4))
+            * crate::theme_glass::LYRIC_FONT_STEP_PX;
+        let viewport_height = self.lyrics_viewport.map_or(
+            load_window_size().height
+                - SHELL.layout.player_bar_height
+                - SHELL.layout.title_bar_height,
+            |viewport| viewport.bounds().height,
+        );
+        let mut blur_cache = self.lyric_blur.borrow_mut();
 
         let lyrics_body: Element<'_, Message> = if let Some(ref doc) = self.current_lyrics {
             let display_pos = self.current_display_position_secs(now);
@@ -3439,15 +4671,15 @@ impl YouRustApp {
             };
             let active_idx = doc.active_line_index(pos_ms);
 
-            let focus_t = match self.active_line_anim_start {
-                Some(start) if eff_preset != LyricEffectPreset::Off => ease_out_expo(
-                    now.saturating_duration_since(start).as_secs_f32() / ACTIVE_LINE_ANIM_SECS,
-                ),
-                _ => 1.0,
+            let top_padding = if doc.format == LyricFormat::Plain {
+                metrics.padding
+            } else {
+                (viewport_height * tokens.anchor_from_top
+                    - (tokens.active_size + size_delta) * 0.75)
+                    .max(0.0)
             };
-
-            let mut list = column![Space::with_height(88)]
-                .spacing(18)
+            let mut list = column![Space::with_height(top_padding)]
+                .spacing(crate::theme_glass::LYRIC_LINE_SPACING)
                 .width(Length::Fill);
             if doc.format == LyricFormat::Plain {
                 for line in &doc.lines {
@@ -3492,57 +4724,60 @@ impl YouRustApp {
             } else {
                 for (idx, line) in doc.lines.iter().enumerate() {
                     let is_active = active_idx == Some(idx);
-                    let was_active = self.prev_active_lyric_line == Some(idx);
-                    let distance = active_idx.map(|a| a.abs_diff(idx)).unwrap_or(10);
-                    let (font_size, text_alpha) = match eff_preset {
-                        LyricEffectPreset::Off => {
-                            if is_active {
-                                (23, 0.99 * reveal)
-                            } else {
-                                (20, 0.44 * reveal)
-                            }
-                        }
-                        LyricEffectPreset::Light => {
-                            if is_active {
-                                (30, 0.99 * reveal)
-                            } else if distance == 1 {
-                                (22, 0.56 * reveal)
-                            } else if distance == 2 {
-                                (21, 0.38 * reveal)
-                            } else {
-                                (20, 0.24 * reveal)
-                            }
-                        }
-                        LyricEffectPreset::Full => {
-                            if is_active {
-                                (
-                                    (26.0 + 6.0 * focus_t).round() as u16,
-                                    (0.50 + 0.49 * focus_t) * reveal,
-                                )
-                            } else {
-                                let (target_sz, target_alpha) = if distance == 1 {
-                                    (23.0, 0.50)
-                                } else if distance == 2 {
-                                    (22.0, 0.34)
-                                } else {
-                                    (21.0, 0.20)
-                                };
-                                if was_active && focus_t < 1.0 {
-                                    let blend_sz = 30.0 + (target_sz - 30.0) * focus_t;
-                                    let blend_a = 0.96 + (target_alpha - 0.96) * focus_t;
-                                    (blend_sz.round() as u16, blend_a * reveal)
-                                } else {
-                                    (target_sz as u16, target_alpha * reveal)
-                                }
-                            }
-                        }
-                    };
-                    let line_color = if eff_preset == LyricEffectPreset::Off && is_active {
-                        Color::from_rgba(1.0, 0.96, 0.84, text_alpha)
+                    let distance = active_idx.map_or(4, |active| active.abs_diff(idx)).min(4);
+                    let spicy_align = self.app_theme == AppTheme::Spicy;
+                    let active_boost =
+                        if matches!(self.app_theme, AppTheme::AppleMusic | AppTheme::Spicy) {
+                            2.0
+                        } else {
+                            0.0
+                        };
+                    let font_size = (if is_active {
+                        tokens.active_size + active_boost
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, text_alpha)
+                        tokens.inactive_size
+                    } + size_delta) as u16;
+                    let roman_size = tokens.romanization_scale * f32::from(font_size);
+                    let translation_size = if is_active {
+                        tokens.translation_active_size
+                    } else {
+                        tokens.translation_inactive_size
                     };
-
+                    let text_alpha = if is_active {
+                        1.0
+                    } else if self.lyrics_manual_until.is_some() {
+                        0.74
+                    } else if eff_preset == LyricEffectPreset::Off {
+                        0.52
+                    } else {
+                        tokens.opacity_by_distance[distance]
+                    } * reveal;
+                    let line_color = Color::from_rgba(1.0, 1.0, 1.0, text_alpha);
+                    let blurred = eff_preset == LyricEffectPreset::Full
+                        && !is_active
+                        && active_idx.is_some()
+                        && self.lyrics_manual_until.is_none()
+                        && active_idx.is_some_and(|active| active.abs_diff(idx) <= 8);
+                    let mut render_blur = |text: &str, size: u16, opacity: f32, bold: bool| {
+                        if !blurred {
+                            return None;
+                        }
+                        blur_cache
+                            .get(
+                                text,
+                                self.ui_font,
+                                size,
+                                (lyric_width - metrics.padding * 2.0).max(1.0) as u16,
+                                distance,
+                                bold,
+                            )
+                            .map(|raster| {
+                                image(raster.handle)
+                                    .width(raster.width)
+                                    .height(raster.height)
+                                    .opacity(opacity)
+                            })
+                    };
                     let has_rm =
                         line.roman.is_some() || line.words.iter().any(|w| w.roman.is_some());
                     let has_tr = line.translation.is_some();
@@ -3550,7 +4785,20 @@ impl YouRustApp {
                     let show_tr = self.lyric_layers.show_translation && has_tr;
                     let show_orig = self.lyric_layers.show_original || (!show_rm && !show_tr);
 
-                    let mut line_col = column![].spacing(4).width(Length::Fill);
+                    let mut line_col =
+                        column![]
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .align_x(if spicy_align {
+                                Alignment::End
+                            } else {
+                                Alignment::Start
+                            });
+                    let h_align = if spicy_align {
+                        iced::alignment::Horizontal::Right
+                    } else {
+                        iced::alignment::Horizontal::Left
+                    };
 
                     if show_orig {
                         if is_active
@@ -3560,123 +4808,55 @@ impl YouRustApp {
                         {
                             let direct_len: usize = line.words.iter().map(|w| w.text.len()).sum();
                             let insert_space = direct_len < line.text.len();
-                            let mut spans = Vec::with_capacity(line.words.len() * 2);
-                            for (w_idx, word) in line.words.iter().enumerate() {
-                                if insert_space && w_idx > 0 {
-                                    let prev_ws = line.words[w_idx - 1]
-                                        .text
-                                        .chars()
-                                        .last()
-                                        .is_some_and(char::is_whitespace);
-                                    let next_ws =
-                                        word.text.chars().next().is_some_and(char::is_whitespace);
-                                    if !prev_ws && !next_ws {
-                                        spans.push(
-                                            span(" ")
-                                                .color(Color::from_rgba(
-                                                    1.0,
-                                                    1.0,
-                                                    1.0,
-                                                    0.45 * reveal,
-                                                ))
-                                                .font(bold_font),
-                                        );
+                            let mut words = row![].align_y(Alignment::Center);
+                            for (index, word) in line.words.iter().enumerate() {
+                                if insert_space && index > 0 {
+                                    let previous = &line.words[index - 1];
+                                    if !previous.text.ends_with(char::is_whitespace)
+                                        && !word.text.starts_with(char::is_whitespace)
+                                    {
+                                        words = words.push(Space::with_width(
+                                            f32::from(font_size)
+                                                * crate::theme_glass::LYRIC_WORD_GAP_EM,
+                                        ));
                                     }
                                 }
-                                let p = word_highlight_progress(word, effective_ms);
-                                let pre_glow = if w_idx > 0 {
-                                    let prev_p = word_highlight_progress(
-                                        &line.words[w_idx - 1],
-                                        effective_ms,
-                                    );
-                                    if prev_p > 0.65 && p == 0.0 {
-                                        ((prev_p - 0.65) / 0.35) * 0.18
-                                    } else {
-                                        0.0
-                                    }
-                                } else {
-                                    0.0
-                                };
-                                let word_color = word_span_color(p.max(pre_glow), reveal, true);
-                                spans.push(
-                                    span(word.text.as_str()).color(word_color).font(bold_font),
+                                let color = word_span_color(
+                                    word_highlight_progress(word, effective_ms),
+                                    reveal,
+                                    true,
+                                );
+                                words = words.push(
+                                    text_bold(word.text.as_str()).size(font_size).color(color),
                                 );
                             }
-                            line_col = line_col.push(rich_text(spans).size(font_size));
-                        } else if is_active && eff_preset == LyricEffectPreset::Full {
-                            let next_start = doc.lines.get(idx + 1).map(|n| n.start_ms);
-                            let line_end = line
-                                .end_ms
-                                .or(next_start)
-                                .unwrap_or_else(|| line.start_ms.saturating_add(4500));
-                            let tokens =
-                                synthesize_line_word_tokens(&line.text, line.start_ms, line_end);
-                            if tokens.is_empty() {
-                                line_col = line_col.push(
-                                    text_bold(line.text.as_str())
-                                        .size(font_size)
-                                        .color(line_color),
-                                );
-                            } else {
-                                let space_separated = line.text.chars().any(char::is_whitespace);
-                                let mut spans = Vec::with_capacity(tokens.len() * 2);
-                                for (tok_idx, (tok, w_start, w_end)) in tokens.iter().enumerate() {
-                                    if space_separated && tok_idx > 0 {
-                                        spans.push(
-                                            span(" ")
-                                                .color(Color::from_rgba(
-                                                    1.0,
-                                                    1.0,
-                                                    1.0,
-                                                    0.45 * reveal,
-                                                ))
-                                                .font(bold_font),
-                                        );
-                                    }
-                                    let pseudo_word = LyricWord {
-                                        start_ms: *w_start,
-                                        end_ms: *w_end,
-                                        text: String::new(),
-                                        roman: None,
-                                    };
-                                    let p = word_highlight_progress(&pseudo_word, effective_ms);
-                                    let pre_glow = if tok_idx > 0 {
-                                        let (_, prev_s, prev_e) = tokens[tok_idx - 1];
-                                        let prev_word = LyricWord {
-                                            start_ms: prev_s,
-                                            end_ms: prev_e,
-                                            text: String::new(),
-                                            roman: None,
-                                        };
-                                        let prev_p =
-                                            word_highlight_progress(&prev_word, effective_ms);
-                                        if prev_p > 0.65 && p == 0.0 {
-                                            ((prev_p - 0.65) / 0.35) * 0.18
-                                        } else {
-                                            0.0
-                                        }
-                                    } else {
-                                        0.0
-                                    };
-                                    spans.push(
-                                        span(tok.clone())
-                                            .color(word_span_color(p.max(pre_glow), reveal, true))
-                                            .font(bold_font),
-                                    );
-                                }
-                                line_col = line_col.push(rich_text(spans).size(font_size));
-                            }
+                            line_col = line_col.push(words.wrap());
                         } else if is_active {
                             line_col = line_col.push(
                                 text_bold(line.text.as_str())
                                     .size(font_size)
-                                    .color(line_color),
+                                    .color(line_color)
+                                    .align_x(h_align),
                             );
+                        } else if !spicy_align {
+                            if let Some(image) =
+                                render_blur(&line.text, font_size, text_alpha, true)
+                            {
+                                line_col = line_col.push(image);
+                            } else {
+                                line_col = line_col.push(
+                                    text_semibold(line.text.as_str())
+                                        .size(font_size)
+                                        .color(line_color)
+                                        .align_x(h_align),
+                                );
+                            }
                         } else {
                             line_col = line_col.push(
                                 text_semibold(line.text.as_str())
                                     .size(font_size)
-                                    .color(line_color),
+                                    .color(line_color)
+                                    .align_x(h_align),
                             );
                         }
                     }
@@ -3688,56 +4868,48 @@ impl YouRustApp {
                             && doc.format == LyricFormat::WordSynced
                             && any_word_roman
                         {
-                            let mut spans = Vec::with_capacity(line.words.len() * 2);
-                            for word in &line.words {
-                                let Some(ref rm) = word.roman else {
-                                    continue;
-                                };
-                                if !spans.is_empty() {
-                                    spans.push(span(" ").color(Color::from_rgba(
-                                        1.0,
-                                        1.0,
-                                        1.0,
-                                        0.45 * reveal,
-                                    )));
-                                }
-                                let p = word_highlight_progress(word, effective_ms);
-                                let rm_color = word_span_color(p, reveal, false);
-                                spans.push(span(rm.as_str()).color(rm_color));
-                            }
-                            if !spans.is_empty() {
-                                line_col = line_col.push(rich_text(spans).size(14));
-                            } else if let Some(ref rm) = line.roman {
+                            let words = row(line.words.iter().filter_map(|word| {
+                                let roman = word.roman.as_deref()?;
+                                let color = word_span_color(
+                                    word_highlight_progress(word, effective_ms),
+                                    reveal,
+                                    false,
+                                );
+                                Some(text(roman).size(roman_size).color(color).into())
+                            }))
+                            .spacing(roman_size * crate::theme_glass::LYRIC_WORD_GAP_EM)
+                            .align_y(Alignment::Center)
+                            .wrap();
+                            line_col = line_col.push(words);
+                        } else if let Some(ref rm) = line.roman {
+                            let rm_alpha = text_alpha * 0.86;
+                            if let Some(image) = render_blur(rm, roman_size as u16, rm_alpha, false)
+                            {
+                                line_col = line_col.push(image);
+                            } else {
                                 line_col = line_col.push(
-                                    text(rm.as_str()).size(14).color(Color::from_rgba(
-                                        1.0,
-                                        1.0,
-                                        1.0,
-                                        0.76 * reveal,
-                                    )),
+                                    text(rm.as_str())
+                                        .size(roman_size)
+                                        .color(Color::from_rgba(1.0, 1.0, 1.0, rm_alpha)),
                                 );
                             }
-                        } else if let Some(ref rm) = line.roman {
-                            let rm_alpha = if is_active { 0.76 } else { 0.44 } * reveal;
-                            line_col = line_col.push(
-                                text(rm.as_str())
-                                    .size(14)
-                                    .color(Color::from_rgba(1.0, 1.0, 1.0, rm_alpha)),
-                            );
                         }
                     }
 
-                    if show_tr {
-                        if let Some(ref tr) = line.translation {
-                            let tr_alpha = if is_active { 0.84 } else { 0.50 } * reveal;
+                    if let Some(tr) = line.translation.as_ref().filter(|_| show_tr) {
+                        let tr_alpha = text_alpha * 0.74;
+                        if let Some(image) =
+                            render_blur(tr, translation_size as u16, tr_alpha, false)
+                        {
+                            line_col = line_col.push(image);
+                        } else {
                             line_col = line_col.push(
                                 text(tr.as_str())
-                                    .size(14)
+                                    .size(translation_size)
                                     .color(Color::from_rgba(1.0, 1.0, 1.0, tr_alpha)),
                             );
                         }
                     }
-
                     let row_btn = button(line_col)
                         .width(Length::Fill)
                         .padding([6, 10])
@@ -3763,22 +4935,31 @@ impl YouRustApp {
                             }
                         })
                         .on_press(Message::SeekToLyricLine(line.start_ms));
-                    list = list.push(row_btn);
+                    list = list.push(container(row_btn).id(lyric_row_id(idx)));
                 }
             }
-            list = list.push(Space::with_height(160));
+            if doc.format != LyricFormat::Plain {
+                list = list.push(Space::with_height(
+                    viewport_height * (1.0 - tokens.anchor_from_top),
+                ));
+            }
 
-            scrollable(container(list).width(Length::Fill).padding(iced::Padding {
-                top: (1.0 - reveal) * 20.0,
-                right: 24.0,
-                bottom: 0.0,
-                left: 24.0,
-            }))
-            .id(self.lyrics_scroll_id.clone())
-            .style(glass_scrollable_style)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            track_lyric_scroll(
+                scrollable(container(list).width(Length::Fill).padding(iced::Padding {
+                    top: (1.0 - reveal) * 20.0,
+                    right: 24.0,
+                    bottom: 0.0,
+                    left: 24.0,
+                }))
+                .id(self.lyrics_scroll_id.clone())
+                .on_scroll(|viewport| Message::LyricViewport {
+                    viewport,
+                    manual: false,
+                })
+                .style(glass_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
         } else {
             let status_msg =
                 self.lyrics_status
@@ -3812,554 +4993,477 @@ impl YouRustApp {
                 .into()
         };
 
-        let palette = self.current_palette(now);
-        let shade_base = Color::from_rgb(
-            palette.tertiary.r * 0.45,
-            palette.tertiary.g * 0.45,
-            palette.tertiary.b * 0.45,
-        );
-        let top_shade = container(Space::new(Length::Fill, 64.0)).style(move |_| {
-            lyrics_edge_shade_style(
-                Color::from_rgba(shade_base.r, shade_base.g, shade_base.b, 0.88 * reveal),
-                Color::from_rgba(shade_base.r, shade_base.g, shade_base.b, 0.0),
+        let control = |label, message, selected| {
+            button(
+                text_semibold(label)
+                    .size(SHELL.typography.scale.caption)
+                    .color(title_color),
             )
-        });
-        let bottom_shade = container(Space::new(Length::Fill, 88.0)).style(move |_| {
-            lyrics_edge_shade_style(
-                Color::from_rgba(shade_base.r, shade_base.g, shade_base.b, 0.0),
-                Color::from_rgba(shade_base.r, shade_base.g, shade_base.b, 0.90 * reveal),
-            )
-        });
-        let edge_shades = column![top_shade, Space::with_height(Length::Fill), bottom_shade]
-            .width(Length::Fill)
-            .height(Length::Fill);
-
-        let dock = container(self.view_lyrics_floating_dock(reveal, title_color, subtle_text))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::End)
-            .padding(iced::Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: (14.0 - (1.0 - reveal) * 14.0).max(0.0),
-                left: 0.0,
-            });
-
-        if !self.lyrics_provider_menu_open && !self.lyrics_settings_open {
-            return stack![lyrics_body, edge_shades, dock]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
+            .padding([metrics.compact_gap, metrics.gap])
+            .style(move |_, status| better_lyrics_menu_item_style(status, selected, reveal))
+            .on_press(message)
+        };
+        let toolbar = row![
+            Space::with_width(Length::Fill),
+            control(
+                "Công cụ lời",
+                Message::ToggleLyricsSettingsPopup,
+                self.lyrics_settings_open || self.lyrics_provider_menu_open
+            ),
+        ];
+        let mut panel = column![toolbar].spacing(metrics.compact_gap);
+        if self.lyrics_provider_menu_open {
+            panel = panel.push(self.view_lyrics_provider_menu(reveal));
+        } else if self.lyrics_settings_open {
+            panel = panel.push(self.view_lyrics_settings_popup(reveal, title_color, subtle_text));
         }
-
-        let backdrop = button(Space::new(Length::Fill, Length::Fill))
-            .padding(0)
+        panel = panel.push(lyrics_body);
+        if self.lyrics_manual_until.is_some() {
+            panel = panel.push(row![
+                Space::with_width(Length::Fill),
+                control("Tiếp tục cuộn tự động", Message::ResumeLyricScroll, true),
+            ]);
+        }
+        container(panel)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_, _| button::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.01))),
-                ..Default::default()
-            })
-            .on_press(if self.lyrics_provider_menu_open {
-                Message::CloseLyricsProviderMenu
-            } else {
-                Message::CloseLyricsSettingsPopup
-            });
-
-        let menu_layer = if self.lyrics_provider_menu_open {
-            self.view_lyrics_provider_menu(reveal)
-        } else {
-            self.view_lyrics_settings_popup(reveal, title_color, subtle_text)
-        };
-
-        stack![lyrics_body, edge_shades, backdrop, menu_layer, dock]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    fn view_lyrics_floating_dock(
-        &self,
-        reveal: f32,
-        title_color: Color,
-        subtle_text: Color,
-    ) -> Element<'_, Message> {
-        let active_provider_text = self
-            .current_lyrics
-            .as_ref()
-            .filter(|_| self.preferred_lyrics_provider.is_none())
-            .map(|d| lyrics_provider_label(Some(d.provider.as_str())))
-            .unwrap_or_else(|| lyrics_provider_label(self.preferred_lyrics_provider.as_deref()));
-
-        let offset_secs = self
-            .current_lyrics
-            .as_ref()
-            .map(|d| d.offset_ms as f64 / 1000.0)
-            .unwrap_or(0.0);
-        let offset_label = format!("{offset_secs:+.1}s");
-        let offset_nonzero = self
-            .current_lyrics
-            .as_ref()
-            .is_some_and(|d| d.offset_ms != 0);
-
-        let v_sep = || {
-            container(Space::new(1.0, 18.0)).style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(
-                    1.0,
-                    1.0,
-                    1.0,
-                    0.16 * reveal,
-                ))),
-                ..Default::default()
-            })
-        };
-
-        let layers_active = self.lyric_layers.show_translit || self.lyric_layers.show_translation;
-        let layers_badge = if self.lyric_layers.show_translit && self.lyric_layers.show_translation
-        {
-            "A/D"
-        } else if self.lyric_layers.show_translit {
-            "A/a"
-        } else if self.lyric_layers.show_translation {
-            "Dịch"
-        } else {
-            "Gốc"
-        };
-
-        let dock_row = row![
-            button(icon(IconKind::ChevronLeft, IconTone::Light, 14.0))
-                .padding([5, 6])
-                .style(move |_, s| better_lyrics_dock_btn_style(s, false, reveal))
-                .on_press(Message::CycleLyricsProvider(-1)),
-            button(text_semibold(active_provider_text).size(12).color(
-                if self.lyrics_provider_menu_open {
-                    Color::from_rgba(0.96, 0.84, 0.58, 0.98 * reveal)
-                } else {
-                    title_color
-                }
-            ))
-            .padding([5, 8])
-            .style(move |_, s| {
-                better_lyrics_dock_btn_style(s, self.lyrics_provider_menu_open, reveal)
-            })
-            .on_press(Message::ToggleLyricsProviderMenu),
-            button(icon(IconKind::ChevronRight, IconTone::Light, 14.0))
-                .padding([5, 6])
-                .style(move |_, s| better_lyrics_dock_btn_style(s, false, reveal))
-                .on_press(Message::CycleLyricsProvider(1)),
-            v_sep(),
-            button(text_semibold(layers_badge).size(12).color(title_color))
-                .padding([5, 8])
-                .style(move |_, s| better_lyrics_dock_btn_style(s, layers_active, reveal))
-                .on_press(Message::CycleLyricLayersQuick),
-            v_sep(),
-            row![
-                icon(IconKind::Clock, IconTone::Light, 14.0),
-                button(text_semibold("-").size(13).color(subtle_text))
-                    .padding([3, 7])
-                    .style(move |_, s| better_lyrics_dock_btn_style(s, false, reveal))
-                    .on_press(Message::AdjustLyricOffset(-200)),
-                button(text_semibold(offset_label).size(12).color(title_color))
-                    .padding([4, 6])
-                    .style(move |_, s| better_lyrics_dock_btn_style(s, offset_nonzero, reveal))
-                    .on_press(Message::ResetLyricOffset),
-                button(text_semibold("+").size(13).color(subtle_text))
-                    .padding([3, 7])
-                    .style(move |_, s| better_lyrics_dock_btn_style(s, false, reveal))
-                    .on_press(Message::AdjustLyricOffset(200)),
-            ]
-            .spacing(2)
-            .align_y(Alignment::Center),
-            v_sep(),
-            button(icon(IconKind::Sliders, IconTone::Light, 15.0))
-                .padding([5, 7])
-                .style(move |_, s| {
-                    better_lyrics_dock_btn_style(s, self.lyrics_settings_open, reveal)
-                })
-                .on_press(Message::ToggleLyricsSettingsPopup),
-            v_sep(),
-            button(icon(IconKind::Mini, IconTone::Light, 15.0))
-                .padding([5, 7])
-                .style(move |_, s| better_lyrics_dock_btn_style(s, self.mini_mode, reveal))
-                .on_press(Message::ToggleMiniPlayer),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
-
-        container(dock_row)
-            .padding([6, 10])
-            .style(move |_| better_lyrics_dock_style(reveal))
+            .max_width(SHELL.size.now_playing.lyric_max_width)
+            .padding(metrics.gap)
             .into()
     }
 
     fn view_lyrics_provider_menu(&self, reveal: f32) -> Element<'_, Message> {
-        let mut items = vec![
-            ("Tự động (Ưu tiên chuẩn)", None),
-            ("Better Lyrics", Some("betterlyrics")),
-            ("BiniLyrics", Some("binilyrics")),
-            ("Unison", Some("unison")),
-            ("LRCLIB", Some("lrclib")),
-            ("YouTube Music", Some("ytm")),
+        let metrics = &SHELL.layout.shell;
+        let mut options = vec![
+            None,
+            Some("betterlyrics"),
+            Some("binilyrics"),
+            Some("unison"),
+            Some("lrclib"),
+            Some("ytm"),
         ];
         if self.unofficial_lyrics_enabled {
-            items.push(("QQ Music", Some("qq")));
-            items.push(("NetEase", Some("netease")));
-            items.push(("Kugou", Some("kugou")));
+            options.extend([Some("qq"), Some("netease"), Some("kugou")]);
         }
-
-        let mut list = column![].spacing(3);
-        for (label, key) in items {
-            let selected = self.preferred_lyrics_provider.as_deref() == key;
-            let row_btn = button(
-                row![
-                    icon(
-                        IconKind::Playlists,
-                        if selected {
-                            IconTone::Accent
-                        } else {
-                            IconTone::Light
-                        },
-                        13.0
-                    ),
-                    text_semibold(label).size(13),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+        let list = row(options.into_iter().map(|provider| {
+            let selected = self.preferred_lyrics_provider.as_deref() == provider;
+            button(
+                text_semibold(lyrics_provider_label(provider)).size(SHELL.typography.scale.caption),
             )
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(move |_, s| better_lyrics_menu_item_style(s, selected, reveal))
-            .on_press(Message::SelectLyricsProvider(key.map(str::to_string)));
-            list = list.push(row_btn);
-        }
-
-        let card = mouse_area(
-            container(list)
-                .width(236)
-                .padding(8)
-                .style(move |_| better_lyrics_menu_style(reveal)),
-        )
-        .on_press(Message::NoOp);
-
-        container(card)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::End)
-            .padding(iced::Padding {
-                top: 0.0,
-                right: 192.0,
-                bottom: 64.0,
-                left: 0.0,
-            })
+            .padding([metrics.compact_gap, metrics.gap])
+            .style(move |_, status| better_lyrics_menu_item_style(status, selected, reveal))
+            .on_press(Message::SelectLyricsProvider(provider.map(str::to_string)))
             .into()
+        }))
+        .spacing(metrics.compact_gap)
+        .wrap();
+        container(
+            column![
+                text("Nguồn lời")
+                    .size(SHELL.typography.scale.caption)
+                    .color(Color::WHITE),
+                list
+            ]
+            .spacing(metrics.compact_gap),
+        )
+        .padding(metrics.gap)
+        .style(move |_| better_lyrics_menu_style(reveal))
+        .into()
     }
 
     fn view_lyrics_settings_popup(
         &self,
         reveal: f32,
-        title_color: Color,
-        subtle_text: Color,
+        title: Color,
+        muted: Color,
     ) -> Element<'_, Message> {
-        let font_row_1 = row(UiFont::ALL[..3].iter().map(|font| {
-            let selected = self.ui_font == *font;
-            button(text_semibold(font.label()).size(11).color(title_color))
-                .padding([5, 9])
-                .style(move |_, s| better_lyrics_menu_item_style(s, selected, reveal))
-                .on_press(Message::SetUiFont(*font))
-                .into()
-        }))
-        .spacing(5)
-        .align_y(Alignment::Center);
-
-        let font_row_2 = row(UiFont::ALL[3..].iter().map(|font| {
-            let selected = self.ui_font == *font;
-            button(text_semibold(font.label()).size(11).color(title_color))
-                .padding([5, 9])
-                .style(move |_, s| better_lyrics_menu_item_style(s, selected, reveal))
-                .on_press(Message::SetUiFont(*font))
-                .into()
-        }))
-        .spacing(5)
-        .align_y(Alignment::Center);
-
-        let font_section = column![
-            text("Font chữ giao diện & lời").size(11).color(subtle_text),
-            font_row_1,
-            font_row_2,
-        ]
-        .spacing(5);
-
-        let layers_section = column![
-            text("Chế độ hiển thị").size(11).color(subtle_text),
+        let metrics = &SHELL.layout.shell;
+        let sizes = &SHELL.typography.scale;
+        let chip = |label: String, message, selected| {
+            button(text_semibold(label).size(sizes.caption).color(title))
+                .padding([metrics.compact_gap, metrics.gap])
+                .style(move |_, status| better_lyrics_menu_item_style(status, selected, reveal))
+                .on_press(message)
+        };
+        let actual = self
+            .current_lyrics
+            .as_ref()
+            .map(|doc| lyrics_provider_label(Some(&doc.provider)));
+        let label = format!(
+            "Nguồn · {}",
+            actual.unwrap_or_else(|| lyrics_provider_label(
+                self.preferred_lyrics_provider.as_deref()
+            ))
+        );
+        let offset_ms = self.current_lyrics.as_ref().map_or(0, |doc| doc.offset_ms);
+        let offset = format!("{:+.1} s", offset_ms as f64 / 1000.0).replace('.', ",");
+        let step = crate::theme_glass::LYRIC_OFFSET_STEP_MS;
+        let controls = column![
             row![
-                button(text("Gốc").size(11).color(title_color))
-                    .padding([5, 10])
-                    .style(move |_, s| {
-                        better_lyrics_menu_item_style(s, self.lyric_layers.show_original, reveal)
-                    })
-                    .on_press(Message::ToggleLyricLayer(LyricLayerKind::Original)),
-                button(text("Phiên âm").size(11).color(title_color))
-                    .padding([5, 10])
-                    .style(move |_, s| {
-                        better_lyrics_menu_item_style(s, self.lyric_layers.show_translit, reveal)
-                    })
-                    .on_press(Message::ToggleLyricLayer(LyricLayerKind::Translit)),
-                button(text("Dịch").size(11).color(title_color))
-                    .padding([5, 10])
-                    .style(move |_, s| {
-                        better_lyrics_menu_item_style(s, self.lyric_layers.show_translation, reveal)
-                    })
-                    .on_press(Message::ToggleLyricLayer(LyricLayerKind::Translation)),
+                chip(label, Message::ToggleLyricsProviderMenu, false),
+                chip("−".into(), Message::AdjustLyricOffset(-step), false),
+                chip(offset, Message::ResetLyricOffset, offset_ms != 0),
+                chip("+".into(), Message::AdjustLyricOffset(step), false),
             ]
-            .spacing(5)
+            .spacing(metrics.compact_gap)
+            .wrap(),
+            row![
+                chip(
+                    "Gốc".into(),
+                    Message::ToggleLyricLayer(LyricLayerKind::Original),
+                    self.lyric_layers.show_original
+                ),
+                chip(
+                    "Phiên âm".into(),
+                    Message::ToggleLyricLayer(LyricLayerKind::Translit),
+                    self.lyric_layers.show_translit
+                ),
+                chip(
+                    "Dịch".into(),
+                    Message::ToggleLyricLayer(LyricLayerKind::Translation),
+                    self.lyric_layers.show_translation
+                ),
+            ]
+            .spacing(metrics.compact_gap)
+            .wrap(),
+            row![
+                text("Cỡ chữ").size(sizes.caption).color(muted),
+                chip("A−".into(), Message::ChangeLyricFontSize(-1), false),
+                chip("A+".into(), Message::ChangeLyricFontSize(1), false),
+            ]
+            .spacing(metrics.compact_gap)
             .align_y(Alignment::Center),
         ]
-        .spacing(5);
+        .spacing(metrics.compact_gap);
+        container(controls)
+            .padding(metrics.gap)
+            .style(move |_| better_lyrics_menu_style(reveal))
+            .into()
+    }
 
-        let mut effect_row = row![
-            button(text("Đầy đủ").size(11).color(title_color))
-                .padding([5, 10])
-                .style(move |_, s| {
-                    better_lyrics_menu_item_style(
-                        s,
-                        self.effect_preset == LyricEffectPreset::Full,
-                        reveal,
-                    )
-                })
-                .on_press(Message::SetLyricEffectPreset(LyricEffectPreset::Full)),
-            button(text("Nhẹ").size(11).color(title_color))
-                .padding([5, 10])
-                .style(move |_, s| {
-                    better_lyrics_menu_item_style(
-                        s,
-                        self.effect_preset == LyricEffectPreset::Light,
-                        reveal,
-                    )
-                })
-                .on_press(Message::SetLyricEffectPreset(LyricEffectPreset::Light)),
-            button(text("Tắt").size(11).color(title_color))
-                .padding([5, 10])
-                .style(move |_, s| {
-                    better_lyrics_menu_item_style(
-                        s,
-                        self.effect_preset == LyricEffectPreset::Off,
-                        reveal,
-                    )
-                })
-                .on_press(Message::SetLyricEffectPreset(LyricEffectPreset::Off)),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
-        if self.reduced_motion {
-            effect_row = effect_row.push(
-                text("(Hệ thống giảm chuyển động)")
-                    .size(10)
-                    .color(subtle_text),
-            );
-        } else if self.battery_saver && self.effect_preset == LyricEffectPreset::Full {
-            effect_row = effect_row.push(text("(Pin yếu -> Nhẹ)").size(10).color(subtle_text));
+    fn shell_icon(
+        &self,
+        kind: IconKind,
+        label: &'static str,
+        selected: bool,
+        action: Option<Message>,
+    ) -> Element<'_, Message> {
+        let tone = match (kind, action.is_some(), self.theme_mode == ThemeMode::Light) {
+            (IconKind::HeartFilled, _, _) => IconTone::ShellFavorite,
+            (_, false, true) => IconTone::MutedLight,
+            (_, false, false) => IconTone::MutedDark,
+            (_, true, true) => IconTone::Dark,
+            (_, true, false) => IconTone::Light,
+        };
+        let size = SHELL.size.hit_target_min;
+        let mut icon_size = SHELL.layout.shell.icon_size;
+        if kind == IconKind::HeartFilled {
+            if let Some(start) = self.favorite_pulse_start {
+                let duration = Duration::from_millis(SHELL.motion.duration_ms.micro);
+                let progress =
+                    (start.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
+                icon_size +=
+                    SHELL.layout.shell.compact_gap * (std::f32::consts::PI * progress).sin();
+            }
         }
-        let effects_section =
-            column![text("Hiệu ứng nền").size(11).color(subtle_text), effect_row].spacing(5);
+        tooltip(
+            button(
+                container(icon(kind, tone, icon_size))
+                    .width(size)
+                    .height(size)
+                    .center_x(size)
+                    .center_y(size),
+            )
+            .padding(0)
+            .style(move |theme, status| shell_control_style(theme, status, selected))
+            .on_press_maybe(action),
+            container(text(label).size(SHELL.typography.scale.caption))
+                .padding(SHELL.layout.shell.compact_gap)
+                .style(settings_card_style),
+            tooltip::Position::FollowCursor,
+        )
+        .into()
+    }
 
-        let unofficial_label = if self.unofficial_lyrics_enabled {
-            "Nguồn mở rộng (QQ/NetEase/Kugou): Bật"
+    fn view_title_bar(&self) -> Element<'_, Message> {
+        let layout = &SHELL.layout;
+        let t = &layout.shell;
+        let font = &SHELL.typography.scale;
+        let drag = || {
+            mouse_area(Space::new(Length::Fill, layout.title_bar_height))
+                .on_press(Message::WindowControl(WindowControl::Drag))
+        };
+        let brand = mouse_area(text_bold("YouRust").size(font.subtitle))
+            .on_press(Message::WindowControl(WindowControl::Drag));
+        let close = self.shell_icon(
+            IconKind::Close,
+            "Đóng",
+            false,
+            Some(Message::WindowControl(WindowControl::Close)),
+        );
+        let minimize = self.shell_icon(
+            IconKind::Minimize,
+            "Thu nhỏ",
+            false,
+            Some(Message::WindowControl(WindowControl::Minimize)),
+        );
+        let maximize = self.shell_icon(
+            IconKind::Maximize,
+            "Phóng to / Khôi phục",
+            false,
+            Some(Message::WindowControl(WindowControl::Maximize)),
+        );
+
+        if self.mini_mode {
+            let expand = self.shell_icon(
+                IconKind::Mini,
+                "Mở cửa sổ chính",
+                false,
+                Some(Message::ToggleMiniPlayer),
+            );
+            return row![brand, drag(), expand, minimize, close]
+                .padding([0.0, t.padding])
+                .spacing(t.gap)
+                .height(layout.title_bar_height)
+                .align_y(Alignment::Center)
+                .into();
+        }
+
+        let navigation = if self.now_playing_open {
+            row![
+                brand,
+                self.shell_icon(
+                    IconKind::ChevronDown,
+                    "Thu gọn Đang phát",
+                    false,
+                    Some(Message::CloseNowPlaying),
+                ),
+            ]
         } else {
-            "Nguồn mở rộng: Tắt"
+            row![
+                brand,
+                self.shell_icon(
+                    IconKind::ChevronLeft,
+                    "Quay lại",
+                    false,
+                    (self.shell_history_index > 0).then_some(Message::NavigateHistory(false)),
+                ),
+                self.shell_icon(
+                    IconKind::ChevronRight,
+                    "Tiến tới",
+                    false,
+                    (self.shell_history_index + 1 < self.shell_history.len())
+                        .then_some(Message::NavigateHistory(true)),
+                ),
+                self.shell_icon(
+                    IconKind::Refresh,
+                    "Tải lại",
+                    false,
+                    (!self.loading_page && !self.searching).then_some(Message::RefreshCurrentPage),
+                ),
+            ]
+        };
+        let left = navigation
+            .push(drag())
+            .spacing(t.compact_gap)
+            .width(t.title_side_width)
+            .align_y(Alignment::Center);
+
+        let search_width =
+            (load_window_size().width - 2.0 * (t.title_side_width + t.padding) - 96.0)
+                .clamp(160.0, SHELL.size.top_bar.search_width_max);
+        let center: Element<'_, Message> = if self.now_playing_open {
+            drag().into()
+        } else {
+            row![
+                drag(),
+                container(
+                    text_input("Tìm bài hát, nghệ sĩ, album…", &self.search_query)
+                        .on_input(Message::SearchInputChanged)
+                        .on_submit(Message::SubmitSearch)
+                        .style(shell_search_style)
+                        .padding([t.compact_gap, t.section_gap])
+                        .size(font.body)
+                        .width(Length::Fill),
+                )
+                .width(search_width),
+                button(text_semibold("Lệnh Ctrl+K").size(font.caption))
+                    .padding([6, 12])
+                    .style(command_trigger_btn_style)
+                    .on_press(Message::OpenCommandPalette),
+                drag(),
+            ]
+            .spacing(8)
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .into()
         };
 
-        let footer_row = row![
-            button(text(unofficial_label).size(11).color(title_color))
-                .padding([5, 9])
-                .style(move |_, s| {
-                    better_lyrics_menu_item_style(s, self.unofficial_lyrics_enabled, reveal)
-                })
-                .on_press(Message::ToggleUnofficialLyricsProviders),
-            Space::with_width(Length::Fill),
-            button(icon(IconKind::Settings, IconTone::Light, 14.0))
-                .padding([6, 8])
-                .style(move |_, s| better_lyrics_menu_item_style(s, false, reveal))
-                .on_press(Message::SelectSection(NavSection::Settings)),
-            button(icon(IconKind::Refresh, IconTone::Light, 14.0))
-                .padding([6, 8])
-                .style(move |_, s| better_lyrics_menu_item_style(s, false, reveal))
-                .on_press(Message::RetryLyrics),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mini_btn = self.shell_icon(
+            IconKind::Mini,
+            "Thu gọn Mini Player (Ctrl+M)",
+            false,
+            Some(Message::ToggleMiniPlayer),
+        );
 
-        let card = container(
-            column![
-                row![
-                    text_semibold("Tùy chỉnh hiển thị")
-                        .size(13)
-                        .color(title_color),
-                    Space::with_width(Length::Fill),
-                    button(icon(IconKind::Close, IconTone::Light, 14.0))
-                        .padding([5, 7])
-                        .style(move |_, s| better_lyrics_menu_item_style(s, false, reveal))
-                        .on_press(Message::CloseLyricsSettingsPopup),
-                ]
-                .align_y(Alignment::Center),
-                font_section,
-                layers_section,
-                effects_section,
-                footer_row,
-            ]
-            .spacing(10),
+        let avatar_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Dark
+        } else {
+            IconTone::Light
+        };
+        let avatar_tip = if self.auth_status.signed_in {
+            "Tài khoản · Đã đăng nhập (Mở Cài đặt)"
+        } else {
+            "Tài khoản & Cài đặt"
+        };
+        let signed_in = self.auth_status.signed_in;
+        let account: Element<'_, Message> = tooltip(
+            button(
+                container(icon(IconKind::Person, avatar_tone, 16.0))
+                    .center_x(34.0)
+                    .center_y(34.0),
+            )
+            .padding(0)
+            .style(move |theme, status| avatar_circle_btn_style(theme, status, signed_in))
+            .on_press(Message::OpenSettingsTab(SettingsTab::Account)),
+            container(text(avatar_tip).size(font.caption))
+                .padding(t.compact_gap)
+                .style(settings_card_style),
+            tooltip::Position::Bottom,
         )
-        .width(344)
-        .padding(14)
-        .style(move |_| better_lyrics_menu_style(reveal));
+        .into();
+        let right = row![drag(), mini_btn, account, minimize, maximize, close]
+            .spacing(t.compact_gap)
+            .width(t.title_side_width)
+            .align_y(Alignment::Center);
 
-        let blocking_card = mouse_area(card).on_press(Message::NoOp);
-        container(blocking_card)
+        row![left, center, right]
+            .height(layout.title_bar_height)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::End)
-            .padding(iced::Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: 64.0,
-                left: 0.0,
-            })
+            .align_y(Alignment::Center)
+            .padding([0.0, t.padding])
             .into()
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let dark_ui = self.theme_mode != ThemeMode::Light;
-        let nav_tone = |active: bool| {
-            if active {
-                IconTone::Accent
-            } else if dark_ui {
-                IconTone::MutedDark
-            } else {
-                IconTone::Dark
-            }
-        };
-
-        let brand = row![
-            container(icon(IconKind::MusicNote, IconTone::Light, 18.0))
-                .width(34)
-                .height(34)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(brand_badge_style),
-            text_bold("YouRust").size(20),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        let mut items = column![brand, Space::with_height(10)].spacing(7);
-
-        items = items.push(text("KHÁM PHÁ").size(10).style(|t| iced_text::Style {
-            color: Some(muted_text_color(t)),
-        }));
-        for section in NavSection::DISCOVER {
-            let active = !self.now_playing_open
-                && self.section == section
-                && matches!(self.detail, DetailView::None);
-            let label_el = if active {
-                text_semibold(section.label()).size(13)
-            } else {
-                text(section.label()).size(13)
-            };
-            let row_btn = row![icon(section.icon_kind(), nav_tone(active), 19.0), label_el,]
-                .spacing(10)
-                .align_y(Alignment::Center);
-            let btn = button(row_btn)
-                .width(Length::Fill)
-                .padding([8, 11])
-                .style(move |theme, status| nav_pill_style(theme, status, active))
-                .on_press(Message::SelectSection(section));
-            items = items.push(btn);
-        }
-
-        items = items
-            .push(Space::with_height(8))
-            .push(text("THƯ VIỆN").size(10).style(|t| iced_text::Style {
-                color: Some(muted_text_color(t)),
-            }));
-        for section in NavSection::LIBRARY {
-            let active = !self.now_playing_open
-                && self.section == section
-                && matches!(self.detail, DetailView::None);
-            let label_el = if active {
-                text_semibold(section.label()).size(13)
-            } else {
-                text(section.label()).size(13)
-            };
-            let row_btn = row![icon(section.icon_kind(), nav_tone(active), 19.0), label_el,]
-                .spacing(10)
-                .align_y(Alignment::Center);
-            let btn = button(row_btn)
-                .width(Length::Fill)
-                .padding([8, 11])
-                .style(move |theme, status| nav_pill_style(theme, status, active))
-                .on_press(Message::SelectSection(section));
-            items = items.push(btn);
-        }
-
-        let settings_active = !self.now_playing_open
-            && self.section == NavSection::Settings
-            && matches!(self.detail, DetailView::None);
-        let settings_label = if settings_active {
-            text_semibold(NavSection::Settings.label()).size(13)
-        } else {
-            text(NavSection::Settings.label()).size(13)
-        };
-        let settings_btn = button(
-            row![
-                icon(IconKind::Settings, nav_tone(settings_active), 19.0),
-                settings_label,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([8, 11])
-        .style(move |theme, status| nav_pill_style(theme, status, settings_active))
-        .on_press(Message::SelectSection(NavSection::Settings));
-
-        let theme_icon = if dark_ui {
-            IconKind::Sun
-        } else {
-            IconKind::Moon
-        };
-        let theme_tone = if dark_ui {
-            IconTone::Light
-        } else {
+        let t = &SHELL.layout.shell;
+        let font = &SHELL.typography.scale;
+        let collapsed = self.sidebar_collapsed();
+        let tone = if self.theme_mode == ThemeMode::Light {
             IconTone::Dark
+        } else {
+            IconTone::Light
         };
-        let theme_btn = button(
-            container(icon(theme_icon, theme_tone, 17.0))
-                .width(Length::Fill)
+        let item = |kind, label: &'_ str, selected, action| {
+            let graphic: Element<'_, Message> = if kind == IconKind::HeartFilled {
+                container(icon(kind, IconTone::ShellFavorite, t.icon_size))
+                    .center_x(t.avatar_size)
+                    .center_y(t.avatar_size)
+                    .style(shell_avatar_style)
+                    .into()
+            } else {
+                icon(kind, tone, t.icon_size)
+            };
+            let content: Element<'_, Message> = if collapsed {
+                container(graphic).center_x(Length::Fill).into()
+            } else {
+                row![graphic, text(label.to_owned()).size(font.body)]
+                    .spacing(t.gap)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
+            tooltip(
+                button(content)
+                    .width(Length::Fill)
+                    .height(SHELL.size.hit_target_min)
+                    .clip(true)
+                    .padding([t.compact_gap, t.gap])
+                    .style(move |theme, status| shell_control_style(theme, status, selected))
+                    .on_press(action),
+                container(text(label.to_owned()).size(font.caption))
+                    .padding(t.compact_gap)
+                    .style(settings_card_style),
+                tooltip::Position::Right,
+            )
+        };
+        let is_section = |section| {
+            !self.now_playing_open
+                && self.section == section
+                && matches!(self.detail, DetailView::None)
+        };
+        let mut nav = column![].spacing(t.compact_gap);
+        for section in NavSection::DISCOVER
+            .into_iter()
+            .chain(NavSection::LIBRARY.into_iter().take(1))
+        {
+            nav = nav.push(item(
+                section.icon_kind(),
+                section.label(),
+                is_section(section),
+                Message::SelectSection(section),
+            ));
+        }
+        if !collapsed {
+            nav = nav.push(
+                container(text_semibold("DANH SÁCH PHÁT").size(font.caption))
+                    .padding(iced::padding::top(t.section_gap).left(t.gap)),
+            );
+        }
+        nav = nav.push(item(
+            IconKind::HeartFilled,
+            "Nhạc đã thích",
+            is_section(NavSection::Library) && self.library_tab == LibraryTab::Liked,
+            Message::SelectLibraryTab(LibraryTab::Liked),
+        ));
+        nav = nav.push(item(
+            IconKind::Playlists,
+            "Playlist",
+            is_section(NavSection::Playlists),
+            Message::SelectSection(NavSection::Playlists),
+        ));
+        if !collapsed {
+            if let Some(playlists) = self.library_playlists.as_ref() {
+                for playlist in playlists {
+                    let active = matches!(&self.detail, DetailView::Playlist(detail) if detail.id == playlist.id);
+                    nav = nav.push(item(
+                        IconKind::Playlists,
+                        &playlist.title,
+                        active,
+                        Message::OpenPlaylist(playlist.id.clone()),
+                    ));
+                }
+            }
+        }
+        let theme_kind = if self.theme_mode == ThemeMode::Light {
+            IconKind::Moon
+        } else {
+            IconKind::Sun
+        };
+        let sidebar = column![
+            scrollable(nav)
                 .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .width(36)
-        .height(36)
-        .padding(0)
-        .style(|t, s| apple_transport_icon_btn_style(t, s, false))
-        .on_press(Message::ToggleThemeMode);
+                .style(glass_scrollable_style),
+            item(
+                theme_kind,
+                "Đổi sáng / tối",
+                false,
+                Message::ToggleThemeMode
+            ),
+            item(
+                IconKind::Settings,
+                "Cài đặt",
+                is_section(NavSection::Settings),
+                Message::SelectSection(NavSection::Settings)
+            ),
+        ]
+        .spacing(t.compact_gap)
+        .height(Length::Fill);
 
-        let bottom_row = row![settings_btn, theme_btn]
-            .spacing(6)
-            .align_y(Alignment::Center);
-
-        let sidebar_col = column![items, Space::with_height(Length::Fill), bottom_row]
-            .spacing(8)
-            .height(Length::Fill);
-
-        container(sidebar_col)
-            .width(224)
+        container(sidebar)
+            .width(self.sidebar_width())
             .height(Length::Fill)
-            .padding([16, 12])
-            .style(apple_sidebar_flat_style)
+            .padding([t.padding, t.gap])
+            .style(|theme| shell_overlay_style(theme, SHELL.layout.overlay_alpha.sidebar))
             .into()
     }
 
@@ -4370,8 +5474,10 @@ impl YouRustApp {
             DetailView::Playlist(ref pl) => self.view_playlist_detail(pl),
             DetailView::None => match self.section {
                 NavSection::Search => self.view_search_page(),
-                NavSection::ListenNow => self.view_feed_page("Nghe ngay", self.home_feed.as_ref()),
-                NavSection::Browse => self.view_feed_page("Duyệt", self.explore_feed.as_ref()),
+                NavSection::ListenNow => self.view_feed_page("Trang chủ", self.home_feed.as_ref()),
+                NavSection::Browse => {
+                    self.view_feed_page(self.section.label(), self.explore_feed.as_ref())
+                }
                 NavSection::Library => self.view_library_page(),
                 NavSection::Playlists => self.view_playlists_page(),
                 NavSection::Settings => self.view_settings_page(),
@@ -4394,37 +5500,57 @@ impl YouRustApp {
             .map(|start| section_slide_offset(start.elapsed().as_secs_f32()))
             .unwrap_or(0.0);
 
+        let inset = SHELL.layout.shell.content_inset;
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(iced::Padding {
-                top: 18.0 + slide_offset,
-                right: 24.0,
-                bottom: 16.0,
-                left: 24.0,
+                top: inset + slide_offset,
+                right: inset,
+                bottom: inset,
+                left: inset,
             })
             .into()
     }
 
     fn view_settings_page(&self) -> Element<'_, Message> {
+        let avatar_tone = if self.theme_mode == ThemeMode::Light {
+            IconTone::Dark
+        } else {
+            IconTone::Light
+        };
         let auth_label = if self.auth_status.signed_in {
             let backend_name = self
                 .auth_status
                 .backend
                 .map(|b| b.label())
-                .unwrap_or("An toàn");
-            format!("Đã đăng nhập ({backend_name})")
+                .unwrap_or("Credential Manager");
+            format!("Đã đăng nhập an toàn ({backend_name})")
         } else {
-            "Chưa đăng nhập — hãy đăng nhập tài khoản test để đồng bộ thư viện".to_string()
+            "Chưa đăng nhập — đăng nhập tài khoản Google test để đồng bộ thư viện, bài đã thích và playlist".to_string()
         };
 
-        let mut account_col = column![
-            text_bold("Tài khoản").size(16),
-            text(auth_label).size(13).style(|t| iced_text::Style {
-                color: Some(muted_text_color(t)),
-            }),
+        let mut account_col = column![row![
+            container(icon(IconKind::Person, avatar_tone, 22.0))
+                .center_x(48.0)
+                .center_y(48.0)
+                .style(shell_avatar_style),
+            column![
+                text_bold(if self.auth_status.signed_in {
+                    "Tài khoản YouTube Music"
+                } else {
+                    "Khách (Chưa đăng nhập)"
+                })
+                .size(16),
+                text(auth_label).size(12).style(|t| iced_text::Style {
+                    color: Some(muted_text_color(t)),
+                }),
+            ]
+            .spacing(4),
         ]
-        .spacing(10);
+        .spacing(14)
+        .align_y(Alignment::Center),]
+        .spacing(14);
 
         if self.auth_status.signed_in {
             account_col = account_col.push(
@@ -4435,9 +5561,9 @@ impl YouRustApp {
             );
         } else {
             let login_text = if self.auth_busy {
-                "Đang đăng nhập..."
+                "Đang mở cửa sổ đăng nhập..."
             } else {
-                "Đăng nhập WebView2"
+                "Đăng nhập bằng WebView2"
             };
             let mut login_btn = button(text_semibold(login_text).size(12))
                 .padding([8, 18])
@@ -4461,7 +5587,7 @@ impl YouRustApp {
             account_col = account_col.push(self.view_manual_cookie_panel());
         }
         let account_card = container(account_col)
-            .padding(18)
+            .padding(20)
             .width(Length::Fill)
             .style(settings_card_style);
 
@@ -4494,18 +5620,18 @@ impl YouRustApp {
 
         let surface_tray = container(
             row![
-                button(text_semibold("Phẳng nhẹ (Mặc định)").size(12))
-                    .padding([6, 14])
-                    .style(move |t, s| {
-                        apple_segmented_pill_style(t, s, self.surface_style == SurfaceStyle::Flat)
-                    })
-                    .on_press(Message::SetSurfaceStyle(SurfaceStyle::Flat)),
-                button(text_semibold("Kính mờ (Liquid Glass)").size(12))
+                button(text_semibold("Kính mờ (Mặc định)").size(12))
                     .padding([6, 14])
                     .style(move |t, s| {
                         apple_segmented_pill_style(t, s, self.surface_style == SurfaceStyle::Glass)
                     })
                     .on_press(Message::SetSurfaceStyle(SurfaceStyle::Glass)),
+                button(text_semibold("Phẳng nhẹ").size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| {
+                        apple_segmented_pill_style(t, s, self.surface_style == SurfaceStyle::Flat)
+                    })
+                    .on_press(Message::SetSurfaceStyle(SurfaceStyle::Flat)),
             ]
             .spacing(3)
             .align_y(Alignment::Center),
@@ -4535,15 +5661,101 @@ impl YouRustApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let theme_gallery = |slice: &[AppTheme]| {
+            row(slice.iter().map(|preset| {
+                let selected = self.app_theme == *preset;
+                let swatches = preset.preview_swatches();
+                let dots = row(swatches.into_iter().map(|hex| {
+                    let c = Color::from_rgb(
+                        ((hex >> 16) & 0xFF) as f32 / 255.0,
+                        ((hex >> 8) & 0xFF) as f32 / 255.0,
+                        (hex & 0xFF) as f32 / 255.0,
+                    );
+                    container(Space::new(12, 12))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(c)),
+                            border: Border {
+                                radius: 999.0.into(),
+                                width: 1.0,
+                                color: Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                }))
+                .spacing(5)
+                .align_y(Alignment::Center);
+
+                button(
+                    column![
+                        row![
+                            dots,
+                            Space::with_width(Length::Fill),
+                            text_semibold(if selected { "Đang dùng" } else { "" }).size(10),
+                        ]
+                        .align_y(Alignment::Center),
+                        text_semibold(preset.label()).size(13),
+                        text(preset.description())
+                            .size(11)
+                            .style(|t| iced_text::Style {
+                                color: Some(muted_text_color(t)),
+                            }),
+                    ]
+                    .spacing(4),
+                )
+                .padding([10, 12])
+                .width(195)
+                .style(move |t, s| theme_preview_card_style(t, s, selected))
+                .on_press(Message::SetAppTheme(*preset))
+                .into()
+            }))
+            .spacing(10)
+            .align_y(Alignment::Center)
+        };
+
+        let visualizer_row = row![
+            text("Sóng nhạc Now Playing (Visualizer)")
+                .size(13)
+                .width(240),
+            container(
+                row![
+                    button(text_semibold("Bật").size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| {
+                            apple_segmented_pill_style(t, s, self.visualizer_enabled)
+                        })
+                        .on_press(Message::ToggleVisualizer),
+                    button(text_semibold("Tắt").size(12))
+                        .padding([6, 14])
+                        .style(move |t, s| {
+                            apple_segmented_pill_style(t, s, !self.visualizer_enabled)
+                        })
+                        .on_press(Message::ToggleVisualizer),
+                ]
+                .spacing(3),
+            )
+            .padding(3)
+            .style(segmented_tray_style),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
         let appearance_card = container(
             column![
-                text_bold("Giao diện").size(16),
+                text_bold("Giao diện & Phong cách").size(16),
                 row![text("Chủ đề").size(13).width(160), theme_tray,]
                     .spacing(12)
                     .align_y(Alignment::Center),
+                column![
+                    text("Bộ sưu tập 7 Theme").size(13),
+                    theme_gallery(&AppTheme::ALL[..4]),
+                    theme_gallery(&AppTheme::ALL[4..]),
+                ]
+                .spacing(8),
                 row![text("Bề mặt").size(13).width(160), surface_tray,]
                     .spacing(12)
                     .align_y(Alignment::Center),
+                visualizer_row,
                 column![text("Phông chữ hệ thống").size(13), font_row_1, font_row_2,].spacing(8),
             ]
             .spacing(12),
@@ -4664,11 +5876,7 @@ impl YouRustApp {
         .width(Length::Fill)
         .style(settings_card_style);
 
-        let repeat_label = match self.repeat_mode {
-            RepeatMode::Off => "Lặp lại: Tắt",
-            RepeatMode::All => "Lặp lại: Tất cả",
-            RepeatMode::One => "Lặp lại: Một bài",
-        };
+        let (_, repeat_label) = playback_mode_icon(self.repeat_mode);
         let autoplay_text = if self.autoplay_enabled {
             "Tự phát radio: Bật"
         } else {
@@ -4717,10 +5925,49 @@ impl YouRustApp {
         .width(Length::Fill)
         .style(settings_card_style);
 
+        let system_card = container(
+            column![
+                text_bold("Tích hợp Windows & Phím tắt").size(16),
+                text(format!(
+                    "Khay hệ thống: {} · SMTC Media: {} · Phím tắt toàn cục: {} · Discord RPC: {}",
+                    if self.app_config.platform.tray {
+                        "Bật"
+                    } else {
+                        "Tắt"
+                    },
+                    if self.app_config.platform.smtc {
+                        "Bật"
+                    } else {
+                        "Tắt"
+                    },
+                    if self.app_config.platform.global_hotkeys {
+                        "Bật"
+                    } else {
+                        "Tắt"
+                    },
+                    if self.app_config.platform.discord_rpc {
+                        "Bật"
+                    } else {
+                        "Tắt"
+                    },
+                ))
+                .size(13),
+                text("Phím tắt trong app: Ctrl+K mở Bảng lệnh nhanh · Ctrl+M thu gọn Mini Player · Esc đóng lớp phủ")
+                    .size(12)
+                    .style(|t| iced_text::Style {
+                        color: Some(muted_text_color(t)),
+                    }),
+            ]
+            .spacing(8),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(settings_card_style);
+
         let about_card = container(
             column![
                 text_bold("Về ứng dụng").size(16),
-                text("YouRust — trình phát nhạc nhẹ cho Windows bằng Rust.").size(13),
+                text("YouRust — trình phát nhạc bản địa cho Windows bằng Rust.").size(13),
                 text("Dự án độc lập, không liên kết với YouTube/Google.")
                     .size(12)
                     .style(|t| iced_text::Style {
@@ -4733,24 +5980,77 @@ impl YouRustApp {
         .width(Length::Fill)
         .style(settings_card_style);
 
-        let cards = column![
-            account_card,
-            appearance_card,
-            lyrics_card,
-            playback_card,
-            about_card,
+        let tab_nav = column(SettingsTab::ALL.into_iter().map(|tab| {
+            let active = self.settings_tab == tab;
+            button(
+                row![
+                    icon(tab.icon_kind(), avatar_tone, 15.0),
+                    text_semibold(tab.label()).size(13),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 12])
+            .style(move |t, s| settings_nav_btn_style(t, s, active))
+            .on_press(Message::SelectSettingsTab(tab))
+            .into()
+        }))
+        .spacing(6)
+        .width(215);
+
+        let left_rail = column![
+            text_bold("Cài đặt").size(26),
+            text("Chia theo từng mục")
+                .size(12)
+                .style(|t| iced_text::Style {
+                    color: Some(muted_text_color(t)),
+                }),
+            Space::with_height(6),
+            tab_nav,
         ]
-        .spacing(14)
+        .spacing(6)
+        .width(215);
+
+        let mut detail_col = column![
+            text_bold(self.settings_tab.label()).size(22),
+            text(self.settings_tab.subtitle())
+                .size(12)
+                .style(|t| iced_text::Style {
+                    color: Some(muted_text_color(t)),
+                }),
+        ]
+        .spacing(10)
         .width(Length::Fill);
 
-        column![
-            text_bold("Cài đặt").size(30),
-            scrollable(cards)
+        match self.settings_tab {
+            SettingsTab::Account => {
+                detail_col = detail_col.push(account_card);
+            }
+            SettingsTab::Appearance => {
+                detail_col = detail_col.push(appearance_card);
+            }
+            SettingsTab::Playback => {
+                detail_col = detail_col.push(playback_card);
+            }
+            SettingsTab::Lyrics => {
+                detail_col = detail_col.push(lyrics_card);
+            }
+            SettingsTab::System => {
+                detail_col = detail_col.push(system_card).push(about_card);
+            }
+        }
+
+        row![
+            left_rail,
+            scrollable(detail_col)
                 .style(glass_scrollable_style)
                 .width(Length::Fill)
                 .height(Length::Fill),
         ]
-        .spacing(16)
+        .spacing(22)
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     }
 
@@ -4798,38 +6098,7 @@ impl YouRustApp {
     }
 
     fn view_search_page(&self) -> Element<'_, Message> {
-        let search_input = text_input("Tìm bài hát, ca sĩ, album...", &self.search_query)
-            .on_input(Message::SearchInputChanged)
-            .on_submit(Message::SubmitSearch)
-            .style(glass_search_input_style)
-            .padding([11, 14])
-            .width(Length::Fill);
-
-        let search_btn_tone = if self.theme_mode == ThemeMode::Light {
-            IconTone::Light
-        } else {
-            IconTone::Dark
-        };
-        let mut search_btn = button(
-            container(icon(IconKind::Search, search_btn_tone, 18.0))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .width(40)
-        .height(40)
-        .padding(0)
-        .style(icon_circle_accent_btn_style);
-        if !self.searching {
-            search_btn = search_btn.on_press(Message::SubmitSearch);
-        }
-
-        let search_bar = row![search_input, search_btn]
-            .spacing(10)
-            .align_y(Alignment::Center);
-
-        let mut content = column![text_bold("Tìm kiếm").size(30), search_bar].spacing(14);
+        let mut content = column![text_bold("Tìm kiếm").size(30)].spacing(14);
 
         if let Some(ref msg) = self.status_message {
             content = content.push(text(msg.as_str()).size(12).style(|t| iced_text::Style {
@@ -4895,7 +6164,20 @@ impl YouRustApp {
             IconTone::Light
         };
         let header = row![
-            text_bold(title).size(30).width(Length::Fill),
+            column![
+                text_semibold(if title == "Trang chủ" {
+                    "BẢNG TIN ÂM NHẠC"
+                } else {
+                    "XU HƯỚNG & THỂ LOẠI"
+                })
+                .size(11)
+                .style(|t| iced_text::Style {
+                    color: Some(muted_text_color(t)),
+                }),
+                text_bold(title).size(30),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
             button(
                 container(icon(IconKind::Refresh, refresh_tone, 17.0))
                     .width(Length::Fill)
@@ -4912,6 +6194,25 @@ impl YouRustApp {
         .align_y(Alignment::Center);
 
         let mut content = column![header].spacing(14);
+        if title == "Trang chủ" {
+            let chips = row(HOME_MOODS.into_iter().map(|(label, query)| {
+                let active =
+                    self.selected_home_mood == query && self.section == NavSection::ListenNow;
+                button(text_semibold(label).size(12))
+                    .padding([6, 14])
+                    .style(move |t, s| mood_chip_btn_style(t, s, active))
+                    .on_press(Message::SelectHomeMood(query))
+                    .into()
+            }))
+            .spacing(8)
+            .align_y(Alignment::Center);
+            content = content.push(
+                scrollable(chips)
+                    .direction(Direction::Horizontal(Scrollbar::default()))
+                    .style(glass_scrollable_style)
+                    .width(Length::Fill),
+            );
+        }
         if let Some(ref msg) = self.status_message {
             content = content.push(text(msg.as_str()).size(12).style(|t| iced_text::Style {
                 color: Some(muted_text_color(t)),
@@ -5651,7 +6952,7 @@ impl YouRustApp {
             shelf = shelf.push(
                 button(card)
                     .padding(10)
-                    .style(glass_card_style)
+                    .style(frameless_shelf_card_style)
                     .on_press(Message::OpenAlbum(alb.id.clone())),
             );
         }
@@ -5683,7 +6984,7 @@ impl YouRustApp {
             shelf = shelf.push(
                 button(card)
                     .padding(10)
-                    .style(glass_card_style)
+                    .style(frameless_shelf_card_style)
                     .on_press(Message::OpenArtist(artist.id.clone())),
             );
         }
@@ -5735,7 +7036,7 @@ impl YouRustApp {
 
         button(card)
             .padding(10)
-            .style(glass_card_style)
+            .style(frameless_shelf_card_style)
             .on_press(Message::OpenPlaylist(pl.id.clone()))
             .into()
     }
@@ -5758,410 +7059,666 @@ impl YouRustApp {
     }
 
     fn view_player_bar(&self) -> Element<'_, Message> {
-        let dock_tone = if self.theme_mode == ThemeMode::Light {
-            IconTone::Dark
-        } else {
-            IconTone::Light
-        };
-
-        let play_icon_size = self
+        let layout = &SHELL.layout;
+        let t = &layout.shell;
+        let font = &SHELL.typography.scale;
+        let play_size = self
             .play_pulse_start
-            .map(|start| play_pulse_icon_size(start.elapsed().as_secs_f32(), 18.0))
-            .unwrap_or(18.0);
-        let play_btn_tone = if self.theme_mode == ThemeMode::Light {
-            IconTone::Light
+            .map(|start| play_pulse_icon_size(start.elapsed().as_secs_f32(), t.play_icon_size))
+            .unwrap_or(t.play_icon_size);
+        let (play_kind, play_label) = match self.playback_state {
+            PlaybackState::Playing => (IconKind::Pause, "Tạm dừng"),
+            PlaybackState::Buffering => (IconKind::Play, "Đang tải"),
+            _ => (IconKind::Play, "Phát"),
+        };
+        let play_content: Element<'_, Message> = if self.playback_state == PlaybackState::Buffering
+        {
+            text("…").size(font.body).into()
         } else {
-            IconTone::Dark
+            icon(play_kind, IconTone::ShellPlay, play_size)
         };
-        let play_btn_inner: Element<'_, Message> = match self.playback_state {
-            PlaybackState::Playing => icon(IconKind::Pause, play_btn_tone, play_icon_size),
-            PlaybackState::Buffering => text("...").size(12).into(),
-            PlaybackState::Paused | PlaybackState::Stopped => {
-                icon(IconKind::Play, play_btn_tone, play_icon_size)
-            }
-        };
+        let play = tooltip(
+            button(
+                container(play_content)
+                    .center_x(t.play_size)
+                    .center_y(t.play_size),
+            )
+            .padding(0)
+            .style(shell_play_style)
+            .on_press(Message::TogglePause),
+            container(text(play_label).size(font.caption))
+                .padding(t.compact_gap)
+                .style(settings_card_style),
+            tooltip::Position::Top,
+        );
 
+        let duration = self.duration_secs.max(1.0);
+        let position = self
+            .seeking_pos
+            .unwrap_or(self.position_secs)
+            .clamp(0.0, duration);
+        let clock = format!(
+            "{} / {}",
+            format_mm_ss(position),
+            format_mm_ss(self.duration_secs)
+        );
+        let rail_height = if self.player_progress_hovered || self.seeking_pos.is_some() {
+            layout.progress_line_hover_height
+        } else {
+            layout.progress_line_height
+        };
+        let rail = progress_bar(0.0..=duration as f32, position as f32)
+            .width(Length::Fill)
+            .height(rail_height)
+            .style(shell_progress_style);
+
+        let current_track = self
+            .current_track_id
+            .as_ref()
+            .and_then(|id| self.queue_tracks.iter().find(|track| &track.id.0 == id));
+        let artist_action = current_track
+            .and_then(|track| {
+                track
+                    .artist_refs
+                    .iter()
+                    .find_map(|artist| artist.id.clone())
+            })
+            .map(Message::OpenArtist);
         let is_liked = self
             .current_track_id
             .as_ref()
             .is_some_and(|id| self.liked_track_ids.contains(id));
-        let like_icon = if is_liked {
-            IconKind::HeartFilled
-        } else {
-            IconKind::HeartOutline
-        };
-        let like_tone = if is_liked {
-            IconTone::Accent
-        } else {
-            dock_tone
-        };
-        let mut like_btn = button(icon(like_icon, like_tone, 17.0))
-            .padding([5, 6])
-            .style(move |t, s| apple_transport_icon_btn_style(t, s, is_liked));
-        if self.current_track_id.is_some() {
-            like_btn = like_btn.on_press(Message::ToggleLikeCurrent);
-        }
+        let like = self.shell_icon(
+            if is_liked {
+                IconKind::HeartFilled
+            } else {
+                IconKind::HeartOutline
+            },
+            if is_liked { "Bỏ thích" } else { "Thích" },
+            is_liked,
+            self.current_track_id
+                .as_ref()
+                .map(|_| Message::ToggleLikeCurrent),
+        );
 
-        let repeat_active = self.repeat_mode != RepeatMode::Off;
-        let left_transport = row![
-            button(icon(IconKind::Prev, dock_tone, 18.0))
-                .padding([6, 7])
-                .style(|t, s| apple_transport_icon_btn_style(t, s, false))
-                .on_press(Message::PreviousTrack),
-            button(
-                container(play_btn_inner)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .width(36)
-            .height(36)
-            .padding(0)
-            .style(play_circle_btn_style)
-            .on_press(Message::TogglePause),
-            button(icon(IconKind::Next, dock_tone, 18.0))
-                .padding([6, 7])
-                .style(|t, s| apple_transport_icon_btn_style(t, s, false))
-                .on_press(Message::NextTrack),
-            button(icon(
-                IconKind::Repeat,
-                if repeat_active {
-                    IconTone::Accent
-                } else {
-                    dock_tone
-                },
-                17.0
-            ))
-            .padding([6, 7])
-            .style(move |t, s| apple_transport_icon_btn_style(t, s, repeat_active))
-            .on_press(Message::CycleRepeatMode),
-            like_btn,
+        let cover: Element<'_, Message> = if let Some(handle) = self
+            .dock_cover
+            .as_ref()
+            .or_else(|| self.current_large_cover.as_ref().map(|art| &art.handle))
+        {
+            image(handle.clone())
+                .width(layout.player_bar_height)
+                .height(layout.player_bar_height)
+                .content_fit(ContentFit::Cover)
+                .into()
+        } else {
+            let tone = if self.theme_mode == ThemeMode::Light {
+                IconTone::MutedLight
+            } else {
+                IconTone::MutedDark
+            };
+            container(icon(IconKind::MusicNote, tone, t.play_icon_size))
+                .center_x(layout.player_bar_height)
+                .center_y(layout.player_bar_height)
+                .style(|theme| shell_overlay_style(theme, SHELL.layout.overlay_alpha.sidebar))
+                .into()
+        };
+        let cover = tooltip(
+            button(cover)
+                .padding(0)
+                .style(|theme, status| shell_control_style(theme, status, false))
+                .on_press(Message::ToggleNowPlaying),
+            container(text("Đang phát").size(font.caption))
+                .padding(t.compact_gap)
+                .style(settings_card_style),
+            tooltip::Position::Top,
+        );
+        let title =
+            button(text_bold(truncate_label(&self.current_title, 42)).size(t.track_title_size))
+                .padding([t.compact_gap, t.gap])
+                .width(Length::Fill)
+                .clip(true)
+                .on_press(Message::ToggleNowPlaying)
+                .style(|theme, status| shell_control_style(theme, status, false));
+        let artist = button(
+            text(truncate_label(&self.current_artist, 42))
+                .size(font.body)
+                .style(|theme| iced_text::Style {
+                    color: Some(muted_text_color(theme)),
+                }),
+        )
+        .padding([0.0, t.gap])
+        .width(Length::Fill)
+        .clip(true)
+        .on_press_maybe(artist_action.clone())
+        .style(|theme, status| shell_control_style(theme, status, false));
+        let left = row![cover, column![title, artist].width(Length::Fill), like]
+            .spacing(t.compact_gap)
+            .width(Length::Fill)
+            .align_y(Alignment::Center);
+
+        let (mode_icon, mode_label) = playback_mode_icon(self.repeat_mode);
+        let transport = column![
+            row![
+                self.shell_icon(
+                    IconKind::Prev,
+                    "Bài trước",
+                    false,
+                    Some(Message::PreviousTrack)
+                ),
+                play,
+                self.shell_icon(IconKind::Next, "Bài sau", false, Some(Message::NextTrack)),
+                self.shell_icon(
+                    mode_icon,
+                    mode_label,
+                    self.repeat_mode != RepeatMode::Off,
+                    Some(Message::CycleRepeatMode)
+                ),
+            ]
+            .spacing(t.section_gap)
+            .align_y(Alignment::Center),
+            text(clock.clone())
+                .size(font.caption)
+                .style(|theme| iced_text::Style {
+                    color: Some(muted_text_color(theme))
+                }),
         ]
-        .spacing(5)
+        .spacing(t.compact_gap)
+        .align_x(Alignment::Center);
+
+        let volume = mouse_area(
+            row![
+                self.shell_icon(
+                    if self.volume == 0 {
+                        IconKind::VolumeMuted
+                    } else {
+                        IconKind::Volume
+                    },
+                    if self.volume == 0 {
+                        "Bật tiếng"
+                    } else {
+                        "Tắt tiếng"
+                    },
+                    self.volume == 0,
+                    Some(Message::ToggleMute),
+                ),
+                slider(0..=100, self.volume, Message::VolumeChanged)
+                    .style(shell_volume_style)
+                    .width(t.volume_width),
+            ]
+            .spacing(t.compact_gap)
+            .align_y(Alignment::Center),
+        )
+        .on_scroll(Message::ScrollVolume);
+        let right = row![
+            self.shell_icon(
+                IconKind::Lyrics,
+                if self.now_playing_open {
+                    "Đóng lời bài hát"
+                } else {
+                    "Lời bài hát"
+                },
+                self.now_playing_open,
+                Some(Message::ToggleNowPlaying),
+            ),
+            self.shell_icon(IconKind::Person, "Nghệ sĩ", false, artist_action),
+            self.shell_icon(
+                IconKind::Queue,
+                "Hàng chờ",
+                self.drawer_available() && self.right_drawer_open,
+                self.drawer_available()
+                    .then_some(Message::ToggleRightDrawer),
+            ),
+            volume,
+        ]
+        .spacing(t.gap)
         .align_y(Alignment::Center);
 
-        let thumb_el: Element<'_, Message> = if let Some(ref url) = self.current_thumb_url {
-            if let Some(handle) = self.thumbnails.get(url) {
-                image(handle.clone())
-                    .width(44.0)
-                    .height(44.0)
-                    .content_fit(ContentFit::Cover)
-                    .into()
-            } else {
-                thumb_placeholder(44.0)
-            }
-        } else {
-            thumb_placeholder(44.0)
-        };
-
-        let max_dur = if self.duration_secs > 1.0 {
-            self.duration_secs
-        } else {
-            1.0
-        };
-        let display_pos = self.seeking_pos.unwrap_or(self.position_secs).min(max_dur);
-        let seek_slider = slider(0.0..=max_dur, display_pos, Message::SeekChanged)
-            .on_release(Message::SeekReleased)
-            .style(|t, s| glass_slider_style(t, s, false))
-            .width(Length::Fill);
-
-        let lcd_title_btn = button(
-            column![
-                text_semibold(truncate_label(&self.current_title, 40)).size(13),
-                text(truncate_label(&self.current_artist, 42))
-                    .size(11)
-                    .style(|t| iced_text::Style {
-                        color: Some(muted_text_color(t)),
-                    }),
-            ]
-            .spacing(1)
-            .align_x(Alignment::Center)
-            .width(Length::Fill),
-        )
-        .padding([1, 4])
-        .width(Length::Fill)
-        .style(flat_dock_info_style)
-        .on_press(Message::ToggleNowPlaying);
-
-        let lcd_seek = row![
-            container(
-                text(format_mm_ss(display_pos))
-                    .size(10)
-                    .style(|t| iced_text::Style {
-                        color: Some(muted_text_color(t)),
-                    }),
-            )
-            .width(34)
-            .align_x(Alignment::End),
-            seek_slider,
-            container(text(format_mm_ss(self.duration_secs)).size(10).style(|t| {
-                iced_text::Style {
-                    color: Some(muted_text_color(t)),
-                }
-            }),)
-            .width(34)
-            .align_x(Alignment::Start),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-
-        let lcd_pill = container(
+        let palette = self.current_palette(Instant::now());
+        let body = container(
             row![
-                button(thumb_el)
-                    .padding(0)
-                    .style(flat_dock_info_style)
-                    .on_press(Message::ToggleNowPlaying),
-                column![lcd_title_btn, lcd_seek]
-                    .spacing(1)
-                    .width(Length::Fill),
+                left,
+                transport,
+                container(right).width(Length::Fill).align_x(Alignment::End),
             ]
-            .spacing(10)
+            .padding(iced::padding::right(t.padding))
+            .spacing(t.gap)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .max_width(460)
-        .padding([5, 10])
-        .style(apple_lcd_pill_style);
+        .height(layout.player_bar_height)
+        .style(move |theme| bottom_player_bar_style(theme, palette));
 
-        let is_video_mode = self.media_mode == MediaMode::Video;
-        let lyrics_active = self.now_playing_open;
-        let drawer_active = self.right_drawer_open;
+        let rail: Element<'_, Message> = if self.duration_secs > 0.0 {
+            let drag_seek = slider(0.0..=duration, position, Message::SeekChanged)
+                .step(0.1)
+                .on_release(Message::SeekReleased)
+                .height(t.edge_seek_target)
+                .width(Length::Fill)
+                .style(slim_seek_slider_style);
+            mouse_area(tooltip(
+                drag_seek,
+                container(text(clock).size(font.caption))
+                    .padding(t.compact_gap)
+                    .style(settings_card_style),
+                tooltip::Position::Top,
+            ))
+            .on_enter(Message::PlayerProgressHovered(true))
+            .on_exit(Message::PlayerProgressHovered(false))
+            .into()
+        } else {
+            rail.into()
+        };
 
-        let right_controls = row![
-            icon(IconKind::Volume, dock_tone, 16.0),
-            slider(0..=100, self.volume, Message::VolumeChanged)
-                .style(|t, s| glass_slider_style(t, s, false))
-                .width(72),
-            button(icon(
-                IconKind::Sparkles,
-                if lyrics_active {
-                    IconTone::Accent
-                } else {
-                    dock_tone
-                },
-                18.0
-            ))
-            .padding([6, 7])
-            .style(move |t, s| apple_transport_icon_btn_style(t, s, lyrics_active))
-            .on_press(Message::ToggleNowPlaying),
-            button(icon(
-                IconKind::Video,
-                if is_video_mode {
-                    IconTone::Accent
-                } else {
-                    dock_tone
-                },
-                18.0
-            ))
-            .padding([6, 7])
-            .style(move |t, s| apple_transport_icon_btn_style(t, s, is_video_mode))
-            .on_press(Message::ToggleMediaMode),
-            button(icon(
-                IconKind::Queue,
-                if drawer_active {
-                    IconTone::Accent
-                } else {
-                    dock_tone
-                },
-                18.0
-            ))
-            .padding([6, 7])
-            .style(move |t, s| apple_transport_icon_btn_style(t, s, drawer_active))
-            .on_press(Message::ToggleRightDrawer),
-            button(icon(IconKind::Mini, dock_tone, 18.0))
-                .padding([6, 7])
-                .style(|t, s| apple_transport_icon_btn_style(t, s, false))
-                .on_press(Message::ToggleMiniPlayer),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
+        stack![body, rail].width(Length::Fill).into()
+    }
 
-        let center_lcd = container(lcd_pill)
+    fn filtered_command_items(&self) -> Vec<(&'static str, &'static str, CommandAction)> {
+        let mut all = vec![
+            (
+                "Trang chủ",
+                "Chuyển trang",
+                CommandAction::Section(NavSection::ListenNow),
+            ),
+            (
+                "Khám phá",
+                "Chuyển trang",
+                CommandAction::Section(NavSection::Browse),
+            ),
+            (
+                "Tìm kiếm",
+                "Chuyển trang",
+                CommandAction::Section(NavSection::Search),
+            ),
+            (
+                "Thư viện",
+                "Chuyển trang",
+                CommandAction::Section(NavSection::Library),
+            ),
+            (
+                "Playlist",
+                "Chuyển trang",
+                CommandAction::Section(NavSection::Playlists),
+            ),
+            (
+                "Cài đặt: Tài khoản & Đăng nhập",
+                "Cài đặt",
+                CommandAction::SettingsTab(SettingsTab::Account),
+            ),
+            (
+                "Cài đặt",
+                "Chuyển trang",
+                CommandAction::Section(NavSection::Settings),
+            ),
+            (
+                "Đang phát / Lời bài hát",
+                "Giao diện",
+                CommandAction::ToggleNowPlaying,
+            ),
+            ("Phát / Tạm dừng", "Điều khiển", CommandAction::TogglePause),
+            ("Bài tiếp theo", "Điều khiển", CommandAction::NextTrack),
+            ("Bài trước", "Điều khiển", CommandAction::PrevTrack),
+            (
+                "Bật / Tắt Mini Player (Ctrl+M)",
+                "Cửa sổ",
+                CommandAction::ToggleMiniPlayer,
+            ),
+            (
+                "Bật / Tắt Sóng nhạc (Visualizer)",
+                "Hiệu ứng",
+                CommandAction::ToggleVisualizer,
+            ),
+            (
+                "Chỉ hiện ảnh bìa (Artwork-only)",
+                "Đang phát",
+                CommandAction::ToggleArtworkOnly,
+            ),
+            (
+                "Đổi chế độ Sáng / Tối",
+                "Giao diện",
+                CommandAction::ToggleThemeMode,
+            ),
+        ];
+        for preset in AppTheme::ALL {
+            let label = match preset {
+                AppTheme::Flat => "Theme: Flat",
+                AppTheme::AppleMusic => "Theme: Apple Music (Mặc định)",
+                AppTheme::Fluent => "Theme: Fluent Glass",
+                AppTheme::Classic => "Theme: Classic",
+                AppTheme::Spicy => "Theme: Spicy",
+                AppTheme::Material3 => "Theme: Material 3",
+                AppTheme::SpinningRecord => "Theme: Spinning Record",
+            };
+            all.push((label, "Giao diện", CommandAction::Theme(preset)));
+        }
+
+        let needle = self.command_palette_query.trim().to_lowercase();
+        if needle.is_empty() {
+            return all;
+        }
+        all.into_iter()
+            .filter(|(label, cat, _)| {
+                label.to_lowercase().contains(&needle) || cat.to_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    fn execute_command_action(&mut self, action: CommandAction) -> Task<Message> {
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        match action {
+            CommandAction::Section(sec) => self.update(Message::SelectSection(sec)),
+            CommandAction::SettingsTab(tab) => self.update(Message::OpenSettingsTab(tab)),
+            CommandAction::Theme(theme) => self.update(Message::SetAppTheme(theme)),
+            CommandAction::ToggleThemeMode => self.update(Message::ToggleThemeMode),
+            CommandAction::ToggleNowPlaying => self.update(Message::ToggleNowPlaying),
+            CommandAction::TogglePause => self.update(Message::TogglePause),
+            CommandAction::NextTrack => self.update(Message::NextTrack),
+            CommandAction::PrevTrack => self.update(Message::PreviousTrack),
+            CommandAction::ToggleVisualizer => self.update(Message::ToggleVisualizer),
+            CommandAction::ToggleArtworkOnly => self.update(Message::ToggleArtworkOnly),
+            CommandAction::ToggleMiniPlayer => self.update(Message::ToggleMiniPlayer),
+            CommandAction::Search(q) => {
+                self.search_query = q.clone();
+                self.search_request_seq = self.search_request_seq.wrapping_add(1);
+                let seq = self.search_request_seq;
+                self.launch_search(q, seq, 10)
+            }
+        }
+    }
+
+    fn view_audio_visualizer(&self, now: Instant, reveal: f32) -> Element<'_, Message> {
+        const BAR_COUNT: usize = 28;
+        let animating = self.playback_state == PlaybackState::Playing
+            && self.effective_effect_preset() != LyricEffectPreset::Off;
+        let palette = self.current_palette(now);
+        let phase = self.eq_phase_secs;
+
+        let bars = (0..BAR_COUNT).map(|i| {
+            let fi = i as f32;
+            let height = if animating {
+                let w1 = (phase * 4.8 + fi * 0.52).sin() * 0.5 + 0.5;
+                let w2 = (phase * 8.1 - fi * 0.87).cos() * 0.5 + 0.5;
+                let envelope = 1.0 - ((fi - 13.5).abs() / 16.0).powf(1.6) * 0.45;
+                5.0 + (w1 * 0.58 + w2 * 0.42) * envelope * 28.0
+            } else {
+                4.0
+            };
+            let t_norm = fi / (BAR_COUNT as f32 - 1.0);
+            let bar_color = Color::from_rgba(
+                palette.primary.r * (1.0 - t_norm) + palette.secondary.r * t_norm,
+                palette.primary.g * (1.0 - t_norm) + palette.secondary.g * t_norm,
+                palette.primary.b * (1.0 - t_norm) + palette.secondary.b * t_norm,
+                0.84 * reveal,
+            );
+            container(Space::new(4.0, height.max(3.0)))
+                .style(move |theme| visualizer_bar_style(theme, bar_color))
+                .into()
+        });
+
+        container(row(bars).spacing(5).align_y(Alignment::End).height(36))
             .width(Length::Fill)
-            .align_x(Alignment::Center);
+            .padding([0.0, 24.0])
+            .align_x(Alignment::Center)
+            .align_y(Alignment::End)
+            .into()
+    }
 
-        let bar = row![left_transport, center_lcd, right_controls]
-            .spacing(12)
-            .align_y(Alignment::Center);
+    fn view_command_palette(&self) -> Element<'_, Message> {
+        let items = self.filtered_command_items();
+        let mut list = column![].spacing(4);
+        if items.is_empty() {
+            let q = self.command_palette_query.trim();
+            if !q.is_empty() {
+                list = list.push(
+                    button(
+                        row![
+                            text_semibold(format!("Tìm kiếm \"{q}\"")).size(13),
+                            Space::with_width(Length::Fill),
+                            text("Enter").size(11).style(|t| iced_text::Style {
+                                color: Some(muted_text_color(t)),
+                            }),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(frameless_shelf_card_style)
+                    .on_press(Message::CommandPaletteSubmit),
+                );
+            }
+        } else {
+            for (label, cat, action) in items.into_iter().take(9) {
+                list = list.push(
+                    button(
+                        row![
+                            text_semibold(label).size(13),
+                            Space::with_width(Length::Fill),
+                            text(cat).size(11).style(|t| iced_text::Style {
+                                color: Some(muted_text_color(t)),
+                            }),
+                        ]
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(frameless_shelf_card_style)
+                    .on_press(Message::CommandPaletteExecute(action)),
+                );
+            }
+        }
 
-        container(bar)
+        let card = container(
+            column![
+                row![
+                    text_input(
+                        "Gõ lệnh, tên trang, theme hoặc tìm bài hát...",
+                        &self.command_palette_query,
+                    )
+                    .id(self.command_palette_input_id.clone())
+                    .on_input(Message::CommandPaletteInputChanged)
+                    .on_submit(Message::CommandPaletteSubmit)
+                    .style(glass_search_input_style)
+                    .padding([8, 12])
+                    .size(14)
+                    .width(Length::Fill),
+                    button(icon(IconKind::Close, IconTone::Dark, 12.0))
+                        .padding([8, 10])
+                        .style(|t, s| now_playing_top_btn_style(t, s, false))
+                        .on_press(Message::CloseCommandPalette),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                scrollable(list)
+                    .height(Length::Shrink)
+                    .style(glass_scrollable_style),
+            ]
+            .spacing(10),
+        )
+        .width(520)
+        .max_height(380)
+        .padding(14)
+        .style(command_palette_card_style);
+
+        container(mouse_area(card).on_press(Message::NoOp))
             .width(Length::Fill)
-            .height(64)
-            .padding([6, 16])
-            .style(apple_topbar_style)
+            .height(Length::Fill)
+            .padding(iced::padding::top(76))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Start)
             .into()
     }
 
     fn view_right_drawer(&self) -> Element<'_, Message> {
-        let palette = self.current_palette(Instant::now());
-        let radio_tone = if self.autoplay_enabled {
-            IconTone::Accent
-        } else if self.theme_mode == ThemeMode::Light {
+        let metrics = &SHELL.layout;
+        let sizes = &SHELL.typography.scale;
+        let row_height = SHELL.size.queue_panel.row_height;
+        let tone = if self.theme_mode == ThemeMode::Light {
             IconTone::Dark
         } else {
             IconTone::Light
         };
+        let clear = button(icon(IconKind::Close, tone, metrics.shell.icon_size))
+            .padding(metrics.shell.compact_gap)
+            .style(|theme, status| shell_control_style(theme, status, false))
+            .on_press_maybe(
+                (self.queue_tracks.len() > usize::from(self.queue_index.is_some()))
+                    .then_some(Message::ClearQueue),
+            );
         let header = row![
-            text_bold("Tiếp theo").size(15).width(Length::Fill),
-            button(
-                container(icon(IconKind::Radio, radio_tone, 17.0))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .width(32)
-            .height(32)
-            .padding(0)
-            .style(move |t, s| apple_transport_icon_btn_style(t, s, self.autoplay_enabled))
-            .on_press(Message::ToggleAutoplay),
+            text_bold("Tiếp theo")
+                .size(sizes.subtitle)
+                .width(Length::Fill),
+            tooltip(clear, text("Xóa hàng chờ"), tooltip::Position::Top),
         ]
-        .spacing(8)
         .align_y(Alignment::Center);
-
-        let body: Element<'_, Message> = if self.queue_tracks.is_empty() {
-            column![
-                Space::with_height(Length::Fill),
-                text("Chọn một bài hát để xem đề xuất tiếp theo.")
-                    .size(13)
-                    .style(|t| iced_text::Style {
-                        color: Some(muted_text_color(t)),
-                    }),
-                Space::with_height(Length::Fill),
-            ]
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
-        } else {
-            let mut list = column![].spacing(2);
-            for (idx, tr) in self.queue_tracks.iter().enumerate() {
-                let is_playing_item = self.queue_index == Some(idx);
-                let thumb = self.view_track_thumb(tr, 40.0);
-                let title_el = if is_playing_item {
-                    text_semibold(truncate_label(&tr.title, 22))
-                        .size(12)
-                        .color(accent_color())
-                } else {
-                    text_semibold(truncate_label(&tr.title, 22)).size(12)
-                };
-                let leading: Element<'_, Message> = if is_playing_item {
-                    self.view_eq_bars()
-                } else {
-                    Space::new(0.0, 0.0).into()
-                };
-
-                let row_inner = row![
-                    leading,
-                    thumb,
-                    column![
-                        title_el,
-                        text(truncate_label(&format_artists(tr), 24))
-                            .size(11)
-                            .style(|t| iced_text::Style {
-                                color: Some(muted_text_color(t)),
-                            }),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center);
-
-                let item_btn = button(row_inner)
-                    .width(Length::Fill)
-                    .padding([6, 8])
-                    .style(move |t, s| glass_track_row_style(t, s, is_playing_item))
-                    .on_press(Message::JumpQueueIndex(idx));
-
-                let more_btn = button(icon(IconKind::MoreDots, IconTone::Accent, 16.0))
-                    .padding([5, 6])
-                    .style(|t, s| apple_transport_icon_btn_style(t, s, false))
-                    .on_press(Message::OpenTrackContextMenu {
-                        tracks: self.queue_tracks.clone(),
-                        index: idx,
-                        use_up_next_radio: false,
-                    });
-
-                let row_with_ctx = mouse_area(
-                    row![item_btn, more_btn]
-                        .spacing(2)
-                        .align_y(Alignment::Center),
-                )
-                .on_right_press(Message::OpenTrackContextMenu {
-                    tracks: self.queue_tracks.clone(),
-                    index: idx,
-                    use_up_next_radio: false,
-                });
-                list = list.push(row_with_ctx);
-            }
-            scrollable(list)
-                .style(glass_scrollable_style)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        };
-
-        let mut drawer_col = column![]
-            .spacing(10)
+        let autoplay = iced::widget::toggler(self.autoplay_enabled)
+            .label("Tự động phát")
+            .text_size(sizes.caption)
+            .on_toggle(|_| Message::ToggleAutoplay);
+        let mut drawer = column![header, autoplay]
+            .spacing(metrics.shell.gap)
             .width(Length::Fill)
             .height(Length::Fill);
-        if self.current_track_id.is_some() {
-            let mini_thumb: Element<'_, Message> = if let Some(ref url) = self.current_thumb_url {
-                if let Some(handle) = self.thumbnails.get(url) {
-                    image(handle.clone())
-                        .width(46.0)
-                        .height(46.0)
-                        .content_fit(ContentFit::Cover)
-                        .into()
-                } else {
-                    thumb_placeholder(46.0)
-                }
-            } else {
-                thumb_placeholder(46.0)
-            };
-            let mini_card = button(
-                row![
-                    mini_thumb,
-                    column![
-                        text_bold("ĐANG PHÁT").size(9).color(accent_color()),
-                        text_semibold(truncate_label(&self.current_title, 20)).size(13),
-                        text(truncate_label(&self.current_artist, 22))
-                            .size(11)
-                            .style(|t| iced_text::Style {
-                                color: Some(muted_text_color(t)),
-                            }),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                    self.view_eq_bars(),
-                ]
-                .spacing(9)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(10)
-            .style(move |t, _| now_playing_mini_card_style(t, palette))
-            .on_press(Message::ToggleNowPlaying);
-            drawer_col = drawer_col.push(mini_card);
-        }
-        drawer_col = drawer_col.push(header);
         if self.up_next_loading {
-            drawer_col =
-                drawer_col.push(text("Đang tải đề xuất tiếp theo...").size(11).style(|t| {
-                    iced_text::Style {
-                        color: Some(muted_text_color(t)),
-                    }
-                }));
+            drawer = drawer.push(text("Đang tải bài tiếp theo…").size(sizes.caption));
         }
-        drawer_col = drawer_col.push(body);
+        if self.queue_tracks.is_empty() {
+            drawer = drawer.push(
+                container(text("Hàng chờ trống").size(sizes.caption).style(|theme| {
+                    iced_text::Style {
+                        color: Some(muted_text_color(theme)),
+                    }
+                }))
+                .center(Length::Fill),
+            );
+        } else {
+            let offset = self
+                .queue_viewport
+                .map_or(0.0, |viewport| viewport.absolute_offset().y);
+            let height = self
+                .queue_viewport
+                .map_or(load_window_size().height, |viewport| {
+                    viewport.bounds().height
+                });
+            let visible = visible_queue_rows(self.queue_tracks.len(), offset, height, row_height);
+            let mut list = column![Space::with_height(visible.start as f32 * row_height)];
+            for position in visible.clone() {
+                if let Some(index) = self.queue_index_at(position) {
+                    list = list.push(self.view_queue_row(index, tone));
+                }
+            }
+            list = list.push(Space::with_height(
+                (self.queue_tracks.len() - visible.end) as f32 * row_height,
+            ));
+            drawer = drawer.push(
+                scrollable(list.width(Length::Fill))
+                    .id(scrollable::Id::new("play-queue"))
+                    .on_scroll(Message::QueueViewport)
+                    .style(glass_scrollable_style)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
+        }
 
-        container(drawer_col)
-            .width(276)
+        container(drawer)
+            .width(metrics.queue_panel_width)
             .height(Length::Fill)
-            .padding([12, 12])
-            .style(apple_right_drawer_style)
+            .padding(metrics.shell.padding)
+            .style(|theme| shell_overlay_style(theme, SHELL.layout.overlay_alpha.queue))
+            .into()
+    }
+
+    fn view_queue_row(&self, index: usize, tone: IconTone) -> Element<'_, Message> {
+        let track = &self.queue_tracks[index];
+        let sizes = &SHELL.typography.scale;
+        let metrics = &SHELL.layout.shell;
+        let active = self.queue_index == Some(index);
+        let hovered = self.queue_hovered == Some(index);
+        let dragged = self.queue_drag == Some(index);
+        let drop_target = hovered && self.queue_drag.is_some() && !dragged;
+        let action_size = metrics.icon_size + metrics.compact_gap;
+        let cover = self.view_track_thumb(track, crate::theme_glass::QUEUE_COVER_PX);
+        let cover: Element<'_, Message> = if active {
+            stack![
+                cover,
+                container(icon(IconKind::Play, IconTone::Light, metrics.icon_size))
+                    .center(crate::theme_glass::QUEUE_COVER_PX)
+                    .style(|_| container::Style {
+                        background: Some(Color::from_rgba(0.0, 0.0, 0.0, 0.46).into()),
+                        border: Border {
+                            radius: SHELL.radius.thumb.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    })
+            ]
+            .into()
+        } else {
+            cover
+        };
+        let (remove, grip): (Element<'_, Message>, Element<'_, Message>) = if hovered || dragged {
+            (
+                if active || self.queue_drag.is_some() {
+                    Space::with_width(action_size).into()
+                } else {
+                    button(icon(IconKind::Close, tone, metrics.icon_size))
+                        .width(action_size)
+                        .padding(0)
+                        .style(|theme, status| shell_control_style(theme, status, false))
+                        .on_press(Message::RemoveQueueRow(index))
+                        .into()
+                },
+                mouse_area(
+                    container(icon(IconKind::Grip, tone, metrics.icon_size)).center(action_size),
+                )
+                .interaction(mouse::Interaction::Grab)
+                .on_press(Message::StartQueueDrag(index))
+                .into(),
+            )
+        } else {
+            (
+                Space::with_width(action_size).into(),
+                Space::with_width(action_size).into(),
+            )
+        };
+        let duration = track
+            .duration_secs
+            .map(|secs| format_mm_ss(f64::from(secs)))
+            .unwrap_or_else(|| "—".to_string());
+        let details = column![
+            text_semibold(truncate_label(&track.title, if hovered { 15 } else { 19 }))
+                .size(sizes.caption),
+            text(truncate_label(&format_artists(track), 19))
+                .size(sizes.caption)
+                .style(|theme| iced_text::Style {
+                    color: Some(muted_text_color(theme))
+                }),
+        ]
+        .width(Length::Fill)
+        .clip(true);
+        let content = row![
+            cover,
+            details,
+            text(duration)
+                .size(sizes.caption)
+                .shaping(iced_text::Shaping::Basic),
+            remove,
+            grip
+        ]
+        .spacing(metrics.compact_gap)
+        .height(Length::Fill)
+        .align_y(Alignment::Center);
+        let card = container(content)
+            .width(Length::Fill)
+            .height(SHELL.size.queue_panel.row_height)
+            .padding([0.0, metrics.compact_gap])
+            .style(move |theme| crate::theme_glass::queue_row_style(theme, active, drop_target));
+        mouse_area(card)
+            .on_enter(Message::QueueHover(index, true))
+            .on_exit(Message::QueueHover(index, false))
+            .on_press(Message::QueueRowClicked(index))
+            .on_right_press(Message::OpenQueueTrackContext(index))
             .into()
     }
 
@@ -6182,26 +7739,7 @@ impl YouRustApp {
         let subtle_text = Color::from_rgba(1.0, 1.0, 1.0, 0.66);
         let bold_font = self.ui_font.iced_font(iced::font::Weight::Bold);
 
-        let cover_size = 164.0;
-        let cover_el: Element<'_, Message> = if let Some(ref art) = self.current_large_cover {
-            image(art.handle.clone())
-                .width(cover_size)
-                .height(cover_size)
-                .content_fit(ContentFit::Cover)
-                .into()
-        } else if let Some(ref url) = self.current_thumb_url {
-            if let Some(handle) = self.thumbnails.get(url) {
-                image(handle.clone())
-                    .width(cover_size)
-                    .height(cover_size)
-                    .content_fit(ContentFit::Cover)
-                    .into()
-            } else {
-                now_playing_cover_placeholder(cover_size, 1.0)
-            }
-        } else {
-            now_playing_cover_placeholder(cover_size, 1.0)
-        };
+        let cover_el = self.view_current_cover(164.0, 1.0, true);
 
         let max_dur = if self.duration_secs > 1.0 {
             self.duration_secs
@@ -6471,6 +8009,16 @@ where
     }
 }
 
+fn playback_mode_icon(mode: RepeatMode) -> (IconKind, &'static str) {
+    match mode {
+        RepeatMode::Off => (IconKind::RepeatOff, "Tắt lặp"),
+        RepeatMode::All => (IconKind::Repeat, "Lặp mãi"),
+        RepeatMode::One => (IconKind::Repeat, "Lặp một bài"),
+        RepeatMode::Once => (IconKind::RepeatOnce, "Lặp 1 lần"),
+        RepeatMode::Shuffle => (IconKind::Shuffle, "Đảo bài"),
+    }
+}
+
 fn select_sharp_thumb_candidates(
     thumbs: &[Thumbnail],
     fetch_px: u32,
@@ -6635,7 +8183,9 @@ fn filter_window_and_escape(
         }
         Event::Window(window::Event::Resized(size)) => {
             store_window_size(size);
-            None
+            let min = SHELL.size.window_min();
+            (size.width < min.width || size.height < min.height)
+                .then_some(Message::EnforceWindowMinimum(size))
         }
         Event::Mouse(mouse::Event::CursorMoved { position }) => {
             store_cursor_pos(position);
@@ -6645,7 +8195,50 @@ fn filter_window_and_escape(
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
         }) => Some(Message::EscapePressed),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(ref ch),
+            modifiers,
+            ..
+        }) if modifiers.control() && ch.eq_ignore_ascii_case("k") => {
+            Some(Message::OpenCommandPalette)
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(ref ch),
+            modifiers,
+            ..
+        }) if modifiers.control() && ch.eq_ignore_ascii_case("m") => {
+            Some(Message::ToggleMiniPlayer)
+        }
         _ => None,
+    }
+}
+
+fn resize_native_window(id: window::Id, edge: u32) -> Task<Message> {
+    #[cfg(windows)]
+    {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_SIZE, WM_SYSCOMMAND};
+        window::run_with_handle(id, move |window_handle| {
+            if let RawWindowHandle::Win32(handle) = window_handle.as_raw() {
+                let hwnd = HWND(handle.hwnd.get() as *mut _);
+                // SAFETY: iced runs this closure while the native window handle is valid.
+                let _ = unsafe {
+                    PostMessageW(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        WPARAM((SC_SIZE | edge) as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+            Message::NoOp
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, edge);
+        Task::none()
     }
 }
 
@@ -6698,6 +8291,10 @@ extern "system" {
 }
 
 fn is_windows_reduced_motion() -> bool {
+    // Unit tests exercise motion preferences independently of the desktop settings.
+    if cfg!(test) {
+        return false;
+    }
     #[cfg(windows)]
     {
         const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
@@ -6876,11 +8473,10 @@ fn ease_out_quint(t: f32) -> f32 {
 }
 
 fn ease_out_expo(t: f32) -> f32 {
-    let c = t.clamp(0.0, 1.0);
-    if c >= 1.0 {
+    if t >= 1.0 {
         1.0
     } else {
-        1.0 - 2.0_f32.powf(-10.0 * c)
+        1.0 - 2.0_f32.powf(-10.0 * t.max(0.0))
     }
 }
 
@@ -7030,7 +8626,7 @@ fn now_playing_cover_placeholder<'a>(size: f32, reveal: f32) -> Element<'a, Mess
                 0.07 * reveal,
             ))),
             border: Border {
-                radius: 24.0.into(),
+                radius: SHELL.radius.cover_large.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -7055,7 +8651,7 @@ pub fn format_mm_ss(secs: f64) -> String {
 }
 
 /// Launches the `iced` GUI application window.
-pub fn run_gui(init: UiInitConfig) -> Result<(), iced::Error> {
+pub fn run_gui(init: UiInitConfig, config_path: Option<PathBuf>) -> Result<(), iced::Error> {
     let default_font = init
         .app_config
         .general
@@ -7065,9 +8661,20 @@ pub fn run_gui(init: UiInitConfig) -> Result<(), iced::Error> {
         .default_font(default_font)
         .subscription(YouRustApp::subscription)
         .theme(YouRustApp::theme)
-        .window_size(MAIN_WINDOW_SIZE)
-        .exit_on_close_request(false)
-        .run_with(move || YouRustApp::new(init))
+        .window(window::Settings {
+            size: Size::new(MAIN_WINDOW_SIZE.0, MAIN_WINDOW_SIZE.1),
+            min_size: Some(Size::new(MINI_WINDOW_SIZE.0, MINI_WINDOW_SIZE.1)),
+            decorations: !cfg!(windows),
+            exit_on_close_request: false,
+            ..window::Settings::default()
+        })
+        .run_with(move || {
+            let (mut app, task) = YouRustApp::new(init);
+            if let Some(path) = config_path {
+                app.config_path = path;
+            }
+            (app, task)
+        })
 }
 
 #[cfg(test)]
@@ -7464,6 +9071,7 @@ mod tests {
         app.current_large_cover = Some(LargeCoverArt {
             url: "https://img.example/large.jpg".to_string(),
             handle: image::Handle::from_rgba(1, 1, vec![255, 0, 0, 255]),
+            vinyl_handle: None,
         });
 
         let _ = app.hide_to_tray();
@@ -7925,6 +9533,12 @@ mod tests {
         assert!(!app.now_playing_open);
         assert_eq!(app.section, NavSection::ListenNow);
 
+        let _ = app.update(Message::NavigateHistory(false));
+        assert!(app.now_playing_open);
+        let _ = app.update(Message::NavigateHistory(true));
+        assert!(!app.now_playing_open);
+        assert_eq!(app.section, NavSection::ListenNow);
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -8067,7 +9681,7 @@ mod tests {
         });
 
         let now = Instant::now();
-        assert_eq!(app.right_drawer_width(now), 276.0);
+        assert_eq!(app.right_drawer_width(now), SHELL.layout.queue_panel_width);
         assert!(!app.is_micro_animating());
 
         let _ = app.update(Message::ToggleRightDrawer);
@@ -8076,9 +9690,9 @@ mod tests {
         assert!(app.is_micro_animating());
 
         let mid = app.drawer_anim_start.expect("drawer anim started")
-            + Duration::from_secs_f32(DRAWER_TRANSITION_SECS * 0.5);
+            + Duration::from_millis(SHELL.motion.duration_ms.page / 2);
         let w_mid = app.right_drawer_width(mid);
-        assert!(w_mid > 0.0 && w_mid < 276.0);
+        assert!(w_mid > 0.0 && w_mid < SHELL.layout.queue_panel_width);
 
         let later = mid + Duration::from_secs(1);
         let _ = app.update(Message::AnimationTick(later));
@@ -8092,7 +9706,10 @@ mod tests {
         let later_open = Instant::now() + Duration::from_secs(1);
         let _ = app.update(Message::AnimationTick(later_open));
         assert!(app.drawer_anim_start.is_none());
-        assert_eq!(app.right_drawer_width(later_open), 276.0);
+        assert_eq!(
+            app.right_drawer_width(later_open),
+            SHELL.layout.queue_panel_width
+        );
         assert!(!app.has_active_animation());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -8137,6 +9754,9 @@ mod tests {
 
     #[test]
     fn settings_section_surface_style_and_reduced_motion_behave_cleanly() {
+        let _guard = crate::theme_glass::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             effective_preset_with_motion(LyricEffectPreset::Full, false, true),
             LyricEffectPreset::Off
@@ -8164,32 +9784,143 @@ mod tests {
             exit_after_secs: None,
         });
 
-        assert_eq!(app.surface_style, SurfaceStyle::Flat);
-        assert_eq!(
-            crate::theme_glass::active_surface_style(),
-            SurfaceStyle::Flat
-        );
-
-        let _ = app.update(Message::SetSurfaceStyle(SurfaceStyle::Glass));
         assert_eq!(app.surface_style, SurfaceStyle::Glass);
         assert_eq!(
             crate::theme_glass::active_surface_style(),
             SurfaceStyle::Glass
         );
 
-        let loaded = AppConfig::load_from_path(&tmp_dir.join("data").join("config.toml"))
-            .expect("saved surface_style cfg");
-        assert_eq!(loaded.general.surface_style, SurfaceStyle::Glass);
-
         let _ = app.update(Message::SetSurfaceStyle(SurfaceStyle::Flat));
+        assert_eq!(app.surface_style, SurfaceStyle::Flat);
         assert_eq!(
             crate::theme_glass::active_surface_style(),
             SurfaceStyle::Flat
         );
 
+        let loaded = AppConfig::load_from_path(&tmp_dir.join("data").join("config.toml"))
+            .expect("saved surface_style cfg");
+        assert_eq!(loaded.general.surface_style, SurfaceStyle::Flat);
+
+        let _ = app.update(Message::SetSurfaceStyle(SurfaceStyle::Glass));
+        assert_eq!(
+            crate::theme_glass::active_surface_style(),
+            SurfaceStyle::Glass
+        );
+
         let _ = app.update(Message::SelectSection(NavSection::Settings));
         assert!(!app.now_playing_open);
         assert_eq!(app.section, NavSection::Settings);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn u19_themes_visualizer_artwork_only_and_command_palette_work_cleanly() {
+        let _guard = crate::theme_glass::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("ui-u19-redesign");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let (mut app, _) = YouRustApp::new(UiInitConfig {
+            app_config: AppConfig::default(),
+            cache_dir: tmp_dir.join("cache"),
+            data_dir: tmp_dir.join("data"),
+            yt_dlp_path: None,
+            autoplay_url: None,
+            start_in_now_playing: true,
+            demo_lyrics: false,
+            system_integration: false,
+            start_in_tray: false,
+            start_in_mini: false,
+            exit_after_secs: None,
+        });
+
+        assert_eq!(app.app_theme, AppTheme::AppleMusic);
+        assert_eq!(crate::theme_glass::active_app_theme(), AppTheme::AppleMusic);
+        assert!(app.visualizer_enabled);
+        assert!(!app.artwork_only_mode);
+        assert!(!app.command_palette_open);
+
+        let _ = app.update(Message::SetAppTheme(AppTheme::SpinningRecord));
+        assert_eq!(app.app_theme, AppTheme::SpinningRecord);
+        assert_eq!(
+            crate::theme_glass::active_app_theme(),
+            AppTheme::SpinningRecord
+        );
+        app.playback_state = PlaybackState::Playing;
+        let t0 = Instant::now();
+        let _ = app.update(Message::AnimationTick(t0));
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(80)));
+        assert!(app.vinyl_angle_rad > 0.0);
+
+        let _ = app.update(Message::ToggleVisualizer);
+        assert!(!app.visualizer_enabled);
+        let _ = app.update(Message::ToggleArtworkOnly);
+        assert!(app.artwork_only_mode);
+
+        let _ = app.update(Message::OpenCommandPalette);
+        assert!(app.command_palette_open);
+        let _ = app.update(Message::CommandPaletteInputChanged("Spicy".into()));
+        let matches = app.filtered_command_items();
+        assert!(matches.iter().any(|(label, _, _)| label.contains("Spicy")));
+        let _ = app.update(Message::CommandPaletteSubmit);
+        assert!(!app.command_palette_open);
+        assert_eq!(app.app_theme, AppTheme::Spicy);
+
+        let loaded = AppConfig::load_from_path(&tmp_dir.join("data").join("config.toml"))
+            .expect("saved u19 config");
+        assert_eq!(loaded.general.app_theme, AppTheme::Spicy);
+        assert!(!loaded.general.visualizer_enabled);
+
+        crate::theme_glass::set_active_app_theme(AppTheme::AppleMusic);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn u20_home_default_avatar_opens_settings_account_and_tabs_switch_cleanly() {
+        let _guard = crate::theme_glass::TEST_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = PathBuf::from("target")
+            .join("test-tmp")
+            .join("ui-u20-home-settings");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let (mut app, _) = YouRustApp::new(UiInitConfig {
+            app_config: AppConfig::default(),
+            cache_dir: tmp_dir.join("cache"),
+            data_dir: tmp_dir.join("data"),
+            yt_dlp_path: None,
+            autoplay_url: None,
+            start_in_now_playing: false,
+            demo_lyrics: false,
+            system_integration: false,
+            start_in_tray: false,
+            start_in_mini: false,
+            exit_after_secs: None,
+        });
+
+        assert_eq!(app.section, NavSection::ListenNow);
+        assert_eq!(app.surface_style, SurfaceStyle::Glass);
+        assert_eq!(app.app_theme, AppTheme::AppleMusic);
+        assert_eq!(app.settings_tab, SettingsTab::Account);
+
+        let _ = app.update(Message::ToggleNowPlaying);
+        assert!(app.now_playing_open);
+
+        let _ = app.update(Message::OpenSettingsTab(SettingsTab::Account));
+        assert!(!app.now_playing_open);
+        assert_eq!(app.section, NavSection::Settings);
+        assert_eq!(app.settings_tab, SettingsTab::Account);
+
+        let _ = app.update(Message::SelectSettingsTab(SettingsTab::Lyrics));
+        assert_eq!(app.section, NavSection::Settings);
+        assert_eq!(app.settings_tab, SettingsTab::Lyrics);
+
+        let _ = app.update(Message::SelectHomeMood(None));
+        assert_eq!(app.section, NavSection::ListenNow);
+        assert_eq!(app.selected_home_mood, None);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

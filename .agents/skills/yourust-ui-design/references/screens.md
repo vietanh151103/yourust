@@ -1,5 +1,7 @@
 # Màn hình và thành phần
 
+**Đọc thêm `layout-reference.md`** (bố cục kiểu thẻ nổi lấy từ ảnh tham khảo). Khi có mâu thuẫn giữa file này và layout-reference.md, layout-reference.md thắng ở phần bố cục tổng, sidebar, trang Đang phát và thanh player.
+
 Ngôn ngữ giao diện mặc định: tiếng Việt (đặt chuỗi ở một nơi để dễ đổi). Mọi màn hình phải có đủ trạng thái: **bình thường, đang tải (khung xương), rỗng, lỗi, mất mạng**.
 
 ## Khung chính

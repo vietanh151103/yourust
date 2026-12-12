@@ -1,6 +1,6 @@
 //! Dedicated-thread `libmpv2` playback engine and event/command channel.
 
-use crate::queue::{PlayQueue, QueueItem, RepeatMode};
+use crate::queue::{PlayQueue, QueueEdit, QueueItem, RepeatMode};
 use crate::resolver::{
     needs_stream_resolution, MediaMode, ResolveBackend, ResolveOutcome, ResolvedStream,
     StreamResolver, DEFAULT_PREFETCH_INTERVAL,
@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-const POSITION_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
+const POSITION_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// High-level playback state exposed to the UI and platform integrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,8 +71,14 @@ impl Default for PlayerConfig {
 /// Commands accepted by the playback thread.
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
+    EditQueue(QueueEdit),
     /// Replaces the queue with a single track and starts playing it immediately.
     PlayTrack(QueueItem),
+    /// Replaces the queue with a single track and starts playing it at `start_secs` (if > 0).
+    PlayTrackAt {
+        item: QueueItem,
+        start_secs: Option<f64>,
+    },
     /// Replaces the queue and starts at `start_index`.
     SetQueue {
         items: Vec<QueueItem>,
@@ -115,6 +121,13 @@ pub enum PlayerCommand {
         mode: MediaMode,
         video_url: Option<String>,
     },
+    /// Sets mpv's `af` audio filter chain (pass empty string to clear).
+    SetAudioFilter(String),
+    /// Sets mpv playback speed and `audio-pitch-correction`.
+    SetPlaybackSpeed {
+        speed: f64,
+        pitch_correction: bool,
+    },
     /// Gracefully stops mpv and exits the player thread.
     Shutdown,
 }
@@ -135,7 +148,13 @@ pub enum PlayerEvent {
     QueueChanged {
         len: usize,
         current_index: Option<usize>,
+        shuffled_indices: Option<Vec<usize>>,
     },
+    /// Previous index of the item retained by `QueueEdit::KeepCurrent`.
+    QueueRetained {
+        previous_index: Option<usize>,
+    },
+    RepeatOnceConsumed,
     TrackEnded {
         item: Option<QueueItem>,
         reason: EndReason,
@@ -190,6 +209,10 @@ pub struct PlayerHandle {
 }
 
 impl PlayerHandle {
+    /// Edits the queue in place, retaining the active stream whenever its item survives.
+    pub fn edit_queue(&self, edit: QueueEdit) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::EditQueue(edit))
+    }
     /// Spawns the dedicated `yourust-player` thread and initializes `libmpv2`.
     pub fn spawn(config: PlayerConfig) -> Result<(Self, Receiver<PlayerEvent>), PlayerError> {
         let resolver = StreamResolver::new(
@@ -277,6 +300,14 @@ impl PlayerHandle {
         self.send(PlayerCommand::PlayTrack(item))
     }
 
+    pub fn play_track_at(
+        &self,
+        item: QueueItem,
+        start_secs: Option<f64>,
+    ) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::PlayTrackAt { item, start_secs })
+    }
+
     pub fn set_queue(&self, items: Vec<QueueItem>, start_index: usize) -> Result<(), PlayerError> {
         self.send(PlayerCommand::SetQueue { items, start_index })
     }
@@ -353,6 +384,21 @@ impl PlayerHandle {
         self.send(PlayerCommand::SetMediaModeWithVideo { mode, video_url })
     }
 
+    pub fn set_audio_filter(&self, af: String) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetAudioFilter(af))
+    }
+
+    pub fn set_playback_speed(
+        &self,
+        speed: f64,
+        pitch_correction: bool,
+    ) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetPlaybackSpeed {
+            speed,
+            pitch_correction,
+        })
+    }
+
     /// Signals the player thread to stop `mpv` and waits for it to exit cleanly.
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(PlayerCommand::Shutdown);
@@ -366,6 +412,13 @@ impl Drop for PlayerHandle {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+struct PendingDelayedLoad {
+    generation: u64,
+    ready_at: Instant,
+    resolved: ResolvedStream,
+    mode: MediaMode,
 }
 
 struct PlayerWorker {
@@ -386,9 +439,11 @@ struct PlayerWorker {
     load_started_at: Option<Instant>,
     current_loaded_via_cache: bool,
     current_retried_direct: bool,
+    current_retried_ytdl: bool,
     media_mode: MediaMode,
     pending_start_secs: Option<f64>,
     preserve_pause_on_load: bool,
+    pending_delayed_load: Option<PendingDelayedLoad>,
 }
 
 impl PlayerWorker {
@@ -399,11 +454,16 @@ impl PlayerWorker {
     ) -> Result<Self, PlayerError> {
         let raw_opts = build_ytdl_raw_options(&config.js_runtime, config.cookie_file.as_deref())?;
         let initial_volume = config.initial_volume.min(100);
-        let script_opts = config
-            .yt_dlp_path
+        let yt_dlp_exe = config.yt_dlp_path.clone().or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
+                .filter(|p| p.exists())
+        });
+        let script_opts = yt_dlp_exe
             .as_deref()
             .and_then(|p| p.to_str())
-            .map(|s| format!("ytdl_hook-ytdl_path={s}"));
+            .map(|s| format!("ytdl_hook-ytdl_path={}", s.replace('\\', "/")));
 
         let mpv = Mpv::with_initializer(|init| {
             init.set_option("load-scripts", "yes")?;
@@ -431,8 +491,7 @@ impl PlayerWorker {
             init.set_option("cache-pause-initial", "no")?;
             init.set_option("demuxer-max-bytes", "16MiB")?;
             init.set_option("demuxer-max-back-bytes", "4MiB")?;
-            init.set_option("demuxer-lavf-probesize", "65536")?;
-            init.set_option("demuxer-lavf-analyzeduration", "0.5")?;
+            init.set_option("audio-buffer", "0.2")?;
             init.set_option("network-timeout", "15")?;
             init.set_option(
                 "demuxer-lavf-o",
@@ -476,9 +535,11 @@ impl PlayerWorker {
             load_started_at: None,
             current_loaded_via_cache: false,
             current_retried_direct: false,
+            current_retried_ytdl: false,
             media_mode: MediaMode::Audio,
             pending_start_secs: None,
             preserve_pause_on_load: false,
+            pending_delayed_load: None,
         })
     }
 
@@ -497,6 +558,7 @@ impl PlayerWorker {
         self.emit(PlayerEvent::QueueChanged {
             len: self.queue.len(),
             current_index: self.queue.current_index(),
+            shuffled_indices: self.queue.shuffled_indices().map(<[usize]>::to_vec),
         });
     }
 
@@ -541,10 +603,9 @@ impl PlayerWorker {
         if let Err(err) = self.mpv.set_property("ytdl", "no") {
             warn!("failed to disable ytdl for direct stream: {err}");
         }
-        if let Some(ref ua) = resolved.user_agent {
-            if let Err(err) = self.mpv.set_property("user-agent", ua.as_str()) {
-                warn!("failed to set mpv user-agent: {err}");
-            }
+        let ua = resolved.user_agent.as_deref().unwrap_or("");
+        if let Err(err) = self.mpv.set_property("user-agent", ua) {
+            warn!("failed to set mpv user-agent: {err}");
         }
         if let Err(err) = self
             .mpv
@@ -557,35 +618,66 @@ impl PlayerWorker {
         true
     }
 
-    fn schedule_queue_prefetch(&self) {
-        let Some(cur_idx) = self.queue.current_index() else {
-            return;
+    fn load_or_schedule_resolved_stream(&mut self, resolved: ResolvedStream, mode: MediaMode) {
+        let now = Instant::now();
+        if let Some(ready_at) = resolved.ready_at {
+            if ready_at > now {
+                let wait_ms = ready_at.saturating_duration_since(now).as_millis();
+                info!(
+                    "stream requires activation delay ({wait_ms} ms remaining); waiting before loading into mpv"
+                );
+                self.pending_delayed_load = Some(PendingDelayedLoad {
+                    generation: self.load_generation,
+                    ready_at,
+                    resolved,
+                    mode,
+                });
+                if !self.paused {
+                    self.set_state(PlaybackState::Buffering);
+                }
+                self.schedule_queue_prefetch();
+                return;
+            }
+        }
+        self.pending_delayed_load = None;
+        if self.load_resolved_stream(&resolved, mode) {
+            self.current_loaded_via_cache = true;
+            self.set_state(PlaybackState::Buffering);
+            self.schedule_queue_prefetch();
+        }
+    }
+
+    fn maybe_dispatch_delayed_load(&mut self) {
+        let ready = match self.pending_delayed_load.as_ref() {
+            Some(pending) if pending.generation != self.load_generation => {
+                self.pending_delayed_load = None;
+                return;
+            }
+            Some(pending) => Instant::now() >= pending.ready_at,
+            None => return,
         };
-        let repeat = self.queue.repeat_mode();
-        if repeat == RepeatMode::One {
+        if !ready {
             return;
         }
-        let items = self.queue.items();
-        if items.len() <= 1 {
+        if let Some(pending) = self.pending_delayed_load.take() {
+            if self.load_resolved_stream(&pending.resolved, pending.mode) {
+                self.current_loaded_via_cache = true;
+                self.set_state(PlaybackState::Buffering);
+            }
+        }
+    }
+
+    fn schedule_queue_prefetch(&self) {
+        if self.queue.repeat_mode() == RepeatMode::One || self.queue.len() <= 1 {
             return;
         }
 
         let mut urls = Vec::with_capacity(2);
         for offset in 1..=2usize {
-            let next_idx = if cur_idx + offset < items.len() {
-                Some(cur_idx + offset)
-            } else if repeat == RepeatMode::All {
-                let wrapped = (cur_idx + offset) % items.len();
-                (wrapped != cur_idx).then_some(wrapped)
-            } else {
-                None
-            };
-            if let Some(idx) = next_idx {
-                if let Some(item) = items.get(idx) {
-                    let target_url = item.active_url(self.media_mode).to_string();
-                    if needs_stream_resolution(&target_url) && !urls.contains(&target_url) {
-                        urls.push(target_url);
-                    }
+            if let Some(item) = self.queue.upcoming(offset) {
+                let target_url = item.active_url(self.media_mode).to_string();
+                if needs_stream_resolution(&target_url) && !urls.contains(&target_url) {
+                    urls.push(target_url);
                 }
             }
         }
@@ -607,8 +699,10 @@ impl PlayerWorker {
 
         self.load_generation = self.load_generation.saturating_add(1);
         self.load_started_at = Some(Instant::now());
+        self.pending_delayed_load = None;
         self.current_loaded_via_cache = false;
         self.current_retried_direct = false;
+        self.current_retried_ytdl = false;
         self.paused = preserve_paused;
         self.preserve_pause_on_load = preserve_paused;
         self.pending_start_secs = resume_pos.filter(|p| p.is_finite() && *p > 0.0);
@@ -618,6 +712,7 @@ impl PlayerWorker {
         let mode = self.media_mode;
         let active_url = item.active_url(mode).to_string();
         if !needs_stream_resolution(&active_url) {
+            let _ = self.mpv.set_property("user-agent", "");
             self.apply_resume_and_video_options(mode, None);
             let ytdl_fmt = match mode {
                 MediaMode::Audio => "bestaudio",
@@ -650,11 +745,7 @@ impl PlayerWorker {
                 elapsed_ms: 0,
                 from_cache: true,
             });
-            if self.load_resolved_stream(&resolved, mode) {
-                self.current_loaded_via_cache = true;
-                self.set_state(PlaybackState::Buffering);
-                self.schedule_queue_prefetch();
-            }
+            self.load_or_schedule_resolved_stream(resolved, mode);
             return;
         }
 
@@ -738,17 +829,16 @@ impl PlayerWorker {
                     elapsed_ms: outcome.elapsed_ms,
                     from_cache: false,
                 });
-                if self.load_resolved_stream(&resolved, outcome.mode) {
-                    self.current_loaded_via_cache = true;
-                    self.set_state(PlaybackState::Buffering);
-                    self.schedule_queue_prefetch();
-                }
+                self.load_or_schedule_resolved_stream(resolved, outcome.mode);
             }
             Err(err) => {
                 warn!("async stream resolve failed ({err}); falling back to mpv ytdl_hook");
+                let _ = self.mpv.set_property("user-agent", "");
                 self.apply_resume_and_video_options(outcome.mode, None);
                 let ytdl_fmt = match outcome.mode {
-                    MediaMode::Audio => "bestaudio",
+                    MediaMode::Audio => {
+                        "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/best[ext=mp4]/bestaudio/best"
+                    }
                     MediaMode::Video => "bestvideo[height<=1080]+bestaudio/best",
                 };
                 let _ = self.mpv.set_property("ytdl-format", ytdl_fmt);
@@ -778,6 +868,7 @@ impl PlayerWorker {
         let active_url = item.active_url(self.media_mode).to_string();
         warn!("direct stream failed before playback started; re-resolving once with HLS");
         self.resolver.invalidate(&active_url, self.media_mode);
+        self.pending_delayed_load = None;
         self.current_retried_direct = true;
         self.current_loaded_via_cache = false;
         self.load_generation = self.load_generation.saturating_add(1);
@@ -792,9 +883,45 @@ impl PlayerWorker {
         true
     }
 
+    fn fallback_load_via_ytdl(&mut self, item: QueueItem) -> bool {
+        if self.track_started_emitted || self.current_retried_ytdl {
+            return false;
+        }
+        let mode = self.media_mode;
+        let active_url = item.active_url(mode).to_string();
+        if !needs_stream_resolution(&active_url) {
+            return false;
+        }
+        warn!("direct & HLS stream load failed before start; falling back to mpv ytdl_hook");
+        self.resolver.invalidate(&active_url, mode);
+        self.pending_delayed_load = None;
+        self.current_retried_ytdl = true;
+        self.current_loaded_via_cache = false;
+        self.load_generation = self.load_generation.saturating_add(1);
+        let _ = self.mpv.set_property("user-agent", "");
+        self.apply_resume_and_video_options(mode, None);
+        let ytdl_fmt = match mode {
+            MediaMode::Audio => {
+                "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/best[ext=mp4]/bestaudio/best"
+            }
+            MediaMode::Video => "bestvideo[height<=1080]+bestaudio/best",
+        };
+        let _ = self.mpv.set_property("ytdl-format", ytdl_fmt);
+        let _ = self.mpv.set_property("ytdl", "yes");
+        if let Err(mpv_err) = self
+            .mpv
+            .command("loadfile", &[active_url.as_str(), "replace"])
+        {
+            warn!("ytdl fallback loadfile failed: {mpv_err}");
+            return false;
+        }
+        self.set_state(PlaybackState::Buffering);
+        true
+    }
+
     fn handle_mpv_wait_error(&mut self, err_msg: String) {
         if let Some(item) = self.queue.current().cloned() {
-            if self.retry_direct_load_with_hls(item) {
+            if self.retry_direct_load_with_hls(item.clone()) || self.fallback_load_via_ytdl(item) {
                 return;
             }
         }
@@ -812,8 +939,10 @@ impl PlayerWorker {
     fn stop_playback(&mut self) {
         self.load_generation = self.load_generation.saturating_add(1);
         self.load_started_at = None;
+        self.pending_delayed_load = None;
         self.current_loaded_via_cache = false;
         self.current_retried_direct = false;
+        self.current_retried_ytdl = false;
         self.pending_start_secs = None;
         self.preserve_pause_on_load = false;
         self.paused = false;
@@ -838,11 +967,16 @@ impl PlayerWorker {
             return;
         }
         self.paused = paused;
+        if self.pending_delayed_load.is_some() {
+            self.preserve_pause_on_load = paused;
+        }
         if paused {
             self.set_state(PlaybackState::Paused);
         } else if self.track_started_emitted {
             self.set_state(PlaybackState::Playing);
             self.force_pos_emit = true;
+        } else if self.pending_delayed_load.is_some() {
+            self.set_state(PlaybackState::Buffering);
         }
     }
 
@@ -889,10 +1023,33 @@ impl PlayerWorker {
     /// Returns `true` when the worker should shut down.
     fn handle_command(&mut self, cmd: PlayerCommand) -> bool {
         match cmd {
+            PlayerCommand::EditQueue(edit) => {
+                let previous_index = self.queue.current_index();
+                if let Some(replacing) = self.queue.edit(edit) {
+                    if edit == QueueEdit::KeepCurrent {
+                        self.emit(PlayerEvent::QueueRetained { previous_index });
+                    }
+                    self.emit_queue_changed();
+                    if replacing {
+                        if self.queue.current().is_some() {
+                            self.load_current_track();
+                        } else {
+                            self.stop_playback();
+                        }
+                    } else {
+                        self.schedule_queue_prefetch();
+                    }
+                }
+            }
             PlayerCommand::PlayTrack(item) => {
                 self.queue.set_queue(vec![item], 0);
                 self.emit_queue_changed();
                 self.load_current_track();
+            }
+            PlayerCommand::PlayTrackAt { item, start_secs } => {
+                self.queue.set_queue(vec![item], 0);
+                self.emit_queue_changed();
+                self.load_current_track_with_resume(start_secs, false);
             }
             PlayerCommand::SetQueue { items, start_index } => {
                 self.queue.set_queue(items, start_index);
@@ -964,7 +1121,12 @@ impl PlayerWorker {
                 }
             }
             PlayerCommand::SetRepeat(mode) => {
+                let was_shuffled = self.queue.repeat_mode() == RepeatMode::Shuffle;
                 self.queue.set_repeat_mode(mode);
+                if was_shuffled || mode == RepeatMode::Shuffle {
+                    self.emit_queue_changed();
+                    self.schedule_queue_prefetch();
+                }
             }
             PlayerCommand::SetCookieFile(path) => {
                 self.resolver.set_cookie_file(path.clone());
@@ -991,6 +1153,24 @@ impl PlayerWorker {
             }
             PlayerCommand::SetMediaModeWithVideo { mode, video_url } => {
                 self.set_media_mode_with_video(mode, video_url);
+            }
+            PlayerCommand::SetAudioFilter(af) => {
+                if let Err(err) = self.mpv.set_property("af", af.as_str()) {
+                    warn!("set audio filter failed: {err}");
+                }
+            }
+            PlayerCommand::SetPlaybackSpeed {
+                speed,
+                pitch_correction,
+            } => {
+                let clamped = speed.clamp(0.25, 4.0);
+                if let Err(err) = self.mpv.set_property("speed", clamped) {
+                    warn!("set playback speed failed: {err}");
+                }
+                let val = if pitch_correction { "yes" } else { "no" };
+                if let Err(err) = self.mpv.set_property("audio-pitch-correction", val) {
+                    warn!("set audio-pitch-correction failed: {err}");
+                }
             }
             PlayerCommand::Shutdown => return true,
         }
@@ -1032,7 +1212,9 @@ impl PlayerWorker {
                 let finished_item = self.queue.current().cloned();
                 if reason == mpv_end_file_reason::Error {
                     if let Some(item) = finished_item.clone() {
-                        if self.retry_direct_load_with_hls(item) {
+                        if self.retry_direct_load_with_hls(item.clone())
+                            || self.fallback_load_via_ytdl(item)
+                        {
                             return false;
                         }
                     }
@@ -1043,7 +1225,11 @@ impl PlayerWorker {
                         item: finished_item,
                         reason: EndReason::Eof,
                     });
+                    let repeat_once = self.queue.repeat_mode() == RepeatMode::Once;
                     if self.queue.advance_on_eof().is_some() {
+                        if repeat_once {
+                            self.emit(PlayerEvent::RepeatOnceConsumed);
+                        }
                         self.emit_queue_changed();
                         self.load_current_track();
                     } else {
@@ -1072,8 +1258,11 @@ impl PlayerWorker {
     }
 
     fn wait_timeout_secs(&self) -> f64 {
+        if self.pending_delayed_load.is_some() {
+            return 0.015;
+        }
         match self.state {
-            PlaybackState::Buffering => 0.03,
+            PlaybackState::Buffering => 0.015,
             PlaybackState::Playing => 0.08,
             PlaybackState::Paused | PlaybackState::Stopped => 0.2,
         }
@@ -1138,6 +1327,8 @@ fn run_player_thread(
         while let Ok(outcome) = worker.resolve_rx.try_recv() {
             worker.handle_resolve_outcome(outcome);
         }
+
+        worker.maybe_dispatch_delayed_load();
 
         let timeout = worker.wait_timeout_secs();
         let first = worker

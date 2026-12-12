@@ -4,9 +4,12 @@ use crate::auth::AuthCookies;
 use crate::cache::DiskCache;
 use crate::http::HttpTransport;
 use crate::model::{
-    AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistId, ArtistRef, ArtistSummary,
-    HomeFeed, HomeSection, LikeStatus, PlaylistDetail, PlaylistId, PlaylistSummary, SearchResults,
-    Thumbnail, TrackCounterpart, TrackDetail, TrackId, TrackSummary,
+    AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistDetailExtras,
+    ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage, ArtistSummary, FeedChip,
+    HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage, PlaylistDetail, PlaylistId,
+    PlaylistSummary, SearchPage, SearchResults, SearchScope, SearchSuggestionTerm,
+    SearchSuggestions, Thumbnail, TrackCounterpart, TrackDetail, TrackId, TrackRating,
+    TrackSummary,
 };
 use crate::rate_limit::RateLimiter;
 use crate::{MusicSource, SourceError};
@@ -14,16 +17,33 @@ use log::{debug, warn};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
 
 const SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
+const SUGGEST_URL: &str =
+    "https://music.youtube.com/youtubei/v1/music/get_search_suggestions?prettyPrint=false";
 const PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
 const BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 const NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
+const ACCOUNT_MENU_URL: &str =
+    "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false";
+const FEEDBACK_URL: &str = "https://music.youtube.com/youtubei/v1/feedback?prettyPrint=false";
 const LIKE_URL: &str = "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false";
+const DISLIKE_URL: &str = "https://music.youtube.com/youtubei/v1/like/dislike?prettyPrint=false";
 const REMOVELIKE_URL: &str =
     "https://music.youtube.com/youtubei/v1/like/removelike?prettyPrint=false";
+const SUBSCRIBE_URL: &str =
+    "https://music.youtube.com/youtubei/v1/subscription/subscribe?prettyPrint=false";
+const UNSUBSCRIBE_URL: &str =
+    "https://music.youtube.com/youtubei/v1/subscription/unsubscribe?prettyPrint=false";
+const CREATE_PLAYLIST_URL: &str =
+    "https://music.youtube.com/youtubei/v1/playlist/create?prettyPrint=false";
+const EDIT_PLAYLIST_URL: &str =
+    "https://music.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false";
+const DELETE_PLAYLIST_URL: &str =
+    "https://music.youtube.com/youtubei/v1/playlist/delete?prettyPrint=false";
 
 const ORIGIN: &str = "https://music.youtube.com";
 const CLIENT_NAME: &str = "WEB_REMIX";
@@ -31,9 +51,11 @@ const CLIENT_VERSION: &str = "1.20261201.01.00";
 const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const SUGGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const HOME_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const EXPLORE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const ACCOUNT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const HISTORY_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const RADIO_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -41,6 +63,8 @@ const COVER_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const COUNTERPART_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const VIDEO_SEARCH_PARAMS: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
 const SONGS_SEARCH_PARAMS: &str = "EgWKAQIIAWoKEAkQChAFEAMQBA==";
+const LIBRARY_SEARCH_PARAMS: &str = "agIYAw==";
+const UPLOADS_SEARCH_PARAMS: &str = "agIYBA==";
 
 /// YouTube Music client backed by a pluggable [`HttpTransport`], disk cache, and rate limiter.
 pub struct YtmClient<T: HttpTransport> {
@@ -50,6 +74,8 @@ pub struct YtmClient<T: HttpTransport> {
     cover_limiter: RateLimiter,
     search_enrich_limiter: RateLimiter,
     auth: RwLock<Option<AuthCookies>>,
+    auth_epoch: AtomicU64,
+    locale: RwLock<(String, String)>,
 }
 
 #[cfg(windows)]
@@ -78,7 +104,36 @@ impl<T: HttpTransport> YtmClient<T> {
             cover_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(40))),
             search_enrich_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(350))),
             auth: RwLock::new(None),
+            auth_epoch: AtomicU64::new(0),
+            locale: RwLock::new(("en".to_string(), "US".to_string())),
         }
+    }
+
+    /// Updates the InnerTube content language (`hl`) and country (`gl`) for subsequent requests.
+    pub fn set_locale(&self, hl: &str, gl: &str) {
+        let clean_hl = hl.trim();
+        let clean_gl = gl.trim();
+        let next = (
+            if clean_hl.is_empty() { "en" } else { clean_hl }.to_string(),
+            if clean_gl.is_empty() { "US" } else { clean_gl }.to_string(),
+        );
+        let mut guard = match self.locale.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard != next {
+            *guard = next;
+            self.bump_cache_epoch();
+        }
+    }
+
+    /// Returns the currently configured InnerTube `(hl, gl)` locale pair.
+    pub fn locale(&self) -> (String, String) {
+        let guard = match self.locale.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
     }
 
     /// Updates or clears the authenticated session cookies used on InnerTube requests.
@@ -88,6 +143,11 @@ impl<T: HttpTransport> YtmClient<T> {
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = auth;
+        self.bump_cache_epoch();
+    }
+
+    fn bump_cache_epoch(&self) {
+        self.auth_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns true if authenticated cookies are currently configured.
@@ -128,13 +188,14 @@ impl<T: HttpTransport> YtmClient<T> {
         }
     }
 
-    fn innertube_context() -> Value {
+    fn innertube_context(&self) -> Value {
+        let (hl, gl) = self.locale();
         json!({
             "client": {
                 "clientName": CLIENT_NAME,
                 "clientVersion": CLIENT_VERSION,
-                "hl": "en",
-                "gl": "US"
+                "hl": hl,
+                "gl": gl
             }
         })
     }
@@ -151,12 +212,15 @@ impl<T: HttpTransport> YtmClient<T> {
     ) -> Result<Value, SourceError> {
         limiter.acquire();
 
+        let (hl, gl) = self.locale();
+        let accept_lang = format!("{hl}-{gl},{hl};q=0.9");
         let mut header_owned: Vec<(&str, String)> = vec![
             ("Origin", ORIGIN.to_string()),
             ("Referer", format!("{ORIGIN}/")),
             ("X-Origin", ORIGIN.to_string()),
             ("X-YouTube-Client-Name", "67".to_string()),
             ("X-YouTube-Client-Version", CLIENT_VERSION.to_string()),
+            ("Accept-Language", accept_lang),
         ];
 
         if let Some(auth) = self.auth_snapshot() {
@@ -181,19 +245,28 @@ impl<T: HttpTransport> YtmClient<T> {
         &self,
         namespace: &str,
         browse_id: &str,
+        params: Option<&str>,
         ttl: Duration,
     ) -> Result<HomeFeed, SourceError> {
-        let cache_key = format!("{}:{browse_id}", self.auth_scope());
+        let (hl, gl) = self.locale();
+        let params_clean = params.map(str::trim).filter(|p| !p.is_empty());
+        let cache_key = match params_clean {
+            Some(p) => format!("v4:{}:{hl}:{gl}:{browse_id}:{p}", self.auth_scope()),
+            None => format!("v4:{}:{hl}:{gl}:{browse_id}", self.auth_scope()),
+        };
         if let Some(mut cached) = self.cache.get_json::<HomeFeed>(namespace, &cache_key) {
             cached.from_cache = true;
             debug!("{namespace} cache hit");
             return Ok(cached);
         }
 
-        let payload = json!({
-            "context": Self::innertube_context(),
+        let mut payload = json!({
+            "context": self.innertube_context(),
             "browseId": browse_id,
         });
+        if let (Some(p), Some(obj)) = (params_clean, payload.as_object_mut()) {
+            obj.insert("params".to_string(), Value::String(p.to_string()));
+        }
         let root = self.post_innertube(BROWSE_URL, &payload)?;
         let mut feed = parse_home_feed(&root);
         feed.from_cache = false;
@@ -212,7 +285,12 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                 "search query cannot be empty".to_string(),
             ));
         }
-        let cache_key = format!("v2:{}:{}", self.auth_scope(), trimmed.to_ascii_lowercase());
+        let (hl, gl) = self.locale();
+        let cache_key = format!(
+            "v5:{}:{hl}:{gl}:{}",
+            self.auth_scope(),
+            trimmed.to_ascii_lowercase()
+        );
         if let Some(mut cached) = self.cache.get_json::<SearchResults>("search", &cache_key) {
             cached.from_cache = true;
             debug!("search cache hit for `{trimmed}`");
@@ -220,7 +298,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "query": trimmed,
         });
         let root = self.post_innertube(SEARCH_URL, &payload)?;
@@ -228,7 +306,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
 
         if results.tracks.is_empty() || results.tracks.iter().any(|t| t.duration_secs.is_none()) {
             let songs_payload = json!({
-                "context": Self::innertube_context(),
+                "context": self.innertube_context(),
                 "query": trimmed,
                 "params": SONGS_SEARCH_PARAMS,
             });
@@ -242,12 +320,61 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                     if !songs_results.tracks.is_empty() {
                         results.tracks = merge_search_tracks(results.tracks, songs_results.tracks);
                     }
+                    if results.tracks_continuation.is_none()
+                        || results
+                            .tracks_continuation
+                            .as_deref()
+                            .is_some_and(|t| t.starts_with("params:"))
+                    {
+                        if let Some(next_tok) = songs_results.tracks_continuation {
+                            results.tracks_continuation = Some(next_tok);
+                        }
+                    }
                 }
                 Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
                     return Err(err);
                 }
                 Err(err) => {
                     debug!("songs-filtered search enrichment skipped: {err}");
+                }
+            }
+        }
+
+        if results.videos.is_empty() {
+            let videos_payload = json!({
+                "context": self.innertube_context(),
+                "query": trimmed,
+                "params": VIDEO_SEARCH_PARAMS,
+            });
+            match self.post_innertube_with_limiter(
+                SEARCH_URL,
+                &videos_payload,
+                &self.search_enrich_limiter,
+            ) {
+                Ok(videos_root) => {
+                    let videos_results = parse_search_results(&videos_root);
+                    let mut seen_ids: HashSet<String> =
+                        results.videos.iter().map(|t| t.id.0.clone()).collect();
+                    for cand in videos_results
+                        .videos
+                        .into_iter()
+                        .chain(videos_results.tracks)
+                    {
+                        if seen_ids.insert(cand.id.0.clone()) {
+                            results.videos.push(cand);
+                        }
+                    }
+                    if results.videos_continuation.is_none() {
+                        results.videos_continuation = videos_results
+                            .videos_continuation
+                            .or(videos_results.tracks_continuation);
+                    }
+                }
+                Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    debug!("videos-filtered search enrichment skipped: {err}");
                 }
             }
         }
@@ -262,58 +389,772 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         Ok(results)
     }
 
+    fn search_scoped(&self, query: &str, scope: SearchScope) -> Result<SearchResults, SourceError> {
+        let params = match scope {
+            SearchScope::Everywhere => return self.search(query),
+            SearchScope::Library => LIBRARY_SEARCH_PARAMS,
+            SearchScope::Uploads => UPLOADS_SEARCH_PARAMS,
+        };
+        self.require_auth()?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "search query cannot be empty".to_string(),
+            ));
+        }
+        let scope_tag = match scope {
+            SearchScope::Everywhere => "all",
+            SearchScope::Library => "lib",
+            SearchScope::Uploads => "up",
+        };
+        let (hl, gl) = self.locale();
+        let cache_key = format!(
+            "v4:{}:{hl}:{gl}:{scope_tag}:{}:{}",
+            self.auth_scope(),
+            self.auth_epoch.load(Ordering::Relaxed),
+            trimmed.to_ascii_lowercase()
+        );
+        if let Some(mut cached) = self.cache.get_json::<SearchResults>("search", &cache_key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+
+        let payload = json!({
+            "context": self.innertube_context(),
+            "query": trimmed,
+            "params": params,
+        });
+        let root = self.post_innertube(SEARCH_URL, &payload)?;
+        let mut results = parse_search_results(&root);
+        results.from_cache = false;
+        if let Err(err) = self
+            .cache
+            .put_json("search", &cache_key, SEARCH_CACHE_TTL, &results)
+        {
+            warn!("failed to cache scoped search results: {err}");
+        }
+        Ok(results)
+    }
+
+    fn get_search_continuation(&self, query: &str, token: &str) -> Result<SearchPage, SourceError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "search continuation token cannot be empty".to_string(),
+            ));
+        }
+        let payload = if let Some(params) = trimmed.strip_prefix("params:") {
+            let clean_query = query.trim();
+            if clean_query.is_empty() {
+                return Err(SourceError::InvalidInput(
+                    "search query cannot be empty".to_string(),
+                ));
+            }
+            json!({
+                "context": self.innertube_context(),
+                "query": clean_query,
+                "params": params,
+            })
+        } else {
+            json!({
+                "context": self.innertube_context(),
+                "continuation": trimmed,
+            })
+        };
+        let root = self.post_innertube(SEARCH_URL, &payload)?;
+        Ok(parse_search_page(&root))
+    }
+
+    fn get_search_suggestions(&self, query: &str) -> Result<SearchSuggestions, SourceError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() && !self.is_authenticated() {
+            return Ok(SearchSuggestions::default());
+        }
+        let (hl, gl) = self.locale();
+        let cache_key = if trimmed.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "v2:{}:{hl}:{gl}:{}",
+                self.auth_scope(),
+                trimmed.to_ascii_lowercase()
+            ))
+        };
+        if let Some(ref key) = cache_key {
+            if let Some(cached) = self.cache.get_json::<SearchSuggestions>("suggest", key) {
+                return Ok(cached);
+            }
+        }
+
+        let payload = json!({
+            "context": self.innertube_context(),
+            "input": query,
+        });
+        let root =
+            self.post_innertube_with_limiter(SUGGEST_URL, &payload, &self.search_enrich_limiter)?;
+        let parsed = parse_search_suggestions(&root);
+        if let Some(ref key) = cache_key {
+            if let Err(err) = self
+                .cache
+                .put_json("suggest", key, SUGGEST_CACHE_TTL, &parsed)
+            {
+                warn!("failed to cache search suggestions: {err}");
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn forget_search_suggestion(&self, token: &str) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "feedback token cannot be empty".to_string(),
+            ));
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "feedbackTokens": [trimmed],
+        });
+        let _ = self.post_innertube(FEEDBACK_URL, &payload)?;
+        Ok(())
+    }
+
     fn get_home(&self) -> Result<HomeFeed, SourceError> {
-        self.fetch_browse_feed("home", "FEmusic_home", HOME_CACHE_TTL)
+        self.get_home_page(None)
+    }
+
+    fn get_home_page(&self, params: Option<&str>) -> Result<HomeFeed, SourceError> {
+        self.fetch_browse_feed("home", "FEmusic_home", params, HOME_CACHE_TTL)
+    }
+
+    fn get_home_continuation(&self, token: &str) -> Result<HomeFeed, SourceError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "home continuation token cannot be empty".to_string(),
+            ));
+        }
+        let (hl, gl) = self.locale();
+        let cache_key = format!("cont:{}:{hl}:{gl}:{}", self.auth_scope(), trimmed);
+        if let Some(mut cached) = self.cache.get_json::<HomeFeed>("home", &cache_key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "continuation": trimmed,
+        });
+        let encoded_tok = percent_encode_query_component(trimmed);
+        let cont_url =
+            format!("{BROWSE_URL}&ctoken={encoded_tok}&continuation={encoded_tok}&type=next");
+        let root = self.post_innertube(&cont_url, &payload)?;
+        let mut feed = parse_home_feed(&root);
+        feed.from_cache = false;
+        if let Err(err) = self
+            .cache
+            .put_json("home", &cache_key, HOME_CACHE_TTL, &feed)
+        {
+            warn!("failed to cache home continuation: {err}");
+        }
+        Ok(feed)
     }
 
     fn get_explore(&self) -> Result<HomeFeed, SourceError> {
-        self.fetch_browse_feed("explore", "FEmusic_explore", EXPLORE_CACHE_TTL)
+        self.fetch_browse_feed("explore", "FEmusic_explore", None, EXPLORE_CACHE_TTL)
+    }
+
+    fn get_mood_categories(&self) -> Result<Vec<MoodGroup>, SourceError> {
+        let (hl, gl) = self.locale();
+        let cache_key = format!("categories:{}:{hl}:{gl}", self.auth_scope());
+        if let Some(cached) = self.cache.get_json::<Vec<MoodGroup>>("moods", &cache_key) {
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": "FEmusic_moods_and_genres",
+        });
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let groups = parse_mood_groups(&root);
+        if let Err(err) = self
+            .cache
+            .put_json("moods", &cache_key, EXPLORE_CACHE_TTL, &groups)
+        {
+            warn!("failed to cache mood categories: {err}");
+        }
+        Ok(groups)
+    }
+
+    fn get_mood_playlists(&self, params: &str) -> Result<MoodPage, SourceError> {
+        let trimmed = params.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "mood params cannot be empty".to_string(),
+            ));
+        }
+        let (hl, gl) = self.locale();
+        let cache_key = format!("page:{}:{hl}:{gl}:{}", self.auth_scope(), trimmed);
+        if let Some(cached) = self.cache.get_json::<MoodPage>("moods", &cache_key) {
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": "FEmusic_moods_and_genres_category",
+            "params": trimmed,
+        });
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let title = find_header_renderer(&root)
+            .map(|h| collect_runs_text(h.get("title")))
+            .unwrap_or_default();
+        let feed = parse_home_feed(&root);
+        let page = MoodPage {
+            params: trimmed.to_string(),
+            title,
+            sections: feed.sections,
+        };
+        if let Err(err) = self
+            .cache
+            .put_json("moods", &cache_key, EXPLORE_CACHE_TTL, &page)
+        {
+            warn!("failed to cache mood playlists: {err}");
+        }
+        Ok(page)
+    }
+
+    fn get_related(&self, id: &TrackId) -> Result<Vec<HomeSection>, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        let cache_key = format!("{}:{trimmed}", self.auth_scope());
+        if let Some(cached) = self
+            .cache
+            .get_json::<Vec<HomeSection>>("related", &cache_key)
+        {
+            return Ok(cached);
+        }
+        let next_payload = json!({
+            "context": self.innertube_context(),
+            "videoId": trimmed,
+            "isAudioOnly": true,
+        });
+        let next_root = self.post_innertube(NEXT_URL, &next_payload)?;
+        let Some(browse_id) = find_related_browse_id(&next_root) else {
+            let _ = self.cache.put_json(
+                "related",
+                &cache_key,
+                RADIO_CACHE_TTL,
+                &Vec::<HomeSection>::new(),
+            );
+            return Ok(Vec::new());
+        };
+        let browse_payload = json!({
+            "context": self.innertube_context(),
+            "browseId": browse_id,
+        });
+        let browse_root = self.post_innertube(BROWSE_URL, &browse_payload)?;
+        let sections = parse_home_feed(&browse_root).sections;
+        if let Err(err) = self
+            .cache
+            .put_json("related", &cache_key, RADIO_CACHE_TTL, &sections)
+        {
+            warn!("failed to cache related sections: {err}");
+        }
+        Ok(sections)
+    }
+
+    fn get_account_info(&self) -> Result<Option<AccountInfo>, SourceError> {
+        if !self.is_authenticated() {
+            return Ok(None);
+        }
+        let cache_key = format!("me:{}", self.auth_epoch.load(Ordering::Relaxed));
+        if let Some(cached) = self.cache.get_json::<AccountInfo>("account", &cache_key) {
+            return Ok(Some(cached));
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "deviceTheme": "DEVICE_THEME_SUPPORTED",
+            "userInterfaceTheme": "USER_INTERFACE_THEME_DARK",
+        });
+        let root = self.post_innertube(ACCOUNT_MENU_URL, &payload)?;
+        let info = parse_account_info(&root);
+        if let Some(ref acc) = info {
+            if let Err(err) = self
+                .cache
+                .put_json("account", &cache_key, ACCOUNT_CACHE_TTL, acc)
+            {
+                warn!("failed to cache account info: {err}");
+            }
+        }
+        Ok(info)
+    }
+
+    fn get_uploaded_songs(&self) -> Result<Vec<TrackSummary>, SourceError> {
+        self.require_auth()?;
+        let cache_key = format!("uploads:{}", self.auth_epoch.load(Ordering::Relaxed));
+        if let Some(cached) = self
+            .cache
+            .get_json::<Vec<TrackSummary>>("library", &cache_key)
+        {
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": "FEmusic_library_privately_owned_tracks",
+        });
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let mut raw_items = Vec::new();
+        walk_list_items(&root, &mut raw_items);
+        let mut tracks = Vec::new();
+        let mut dummy_albums = Vec::new();
+        let mut dummy_artists = Vec::new();
+        for item in raw_items {
+            classify_list_item(item, &mut tracks, &mut dummy_albums, &mut dummy_artists);
+        }
+        if let Err(err) = self
+            .cache
+            .put_json("library", &cache_key, LIBRARY_CACHE_TTL, &tracks)
+        {
+            warn!("failed to cache uploaded songs: {err}");
+        }
+        Ok(tracks)
     }
 
     fn get_library_playlists(&self) -> Result<Vec<PlaylistSummary>, SourceError> {
         self.require_auth()?;
+        let cache_key = format!("playlists:{}", self.auth_epoch.load(Ordering::Relaxed));
         if let Some(cached) = self
             .cache
-            .get_json::<Vec<PlaylistSummary>>("library", "playlists")
+            .get_json::<Vec<PlaylistSummary>>("library", &cache_key)
         {
             debug!("library playlists cache hit");
             return Ok(cached);
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": "FEmusic_liked_playlists",
         });
         let root = self.post_innertube(BROWSE_URL, &payload)?;
         let playlists = parse_library_playlists(&root);
         if let Err(err) = self
             .cache
-            .put_json("library", "playlists", LIBRARY_CACHE_TTL, &playlists)
+            .put_json("library", &cache_key, LIBRARY_CACHE_TTL, &playlists)
         {
             warn!("failed to cache library playlists: {err}");
         }
         Ok(playlists)
     }
 
-    fn get_liked_songs(&self) -> Result<PlaylistDetail, SourceError> {
+    fn get_library_albums(&self) -> Result<Vec<AlbumSummary>, SourceError> {
         self.require_auth()?;
+        let cache_key = format!("albums:{}", self.auth_epoch.load(Ordering::Relaxed));
         if let Some(cached) = self
             .cache
-            .get_json::<PlaylistDetail>("library", "liked_songs")
+            .get_json::<Vec<AlbumSummary>>("library", &cache_key)
         {
+            debug!("library albums cache hit");
+            return Ok(cached);
+        }
+
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": "FEmusic_liked_albums",
+        });
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let albums = parse_library_albums(&root);
+        if let Err(err) = self
+            .cache
+            .put_json("library", &cache_key, LIBRARY_CACHE_TTL, &albums)
+        {
+            warn!("failed to cache library albums: {err}");
+        }
+        Ok(albums)
+    }
+
+    fn get_library_artists(&self) -> Result<Vec<ArtistSummary>, SourceError> {
+        self.require_auth()?;
+        let cache_key = format!("artists:{}", self.auth_epoch.load(Ordering::Relaxed));
+        if let Some(cached) = self
+            .cache
+            .get_json::<Vec<ArtistSummary>>("library", &cache_key)
+        {
+            debug!("library artists cache hit");
+            return Ok(cached);
+        }
+
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": "FEmusic_library_corpus_artists",
+        });
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let artists = parse_library_artists(&root);
+        if let Err(err) = self
+            .cache
+            .put_json("library", &cache_key, LIBRARY_CACHE_TTL, &artists)
+        {
+            warn!("failed to cache library artists: {err}");
+        }
+        Ok(artists)
+    }
+
+    fn get_artist_releases(
+        &self,
+        browse_id: &str,
+        params: &str,
+        continuation: Option<&str>,
+    ) -> Result<ArtistReleasesPage, SourceError> {
+        let cont_clean = continuation.map(str::trim).filter(|s| !s.is_empty());
+        let bid_clean = browse_id.trim();
+        let params_clean = params.trim();
+        let payload = if let Some(tok) = cont_clean {
+            json!({
+                "context": self.innertube_context(),
+                "continuation": tok,
+            })
+        } else {
+            if bid_clean.is_empty() {
+                return Err(SourceError::InvalidInput(
+                    "artist releases browse_id cannot be empty".to_string(),
+                ));
+            }
+            let mut p = json!({
+                "context": self.innertube_context(),
+                "browseId": bid_clean,
+            });
+            if !params_clean.is_empty() {
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert(
+                        "params".to_string(),
+                        Value::String(params_clean.to_string()),
+                    );
+                }
+            }
+            p
+        };
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        Ok(parse_artist_releases_page(&root))
+    }
+
+    fn save_playlist_to_library(&self, playlist_id: &str, save: bool) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = playlist_id.trim();
+        let list_id = clean.strip_prefix("VL").unwrap_or(clean);
+        if list_id.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id cannot be empty".to_string(),
+            ));
+        }
+        let endpoint = if save { LIKE_URL } else { REMOVELIKE_URL };
+        let payload = json!({
+            "context": self.innertube_context(),
+            "target": {
+                "playlistId": list_id,
+            }
+        });
+        let _ = self.post_innertube(endpoint, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn set_subscription(&self, channel_id: &str, subscribe: bool) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = channel_id.trim();
+        if clean.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "channel id cannot be empty".to_string(),
+            ));
+        }
+        let endpoint = if subscribe {
+            SUBSCRIBE_URL
+        } else {
+            UNSUBSCRIBE_URL
+        };
+        let payload = json!({
+            "context": self.innertube_context(),
+            "channelIds": [clean],
+        });
+        let _ = self.post_innertube(endpoint, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn get_track_rating(&self, id: &TrackId) -> Result<Option<TrackRating>, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        if !self.is_authenticated() {
+            return Ok(None);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "videoId": trimmed,
+            "isAudioOnly": true,
+        });
+        let root = self.post_innertube(NEXT_URL, &payload)?;
+        Ok(parse_track_rating(&root))
+    }
+
+    fn set_track_rating(&self, id: &TrackId, rating: TrackRating) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        let endpoint = match rating {
+            TrackRating::Like => LIKE_URL,
+            TrackRating::Dislike => DISLIKE_URL,
+            TrackRating::Indifferent => REMOVELIKE_URL,
+        };
+        let payload = json!({
+            "context": self.innertube_context(),
+            "target": {
+                "videoId": trimmed,
+            }
+        });
+        let _ = self.post_innertube(endpoint, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn create_playlist(
+        &self,
+        title: &str,
+        video_ids: &[String],
+    ) -> Result<PlaylistId, SourceError> {
+        self.require_auth()?;
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist title cannot be empty".to_string(),
+            ));
+        }
+        let mut payload = json!({
+            "context": self.innertube_context(),
+            "title": trimmed,
+            "privacyStatus": "PRIVATE",
+        });
+        if !video_ids.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "videoIds".to_string(),
+                    Value::Array(
+                        video_ids
+                            .iter()
+                            .map(|id| Value::String(id.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        let root = self.post_innertube(CREATE_PLAYLIST_URL, &payload)?;
+        let id = root
+            .get("playlistId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SourceError::Parse("missing `playlistId` in playlist/create response".to_string())
+            })?;
+        self.bump_cache_epoch();
+        Ok(PlaylistId(id.to_string()))
+    }
+
+    fn edit_playlist(
+        &self,
+        id: &PlaylistId,
+        title: &str,
+        description: &str,
+        privacy: Option<&str>,
+    ) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = id.0.trim();
+        let list_id = clean.strip_prefix("VL").unwrap_or(clean);
+        if list_id.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id cannot be empty".to_string(),
+            ));
+        }
+        let mut actions = vec![
+            json!({
+                "action": "ACTION_SET_PLAYLIST_NAME",
+                "playlistName": title.trim(),
+            }),
+            json!({
+                "action": "ACTION_SET_PLAYLIST_DESCRIPTION",
+                "playlistDescription": description,
+            }),
+        ];
+        if let Some(priv_status) = privacy.map(str::trim).filter(|s| !s.is_empty()) {
+            actions.push(json!({
+                "action": "ACTION_SET_PLAYLIST_PRIVACY",
+                "playlistPrivacy": priv_status,
+            }));
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "playlistId": list_id,
+            "actions": actions,
+        });
+        let _ = self.post_innertube(EDIT_PLAYLIST_URL, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn delete_playlist(&self, id: &PlaylistId) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = id.0.trim();
+        let list_id = clean.strip_prefix("VL").unwrap_or(clean);
+        if list_id.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id cannot be empty".to_string(),
+            ));
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "playlistId": list_id,
+        });
+        let _ = self.post_innertube(DELETE_PLAYLIST_URL, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn add_playlist_items(
+        &self,
+        id: &PlaylistId,
+        video_ids: &[String],
+        check_duplicates: bool,
+    ) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = id.0.trim();
+        let list_id = clean.strip_prefix("VL").unwrap_or(clean);
+        if list_id.is_empty() || video_ids.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id and video_ids cannot be empty".to_string(),
+            ));
+        }
+        let dedupe = if check_duplicates {
+            "DEDUPE_OPTION_CHECK"
+        } else {
+            "DEDUPE_OPTION_SKIP"
+        };
+        let actions: Vec<Value> = video_ids
+            .iter()
+            .map(|vid| {
+                json!({
+                    "action": "ACTION_ADD_VIDEO",
+                    "addedVideoId": vid,
+                    "dedupeOption": dedupe,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "context": self.innertube_context(),
+            "playlistId": list_id,
+            "actions": actions,
+        });
+        let _ = self.post_innertube(EDIT_PLAYLIST_URL, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn remove_playlist_items(
+        &self,
+        id: &PlaylistId,
+        items: &[(String, String)],
+    ) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = id.0.trim();
+        let list_id = clean.strip_prefix("VL").unwrap_or(clean);
+        if list_id.is_empty() || items.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id and items cannot be empty".to_string(),
+            ));
+        }
+        let actions: Vec<Value> = items
+            .iter()
+            .map(|(video_id, set_video_id)| {
+                json!({
+                    "action": "ACTION_REMOVE_VIDEO",
+                    "removedVideoId": video_id,
+                    "setVideoId": set_video_id,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "context": self.innertube_context(),
+            "playlistId": list_id,
+            "actions": actions,
+        });
+        let _ = self.post_innertube(EDIT_PLAYLIST_URL, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn move_playlist_item(
+        &self,
+        id: &PlaylistId,
+        set_video_id: &str,
+        successor_set_video_id: Option<&str>,
+    ) -> Result<(), SourceError> {
+        self.require_auth()?;
+        let clean = id.0.trim();
+        let list_id = clean.strip_prefix("VL").unwrap_or(clean);
+        let set_id = set_video_id.trim();
+        if list_id.is_empty() || set_id.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id and set_video_id cannot be empty".to_string(),
+            ));
+        }
+        let mut action = json!({
+            "action": "ACTION_MOVE_VIDEO_BEFORE",
+            "setVideoId": set_id,
+        });
+        if let Some(succ) = successor_set_video_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(obj) = action.as_object_mut() {
+                obj.insert(
+                    "movedSetVideoIdSuccessor".to_string(),
+                    Value::String(succ.to_string()),
+                );
+            }
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "playlistId": list_id,
+            "actions": [action],
+        });
+        let _ = self.post_innertube(EDIT_PLAYLIST_URL, &payload)?;
+        self.bump_cache_epoch();
+        Ok(())
+    }
+
+    fn get_liked_songs(&self) -> Result<PlaylistDetail, SourceError> {
+        self.require_auth()?;
+        let cache_key = format!("liked_songs:{}", self.auth_epoch.load(Ordering::Relaxed));
+        if let Some(cached) = self.cache.get_json::<PlaylistDetail>("library", &cache_key) {
             debug!("liked songs cache hit");
             return Ok(cached);
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": "FEmusic_liked_videos",
         });
         let root = self.post_innertube(BROWSE_URL, &payload)?;
         let detail = parse_playlist_detail("LM", "Liked Songs", &root);
         if let Err(err) = self
             .cache
-            .put_json("library", "liked_songs", LIBRARY_CACHE_TTL, &detail)
+            .put_json("library", &cache_key, LIBRARY_CACHE_TTL, &detail)
         {
             warn!("failed to cache liked songs: {err}");
         }
@@ -331,7 +1172,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": "FEmusic_history",
         });
         let root = self.post_innertube(BROWSE_URL, &payload)?;
@@ -359,7 +1200,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "videoId": trimmed,
         });
         let root = self.post_innertube(PLAYER_URL, &payload)?;
@@ -386,7 +1227,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": trimmed,
         });
         let root = self.post_innertube(BROWSE_URL, &payload)?;
@@ -407,20 +1248,26 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                 "artist id cannot be empty".to_string(),
             ));
         }
-        if let Some(cached) = self.cache.get_json::<ArtistDetail>("artists", trimmed) {
+        let cache_key = format!(
+            "{}:{}:{}",
+            self.auth_scope(),
+            self.auth_epoch.load(Ordering::Relaxed),
+            trimmed
+        );
+        if let Some(cached) = self.cache.get_json::<ArtistDetail>("artists", &cache_key) {
             debug!("artist cache hit for `{trimmed}`");
             return Ok(cached);
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": trimmed,
         });
         let root = self.post_innertube(BROWSE_URL, &payload)?;
         let detail = parse_artist_detail(trimmed, &root)?;
         if let Err(err) = self
             .cache
-            .put_json("artists", trimmed, METADATA_CACHE_TTL, &detail)
+            .put_json("artists", &cache_key, METADATA_CACHE_TTL, &detail)
         {
             warn!("failed to cache artist metadata: {err}");
         }
@@ -435,7 +1282,11 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             ));
         }
         let browse_id = normalize_playlist_browse_id(trimmed);
-        let cache_key = format!("{}:{browse_id}", self.auth_scope());
+        let cache_key = format!(
+            "{}:{}:{browse_id}",
+            self.auth_scope(),
+            self.auth_epoch.load(Ordering::Relaxed)
+        );
         if let Some(cached) = self
             .cache
             .get_json::<PlaylistDetail>("playlists", &cache_key)
@@ -445,7 +1296,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
 
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": browse_id,
         });
         let root = self.post_innertube(BROWSE_URL, &payload)?;
@@ -477,7 +1328,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
 
         let playlist_id = format!("RDAMVM{trimmed}");
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "videoId": trimmed,
             "playlistId": playlist_id,
             "enablePersistentPlaylistPanel": true,
@@ -487,7 +1338,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         let mut tracks = parse_radio_tracks(&root);
         if tracks.is_empty() || (tracks.len() == 1 && tracks[0].id.0 == trimmed) {
             let mix_payload = json!({
-                "context": Self::innertube_context(),
+                "context": self.innertube_context(),
                 "videoId": trimmed,
                 "playlistId": format!("RD{trimmed}"),
                 "enablePersistentPlaylistPanel": true,
@@ -525,13 +1376,13 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             LikeStatus::Indifferent => REMOVELIKE_URL,
         };
         let payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "target": {
                 "videoId": trimmed,
             }
         });
         let _ = self.post_innertube(endpoint, &payload)?;
-        self.cache.remove_json("library", "liked_songs");
+        self.bump_cache_epoch();
         Ok(())
     }
 
@@ -579,7 +1430,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
 
         let next_payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "videoId": trimmed,
             "isAudioOnly": true,
         });
@@ -592,7 +1443,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         };
 
         let browse_payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "browseId": browse_id,
         });
         let browse_root = self.post_innertube(BROWSE_URL, &browse_payload)?;
@@ -620,7 +1471,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             ));
         }
 
-        let cache_key = format!("{}:{trimmed}", self.auth_scope());
+        let cache_key = format!("v2:{}:{trimmed}", self.auth_scope());
         if let Some(cached) = self
             .cache
             .get_json::<Option<TrackCounterpart>>("counterparts", &cache_key)
@@ -631,7 +1482,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
 
         let playlist_id = format!("RDAMVM{trimmed}");
         let next_payload = json!({
-            "context": Self::innertube_context(),
+            "context": self.innertube_context(),
             "videoId": trimmed,
             "playlistId": playlist_id,
             "enablePersistentPlaylistPanel": true,
@@ -642,17 +1493,37 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
 
         if result.is_none() {
             if let Some(raw_title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+                let clean_title = strip_title_brackets(raw_title);
+                let query_title = if clean_title.is_empty() {
+                    raw_title
+                } else {
+                    clean_title.as_str()
+                };
                 let query = match artist.map(str::trim).filter(|a| !a.is_empty()) {
-                    Some(a) => format!("{raw_title} {a}"),
-                    None => raw_title.to_string(),
+                    Some(a) => format!("{query_title} {a}"),
+                    None => query_title.to_string(),
                 };
                 let search_payload = json!({
-                    "context": Self::innertube_context(),
+                    "context": self.innertube_context(),
                     "query": query,
                     "params": VIDEO_SEARCH_PARAMS,
                 });
                 let search_root = self.post_innertube(SEARCH_URL, &search_payload)?;
-                let candidates = parse_search_results(&search_root).tracks;
+                let parsed_candidates = parse_search_results(&search_root);
+                let mut seen_ids = HashSet::new();
+                let mut candidates = Vec::with_capacity(
+                    parsed_candidates.videos.len() + parsed_candidates.tracks.len(),
+                );
+                for cand in parsed_candidates
+                    .videos
+                    .into_iter()
+                    .chain(parsed_candidates.tracks)
+                {
+                    let cid = cand.id.0.trim().to_string();
+                    if !cid.is_empty() && seen_ids.insert(cid) {
+                        candidates.push(cand);
+                    }
+                }
                 if let Some(mv_id) = pick_best_music_video_candidate(
                     trimmed,
                     raw_title,
@@ -810,7 +1681,12 @@ pub fn pick_best_music_video_candidate(
             && (cand_title_lower.contains(&source_title_lower)
                 || source_title_lower.contains(&cand_title_lower));
 
-        if title_overlap == 0 && !title_substring {
+        let title_sufficient = if !source_tokens.is_empty() {
+            title_overlap * 2 >= source_tokens.len() || title_substring
+        } else {
+            title_substring
+        };
+        if !title_sufficient {
             continue;
         }
 
@@ -827,8 +1703,14 @@ pub fn pick_best_music_video_candidate(
             let cand_artist_text = format!("{} {}", cand.artists.join(" "), cand.title);
             let cand_artist_tokens = normalize_tokens(&cand_artist_text);
             let artist_overlap = count_token_overlap(&artist_tokens, &cand_artist_tokens);
-            if artist_overlap > 0 {
+            let artist_compact: String = artist_tokens.concat();
+            let cand_compact: String = cand_artist_tokens.concat();
+            let compact_match =
+                !artist_compact.is_empty() && cand_compact.contains(&artist_compact);
+            if artist_overlap > 0 || compact_match {
                 score += 35;
+            } else {
+                score -= 80;
             }
         }
 
@@ -860,8 +1742,24 @@ pub fn pick_best_music_video_candidate(
                 ],
                 -40,
             ),
+            (
+                &[
+                    "dance practice",
+                    "visualizer",
+                    "behind the scenes",
+                    "making of",
+                    "teaser",
+                    "trailer",
+                    "fancam",
+                    "concert",
+                    "1 hour",
+                    "hour version",
+                ],
+                -35,
+            ),
             (&["live"], -25),
             (&["remix"], -25),
+            (&["acoustic", "piano"], -25),
         ];
 
         for (keywords, penalty) in negative_rules {
@@ -883,7 +1781,7 @@ pub fn pick_best_music_video_candidate(
 
         score += 10 - (idx.min(10) as i32);
 
-        if score >= 30 {
+        if score >= 55 {
             let replace = match best {
                 Some((best_score, _)) => score > best_score,
                 None => true,
@@ -945,24 +1843,34 @@ fn count_token_overlap(a: &[String], b: &[String]) -> usize {
     a.iter().filter(|tok| b.contains(tok)).count()
 }
 
-fn find_lyrics_browse_id(val: &Value) -> Option<String> {
+fn find_browse_id_with_prefix(val: &Value, prefix: &str) -> Option<String> {
     match val {
         Value::Object(map) => {
             if let Some(browse_id) = map.get("browseId").and_then(Value::as_str) {
-                if browse_id.starts_with("MPLYt") {
+                if browse_id.starts_with(prefix) {
                     return Some(browse_id.to_string());
                 }
             }
             for child in map.values() {
-                if let Some(found) = find_lyrics_browse_id(child) {
+                if let Some(found) = find_browse_id_with_prefix(child, prefix) {
                     return Some(found);
                 }
             }
             None
         }
-        Value::Array(items) => items.iter().find_map(find_lyrics_browse_id),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_browse_id_with_prefix(item, prefix)),
         _ => None,
     }
+}
+
+fn find_lyrics_browse_id(val: &Value) -> Option<String> {
+    find_browse_id_with_prefix(val, "MPLYt")
+}
+
+fn find_related_browse_id(val: &Value) -> Option<String> {
+    find_browse_id_with_prefix(val, "MPTR")
 }
 
 fn extract_description_lyrics(val: &Value) -> Option<String> {
@@ -1347,7 +2255,24 @@ fn extract_artist_runs(
 }
 
 fn is_artist_browse_id(id: &str) -> bool {
-    id.starts_with("UC") || id.starts_with("MPLAUC")
+    id.starts_with("UC")
+        || id.starts_with("MPLAUC")
+        || id.starts_with("FEmusic_library_privately_owned_artist_detail")
+}
+
+fn is_playlist_browse_id(id: &str) -> bool {
+    id.starts_with("VL")
+        || id.starts_with("PL")
+        || id.starts_with("RDCLAK")
+        || id == "FEmusic_liked_videos"
+        || id == "LM"
+}
+
+fn browse_page_type(nav: &Value) -> Option<&str> {
+    nav.pointer(
+        "/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+    )
+    .and_then(Value::as_str)
 }
 
 fn is_likely_artist_label(text: &str) -> bool {
@@ -1449,15 +2374,16 @@ fn classify_list_item(
     albums: &mut Vec<AlbumSummary>,
     artists: &mut Vec<ArtistSummary>,
 ) {
-    classify_list_item_with_context(item, None, tracks, albums, artists);
+    classify_list_item_full(item, None, tracks, albums, artists, None);
 }
 
-fn classify_list_item_with_context(
+fn classify_list_item_full(
     item: &Value,
     inherited_artist: Option<&ArtistRef>,
     tracks: &mut Vec<TrackSummary>,
     albums: &mut Vec<AlbumSummary>,
     artists: &mut Vec<ArtistSummary>,
+    mut playlists: Option<&mut Vec<PlaylistSummary>>,
 ) {
     let title = parse_flex_column_runs(item, 0)
         .map(|runs| {
@@ -1493,17 +2419,20 @@ fn classify_list_item_with_context(
         return;
     }
 
-    let browse_id = item
-        .get("navigationEndpoint")
-        .and_then(|n| n.get("browseEndpoint"))
+    let Some(nav) = item.get("navigationEndpoint") else {
+        return;
+    };
+    let browse_id = nav
+        .get("browseEndpoint")
         .and_then(|b| b.get("browseId"))
         .and_then(Value::as_str);
 
     let Some(browse_id) = browse_id else {
         return;
     };
+    let page_type = browse_page_type(nav);
 
-    if browse_id.starts_with("MPREb_") {
+    if browse_id.starts_with("MPREb_") || page_type == Some("MUSIC_PAGE_TYPE_ALBUM") {
         let (mut artist_names, _, _, _) = parse_list_item_metadata(item);
         if artist_names.is_empty() {
             if let Some(inherited) = inherited_artist {
@@ -1524,7 +2453,7 @@ fn classify_list_item_with_context(
             year,
             thumbnails,
         });
-    } else if is_artist_browse_id(browse_id) {
+    } else if is_artist_browse_id(browse_id) || page_type == Some("MUSIC_PAGE_TYPE_ARTIST") {
         let subscribers = parse_flex_column_runs(item, 1).and_then(|runs| {
             runs.iter()
                 .filter_map(|r| r.get("text").and_then(Value::as_str))
@@ -1538,6 +2467,24 @@ fn classify_list_item_with_context(
             subscribers,
             thumbnails,
         });
+    } else if is_playlist_browse_id(browse_id) || page_type == Some("MUSIC_PAGE_TYPE_PLAYLIST") {
+        if let Some(ref mut dst) = playlists {
+            let subtitle = parse_flex_column_runs(item, 1)
+                .map(|runs| {
+                    runs.iter()
+                        .filter_map(|r| r.get("text").and_then(Value::as_str))
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty());
+            dst.push(PlaylistSummary {
+                id: PlaylistId(browse_id.to_string()),
+                title,
+                subtitle,
+                thumbnails,
+            });
+        }
     }
 }
 
@@ -1570,35 +2517,215 @@ fn extract_card_shelf_artist(card: &Value) -> Option<ArtistRef> {
     })
 }
 
-fn walk_search_items<'a>(
-    val: &'a Value,
+fn push_card_shelf_top_result(card: &Value, out: &mut SearchResults) {
+    let Some(title_runs) = card
+        .get("title")
+        .and_then(|t| t.get("runs"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    let name: String = title_runs
+        .iter()
+        .filter_map(|r| r.get("text").and_then(Value::as_str))
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return;
+    }
+    let subtitle = collect_runs_text(card.get("subtitle")).trim().to_string();
+    let thumbnails = parse_thumbnails(card.get("thumbnail"));
+    let browse_id = title_runs
+        .iter()
+        .find_map(extract_browse_id_from_run)
+        .or_else(|| {
+            card.get("onTap")
+                .and_then(|o| o.get("browseEndpoint"))
+                .and_then(|b| b.get("browseId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    let video_id = title_runs
+        .iter()
+        .find_map(|r| {
+            r.get("navigationEndpoint")
+                .and_then(|n| n.get("watchEndpoint"))
+                .and_then(|w| w.get("videoId"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            card.get("onTap")
+                .and_then(|o| o.get("watchEndpoint"))
+                .and_then(|w| w.get("videoId"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(bid) = browse_id {
+        if is_artist_browse_id(&bid) {
+            if !out.artists.iter().any(|a| a.id.0 == bid) {
+                out.artists.push(ArtistSummary {
+                    id: ArtistId(bid),
+                    name,
+                    subscribers: (!subtitle.is_empty()).then_some(subtitle),
+                    thumbnails,
+                });
+            }
+            return;
+        }
+        if bid.starts_with("MPREb_") || bid.starts_with("OLAK5uy_") {
+            if !out.albums.iter().any(|a| a.id.0 == bid) {
+                out.albums.push(AlbumSummary {
+                    id: AlbumId(bid),
+                    title: name,
+                    artists: if subtitle.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![subtitle]
+                    },
+                    year: None,
+                    thumbnails,
+                });
+            }
+            return;
+        }
+        if bid.starts_with("VL") || bid.starts_with("PL") || bid.starts_with("RD") {
+            if !out.playlists.iter().any(|p| p.id.0 == bid) {
+                out.playlists.push(PlaylistSummary {
+                    id: PlaylistId(bid),
+                    title: name,
+                    subtitle: (!subtitle.is_empty()).then_some(subtitle),
+                    thumbnails,
+                });
+            }
+            return;
+        }
+    }
+
+    if let Some(vid) = video_id {
+        if !out.tracks.iter().any(|t| t.id.0 == vid) {
+            out.tracks.push(TrackSummary {
+                id: TrackId(vid),
+                title: name,
+                artists: if subtitle.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![subtitle]
+                },
+                artist_refs: Vec::new(),
+                album: None,
+                duration_secs: None,
+                thumbnails,
+            });
+        }
+    }
+}
+
+fn extract_shelf_continuation_token(shelf: &Value) -> Option<String> {
+    if let Some(tok) = shelf
+        .get("continuations")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|c| {
+                c.get("nextContinuationData")
+                    .and_then(|d| d.get("continuation"))
+                    .and_then(Value::as_str)
+            })
+        })
+    {
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    shelf
+        .get("bottomEndpoint")
+        .and_then(|e| e.get("searchEndpoint"))
+        .and_then(|s| s.get("params"))
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("params:{p}"))
+}
+
+fn walk_search_tree(
+    val: &Value,
+    in_video_shelf: bool,
     inherited_artist: Option<ArtistRef>,
-    out: &mut Vec<(&'a Value, Option<ArtistRef>)>,
+    out: &mut SearchResults,
 ) {
     match val {
         Value::Object(map) => {
+            if let Some(shelf) = map.get("musicShelfRenderer") {
+                let shelf_title = collect_runs_text(shelf.get("title"))
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_video = shelf_title == "videos"
+                    || shelf_title == "video"
+                    || shelf_title.starts_with("video")
+                    || shelf_title.contains("video");
+                let token = extract_shelf_continuation_token(shelf);
+                if is_video {
+                    if out.videos_continuation.is_none() {
+                        out.videos_continuation = token;
+                    }
+                } else if (out.tracks_continuation.is_none()
+                    || out
+                        .tracks_continuation
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with("params:")))
+                    && (shelf_title == "songs"
+                        || shelf_title == "song"
+                        || shelf_title == "top songs"
+                        || token.as_deref().is_some_and(|t| !t.starts_with("params:")))
+                {
+                    if let Some(t) = token {
+                        out.tracks_continuation = Some(t);
+                    }
+                }
+                if let Some(contents) = shelf.get("contents") {
+                    walk_search_tree(contents, is_video, inherited_artist.clone(), out);
+                }
+                return;
+            }
             if let Some(card) = map.get("musicCardShelfRenderer") {
+                push_card_shelf_top_result(card, out);
                 let card_artist = extract_card_shelf_artist(card).or(inherited_artist.clone());
                 if let Some(contents) = card.get("contents") {
-                    walk_search_items(contents, card_artist, out);
+                    walk_search_tree(contents, false, card_artist, out);
                 }
                 for (k, child) in map {
                     if k != "musicCardShelfRenderer" {
-                        walk_search_items(child, inherited_artist.clone(), out);
+                        walk_search_tree(child, in_video_shelf, inherited_artist.clone(), out);
                     }
                 }
                 return;
             }
             if let Some(item) = map.get("musicResponsiveListItemRenderer") {
-                out.push((item, inherited_artist.clone()));
+                let dst = if in_video_shelf {
+                    &mut out.videos
+                } else {
+                    &mut out.tracks
+                };
+                classify_list_item_full(
+                    item,
+                    inherited_artist.as_ref(),
+                    dst,
+                    &mut out.albums,
+                    &mut out.artists,
+                    Some(&mut out.playlists),
+                );
             }
             for child in map.values() {
-                walk_search_items(child, inherited_artist.clone(), out);
+                walk_search_tree(child, in_video_shelf, inherited_artist.clone(), out);
             }
         }
         Value::Array(arr) => {
             for child in arr {
-                walk_search_items(child, inherited_artist.clone(), out);
+                walk_search_tree(child, in_video_shelf, inherited_artist.clone(), out);
             }
         }
         _ => {}
@@ -1643,22 +2770,67 @@ fn walk_two_row_items<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
     }
 }
 
-fn walk_shelves<'a>(val: &'a Value, out: &mut Vec<(String, &'a Value)>) {
+struct RawShelf<'a> {
+    title: String,
+    strapline: Option<String>,
+    strap_thumb: Option<String>,
+    node: &'a Value,
+}
+
+fn walk_shelves<'a>(val: &'a Value, out: &mut Vec<RawShelf<'a>>) {
     match val {
         Value::Object(map) => {
-            if let Some(carousel) = map.get("musicCarouselShelfRenderer") {
-                let title = collect_runs_text(
-                    carousel
-                        .get("header")
-                        .and_then(|h| h.get("musicCarouselShelfBasicHeaderRenderer"))
-                        .and_then(|b| b.get("title")),
-                );
-                out.push((title, carousel));
+            if let Some(carousel) = map
+                .get("musicCarouselShelfRenderer")
+                .or_else(|| map.get("musicImmersiveCarouselShelfRenderer"))
+            {
+                let header = carousel
+                    .get("header")
+                    .and_then(|h| h.get("musicCarouselShelfBasicHeaderRenderer"));
+                let title = collect_runs_text(header.and_then(|b| b.get("title")));
+                let strapline = header
+                    .map(|b| collect_runs_text(b.get("strapline")))
+                    .filter(|s| !s.is_empty());
+                let strap_thumb = header
+                    .and_then(|b| b.get("thumbnail"))
+                    .map(|t| parse_thumbnails(Some(t)))
+                    .and_then(|thumbs| {
+                        crate::model::select_thumbnail(&thumbs, 120)
+                            .or_else(|| thumbs.last())
+                            .map(|t| t.url.clone())
+                    });
+                out.push(RawShelf {
+                    title,
+                    strapline,
+                    strap_thumb,
+                    node: carousel,
+                });
                 return;
             }
             if let Some(shelf) = map.get("musicShelfRenderer") {
                 let title = collect_runs_text(shelf.get("title"));
-                out.push((title, shelf));
+                let strapline =
+                    Some(collect_runs_text(shelf.get("strapline"))).filter(|s| !s.is_empty());
+                out.push(RawShelf {
+                    title,
+                    strapline,
+                    strap_thumb: None,
+                    node: shelf,
+                });
+                return;
+            }
+            if let Some(grid) = map.get("gridRenderer") {
+                let title = collect_runs_text(
+                    grid.get("header")
+                        .and_then(|h| h.get("gridHeaderRenderer"))
+                        .and_then(|g| g.get("title")),
+                );
+                out.push(RawShelf {
+                    title,
+                    strapline: None,
+                    strap_thumb: None,
+                    node: grid,
+                });
                 return;
             }
             for child in map.values() {
@@ -1679,6 +2851,7 @@ fn classify_two_row_card(
     tracks: &mut Vec<TrackSummary>,
     albums: &mut Vec<AlbumSummary>,
     playlists: &mut Vec<PlaylistSummary>,
+    artists: &mut Vec<ArtistSummary>,
 ) {
     let title = collect_runs_text(card.get("title"));
     if title.is_empty() {
@@ -1693,7 +2866,7 @@ fn classify_two_row_card(
         .and_then(|w| w.get("videoId"))
         .and_then(Value::as_str)
     {
-        let artists = subtitle
+        let artists_vec = subtitle
             .as_deref()
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
@@ -1701,7 +2874,7 @@ fn classify_two_row_card(
         tracks.push(TrackSummary {
             id: TrackId(video_id.to_string()),
             title,
-            artists,
+            artists: artists_vec,
             artist_refs: Vec::new(),
             album: None,
             duration_secs,
@@ -1710,81 +2883,287 @@ fn classify_two_row_card(
         return;
     }
 
-    if let Some(browse_id) = card
-        .get("navigationEndpoint")
-        .and_then(|n| n.get("browseEndpoint"))
-        .and_then(|b| b.get("browseId"))
-        .and_then(Value::as_str)
-    {
-        if browse_id.starts_with("MPREb_") {
-            let artists = subtitle
-                .as_deref()
-                .map(|s| vec![s.to_string()])
-                .unwrap_or_default();
-            albums.push(AlbumSummary {
-                id: AlbumId(browse_id.to_string()),
-                title,
-                artists,
-                year: None,
-                thumbnails,
-            });
-        } else if browse_id.starts_with("VL")
-            || browse_id.starts_with("PL")
-            || browse_id.starts_with("RDCLAK")
-            || browse_id == "FEmusic_liked_videos"
-            || browse_id == "LM"
+    if let Some(nav) = card.get("navigationEndpoint") {
+        if let Some(browse_id) = nav
+            .get("browseEndpoint")
+            .and_then(|b| b.get("browseId"))
+            .and_then(Value::as_str)
         {
-            playlists.push(PlaylistSummary {
-                id: PlaylistId(browse_id.to_string()),
-                title,
-                subtitle,
-                thumbnails,
-            });
+            let page_type = browse_page_type(nav);
+            if browse_id.starts_with("MPREb_") || page_type == Some("MUSIC_PAGE_TYPE_ALBUM") {
+                let artists_vec = subtitle
+                    .as_deref()
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default();
+                albums.push(AlbumSummary {
+                    id: AlbumId(browse_id.to_string()),
+                    title,
+                    artists: artists_vec,
+                    year: None,
+                    thumbnails,
+                });
+            } else if is_artist_browse_id(browse_id) || page_type == Some("MUSIC_PAGE_TYPE_ARTIST")
+            {
+                artists.push(ArtistSummary {
+                    id: ArtistId(browse_id.to_string()),
+                    name: title,
+                    subscribers: subtitle,
+                    thumbnails,
+                });
+            } else if is_playlist_browse_id(browse_id)
+                || page_type == Some("MUSIC_PAGE_TYPE_PLAYLIST")
+            {
+                playlists.push(PlaylistSummary {
+                    id: PlaylistId(browse_id.to_string()),
+                    title,
+                    subtitle,
+                    thumbnails,
+                });
+            }
         }
     }
 }
 
+fn extract_home_chips(val: &Value, out: &mut Vec<FeedChip>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(cloud) = map.get("chipCloudRenderer") {
+                if let Some(chips) = cloud.get("chips").and_then(Value::as_array) {
+                    for entry in chips {
+                        let Some(chip) = entry.get("chipCloudChipRenderer") else {
+                            continue;
+                        };
+                        let title = collect_runs_text(chip.get("text"));
+                        if title.is_empty() {
+                            continue;
+                        }
+                        let selected = chip
+                            .get("isSelected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let params = chip
+                            .get("navigationEndpoint")
+                            .and_then(|n| n.get("browseEndpoint"))
+                            .and_then(|b| b.get("params"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        out.push(FeedChip {
+                            title,
+                            params,
+                            selected,
+                        });
+                    }
+                }
+                return;
+            }
+            for child in map.values() {
+                extract_home_chips(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                extract_home_chips(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_section_list_continuation(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(cont_item) = map.get("continuationItemRenderer") {
+                if let Some(tok) = cont_item
+                    .get("continuationEndpoint")
+                    .and_then(|e| e.get("continuationCommand"))
+                    .and_then(|c| c.get("token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(tok.to_string());
+                }
+            }
+            for key in ["sectionListContinuation", "sectionListRenderer"] {
+                if let Some(sec) = map.get(key) {
+                    if let Some(tok) =
+                        sec.get("continuations")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find_map(|c| {
+                                    c.get("nextContinuationData")
+                                        .or_else(|| c.get("nextRadioContinuationData"))
+                                        .and_then(|d| d.get("continuation"))
+                                        .and_then(Value::as_str)
+                                })
+                            })
+                    {
+                        if !tok.is_empty() {
+                            return Some(tok.to_string());
+                        }
+                    }
+                    if let Some(tok) = sec
+                        .get("contents")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.iter().find_map(extract_section_list_continuation))
+                    {
+                        return Some(tok);
+                    }
+                }
+            }
+            if let Some(actions) = map
+                .get("onResponseReceivedActions")
+                .and_then(Value::as_array)
+            {
+                if let Some(tok) = actions.iter().find_map(extract_section_list_continuation) {
+                    return Some(tok);
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = extract_section_list_continuation(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(extract_section_list_continuation),
+        _ => None,
+    }
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn parse_home_feed(root: &Value) -> HomeFeed {
+    let mut chips = Vec::new();
+    extract_home_chips(root, &mut chips);
+    let continuation = extract_section_list_continuation(root);
+
     let mut raw_shelves = Vec::new();
     walk_shelves(root, &mut raw_shelves);
 
     let mut sections = Vec::new();
-    for (title, shelf) in raw_shelves {
+    for raw in raw_shelves {
         let mut tracks = Vec::new();
         let mut albums = Vec::new();
         let mut playlists = Vec::new();
-        let mut dummy_artists = Vec::new();
+        let mut artists = Vec::new();
 
         let mut list_items = Vec::new();
-        walk_list_items(shelf, &mut list_items);
+        walk_list_items(raw.node, &mut list_items);
         for item in list_items {
-            classify_list_item(item, &mut tracks, &mut albums, &mut dummy_artists);
+            classify_list_item_full(
+                item,
+                None,
+                &mut tracks,
+                &mut albums,
+                &mut artists,
+                Some(&mut playlists),
+            );
         }
 
         let mut two_row_items = Vec::new();
-        walk_two_row_items(shelf, &mut two_row_items);
+        walk_two_row_items(raw.node, &mut two_row_items);
         for card in two_row_items {
-            classify_two_row_card(card, &mut tracks, &mut albums, &mut playlists);
+            classify_two_row_card(card, &mut tracks, &mut albums, &mut playlists, &mut artists);
         }
 
-        if !tracks.is_empty() || !albums.is_empty() || !playlists.is_empty() {
+        if !tracks.is_empty() || !albums.is_empty() || !playlists.is_empty() || !artists.is_empty()
+        {
             sections.push(HomeSection {
-                title: if title.is_empty() {
+                title: if raw.title.is_empty() {
                     "Đề xuất".to_string()
                 } else {
-                    title
+                    raw.title
                 },
                 tracks,
                 albums,
                 playlists,
+                artists,
+                strapline: raw.strapline,
+                strap_thumb: raw.strap_thumb,
             });
         }
     }
 
     HomeFeed {
+        chips,
         sections,
+        continuation,
         from_cache: false,
     }
+}
+
+fn parse_mood_groups(root: &Value) -> Vec<MoodGroup> {
+    let mut raw_shelves = Vec::new();
+    walk_shelves(root, &mut raw_shelves);
+
+    let mut groups = Vec::new();
+    for raw in raw_shelves {
+        let mut btns = Vec::new();
+        fn walk_nav_buttons<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
+            match val {
+                Value::Object(map) => {
+                    if let Some(btn) = map.get("musicNavigationButtonRenderer") {
+                        out.push(btn);
+                    }
+                    for child in map.values() {
+                        walk_nav_buttons(child, out);
+                    }
+                }
+                Value::Array(arr) => {
+                    for child in arr {
+                        walk_nav_buttons(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk_nav_buttons(raw.node, &mut btns);
+
+        let mut moods = Vec::new();
+        for btn in btns {
+            let title = collect_runs_text(btn.get("buttonText"));
+            let Some(params) = btn
+                .pointer("/clickCommand/browseEndpoint/params")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if title.is_empty() {
+                continue;
+            }
+            let color = btn
+                .pointer("/solid/leftStripeColor")
+                .and_then(Value::as_u64)
+                .unwrap_or(0xFF60_6060) as u32;
+            moods.push(MoodItem {
+                title,
+                params: params.to_string(),
+                color,
+            });
+        }
+
+        if !moods.is_empty() {
+            groups.push(MoodGroup {
+                title: raw.title,
+                moods,
+            });
+        }
+    }
+    groups
 }
 
 fn parse_library_playlists(root: &Value) -> Vec<PlaylistSummary> {
@@ -1794,8 +3173,15 @@ fn parse_library_playlists(root: &Value) -> Vec<PlaylistSummary> {
     let mut playlists = Vec::new();
     let mut dummy_tracks = Vec::new();
     let mut dummy_albums = Vec::new();
+    let mut dummy_artists = Vec::new();
     for card in two_row_items {
-        classify_two_row_card(card, &mut dummy_tracks, &mut dummy_albums, &mut playlists);
+        classify_two_row_card(
+            card,
+            &mut dummy_tracks,
+            &mut dummy_albums,
+            &mut playlists,
+            &mut dummy_artists,
+        );
     }
 
     if playlists.is_empty() {
@@ -1832,6 +3218,165 @@ fn parse_library_playlists(root: &Value) -> Vec<PlaylistSummary> {
     playlists
 }
 
+fn parse_library_albums(root: &Value) -> Vec<AlbumSummary> {
+    let mut albums = Vec::new();
+    let mut dummy_tracks = Vec::new();
+    let mut dummy_playlists = Vec::new();
+    let mut dummy_artists = Vec::new();
+
+    let mut two_row_items = Vec::new();
+    walk_two_row_items(root, &mut two_row_items);
+    for card in two_row_items {
+        classify_two_row_card(
+            card,
+            &mut dummy_tracks,
+            &mut albums,
+            &mut dummy_playlists,
+            &mut dummy_artists,
+        );
+    }
+
+    if albums.is_empty() {
+        let mut list_items = Vec::new();
+        walk_list_items(root, &mut list_items);
+        for item in list_items {
+            classify_list_item(item, &mut dummy_tracks, &mut albums, &mut dummy_artists);
+        }
+    }
+    albums
+}
+
+fn parse_library_artists(root: &Value) -> Vec<ArtistSummary> {
+    let mut artists = Vec::new();
+    let mut dummy_tracks = Vec::new();
+    let mut dummy_albums = Vec::new();
+    let mut dummy_playlists = Vec::new();
+
+    let mut list_items = Vec::new();
+    walk_list_items(root, &mut list_items);
+    for item in list_items {
+        classify_list_item(item, &mut dummy_tracks, &mut dummy_albums, &mut artists);
+    }
+
+    let mut seen: HashSet<String> = artists.iter().map(|a| a.id.0.clone()).collect();
+    let mut two_row_artists = Vec::new();
+    let mut two_row_items = Vec::new();
+    walk_two_row_items(root, &mut two_row_items);
+    for card in two_row_items {
+        classify_two_row_card(
+            card,
+            &mut dummy_tracks,
+            &mut dummy_albums,
+            &mut dummy_playlists,
+            &mut two_row_artists,
+        );
+    }
+    for a in two_row_artists {
+        if seen.insert(a.id.0.clone()) {
+            artists.push(a);
+        }
+    }
+    artists
+}
+
+fn parse_artist_releases_page(root: &Value) -> ArtistReleasesPage {
+    let mut albums = Vec::new();
+    let mut dummy_tracks = Vec::new();
+    let mut dummy_playlists = Vec::new();
+    let mut dummy_artists = Vec::new();
+
+    let mut two_row_items = Vec::new();
+    walk_two_row_items(root, &mut two_row_items);
+    for card in two_row_items {
+        classify_two_row_card(
+            card,
+            &mut dummy_tracks,
+            &mut albums,
+            &mut dummy_playlists,
+            &mut dummy_artists,
+        );
+    }
+
+    if albums.is_empty() {
+        let mut list_items = Vec::new();
+        walk_list_items(root, &mut list_items);
+        for item in list_items {
+            classify_list_item(item, &mut dummy_tracks, &mut albums, &mut dummy_artists);
+        }
+    }
+
+    let continuation = extract_section_list_continuation(root).or_else(|| {
+        fn find_grid_cont(val: &Value) -> Option<String> {
+            match val {
+                Value::Object(map) => {
+                    for key in ["gridContinuation", "gridRenderer"] {
+                        if let Some(tok) = map
+                            .get(key)
+                            .and_then(|g| g.get("continuations"))
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find_map(|c| {
+                                    c.get("nextContinuationData")
+                                        .and_then(|d| d.get("continuation"))
+                                        .and_then(Value::as_str)
+                                })
+                            })
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Some(tok.to_string());
+                        }
+                    }
+                    map.values().find_map(find_grid_cont)
+                }
+                Value::Array(arr) => arr.iter().find_map(find_grid_cont),
+                _ => None,
+            }
+        }
+        find_grid_cont(root)
+    });
+
+    ArtistReleasesPage {
+        albums,
+        continuation,
+    }
+}
+
+fn parse_track_rating(root: &Value) -> Option<TrackRating> {
+    fn find_status(val: &Value) -> Option<&str> {
+        match val {
+            Value::Object(map) => {
+                if let Some(status) = map.get("likeStatus").and_then(Value::as_str) {
+                    return Some(status);
+                }
+                for child in map.values() {
+                    if let Some(found) = find_status(child) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => arr.iter().find_map(find_status),
+            _ => None,
+        }
+    }
+    match find_status(root)? {
+        "LIKE" => Some(TrackRating::Like),
+        "DISLIKE" => Some(TrackRating::Dislike),
+        "INDIFFERENT" => Some(TrackRating::Indifferent),
+        _ => None,
+    }
+}
+
+fn json_has_key(val: &Value, key: &str) -> bool {
+    match val {
+        Value::Object(map) => {
+            map.contains_key(key) || map.values().any(|child| json_has_key(child, key))
+        }
+        Value::Array(arr) => arr.iter().any(|child| json_has_key(child, key)),
+        _ => false,
+    }
+}
+
 fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) -> PlaylistDetail {
     let header = find_header_renderer(root);
     let title = header
@@ -1845,13 +3390,30 @@ fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) 
         .map(|h| parse_thumbnails(h.get("thumbnail")))
         .unwrap_or_default();
 
+    let owned = playlist_id != "LM"
+        && playlist_id != "FEmusic_liked_videos"
+        && (json_has_key(root, "musicEditablePlaylistDetailHeaderRenderer")
+            || json_has_key(root, "musicPlaylistEditHeaderRenderer")
+            || json_has_key(root, "playlistEditEndpoint"));
+
     let mut raw_items = Vec::new();
     walk_list_items(root, &mut raw_items);
     let mut tracks = Vec::new();
+    let mut set_video_ids = Vec::new();
     let mut dummy_albums = Vec::new();
     let mut dummy_artists = Vec::new();
     for item in raw_items {
+        let before = tracks.len();
         classify_list_item(item, &mut tracks, &mut dummy_albums, &mut dummy_artists);
+        if tracks.len() > before {
+            let set_id = item
+                .get("playlistItemData")
+                .and_then(|p| p.get("playlistSetVideoId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            set_video_ids.push(set_id);
+        }
     }
 
     PlaylistDetail {
@@ -1860,6 +3422,8 @@ fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) 
         subtitle,
         thumbnails,
         tracks,
+        set_video_ids,
+        owned,
     }
 }
 
@@ -1968,20 +3532,134 @@ fn parse_radio_tracks(root: &Value) -> Vec<TrackSummary> {
 }
 
 fn parse_search_results(root: &Value) -> SearchResults {
-    let mut raw_items = Vec::new();
-    walk_search_items(root, None, &mut raw_items);
-
     let mut results = SearchResults::default();
-    for (item, inherited_artist) in raw_items {
-        classify_list_item_with_context(
-            item,
-            inherited_artist.as_ref(),
-            &mut results.tracks,
-            &mut results.albums,
-            &mut results.artists,
-        );
-    }
+    walk_search_tree(root, false, None, &mut results);
     results
+}
+
+fn parse_search_page(root: &Value) -> SearchPage {
+    if let Some(shelf) = root.pointer("/continuationContents/musicShelfContinuation") {
+        let continuation = shelf
+            .get("continuations")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|c| {
+                    c.get("nextContinuationData")
+                        .and_then(|d| d.get("continuation"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut tracks = Vec::new();
+        let mut dummy_albums = Vec::new();
+        let mut dummy_artists = Vec::new();
+        let mut list_items = Vec::new();
+        walk_list_items(shelf, &mut list_items);
+        for item in list_items {
+            classify_list_item(item, &mut tracks, &mut dummy_albums, &mut dummy_artists);
+        }
+        return SearchPage {
+            tracks,
+            continuation,
+        };
+    }
+
+    let parsed = parse_search_results(root);
+    let (tracks, continuation) = if !parsed.tracks.is_empty() {
+        let cont = parsed
+            .tracks_continuation
+            .filter(|t| !t.starts_with("params:"));
+        (parsed.tracks, cont)
+    } else {
+        let cont = parsed
+            .videos_continuation
+            .filter(|t| !t.starts_with("params:"));
+        (parsed.videos, cont)
+    };
+    SearchPage {
+        tracks,
+        continuation,
+    }
+}
+
+fn parse_search_suggestions(root: &Value) -> SearchSuggestions {
+    let mut out = SearchSuggestions::default();
+    let Some(contents) = root.get("contents").and_then(Value::as_array) else {
+        return out;
+    };
+    for section in contents {
+        let Some(items) = section
+            .get("searchSuggestionsSectionRenderer")
+            .and_then(|s| s.get("contents"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for entry in items {
+            if let Some(sug) = entry.get("searchSuggestionRenderer") {
+                let text = collect_runs_text(sug.get("suggestion"));
+                if !text.is_empty() {
+                    out.terms.push(SearchSuggestionTerm {
+                        text,
+                        forget_token: None,
+                    });
+                }
+            } else if let Some(hist) = entry.get("historySuggestionRenderer") {
+                let text = collect_runs_text(hist.get("suggestion"));
+                let forget_token = hist
+                    .pointer("/serviceEndpoint/feedbackEndpoint/feedbackToken")
+                    .or_else(|| {
+                        hist.pointer(
+                            "/removeHistoryButton/buttonRenderer/serviceEndpoint/feedbackEndpoint/feedbackToken",
+                        )
+                    })
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if !text.is_empty() {
+                    out.terms.push(SearchSuggestionTerm { text, forget_token });
+                }
+            } else if let Some(item) = entry.get("musicResponsiveListItemRenderer") {
+                classify_list_item_full(
+                    item,
+                    None,
+                    &mut out.tracks,
+                    &mut out.albums,
+                    &mut out.artists,
+                    Some(&mut out.playlists),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn parse_account_info(root: &Value) -> Option<AccountInfo> {
+    fn find_header(val: &Value) -> Option<&Value> {
+        match val {
+            Value::Object(map) => {
+                if let Some(h) = map.get("activeAccountHeaderRenderer") {
+                    return Some(h);
+                }
+                map.values().find_map(find_header)
+            }
+            Value::Array(arr) => arr.iter().find_map(find_header),
+            _ => None,
+        }
+    }
+    let header = find_header(root)?;
+    let name = Some(collect_runs_text(header.get("accountName"))).filter(|s| !s.is_empty());
+    let handle = Some(collect_runs_text(header.get("channelHandle"))).filter(|s| !s.is_empty());
+    let thumbs = parse_thumbnails(header.get("accountPhoto"));
+    let photo_url = crate::model::select_thumbnail(&thumbs, 120)
+        .or_else(|| thumbs.last())
+        .map(|t| t.url.clone());
+    Some(AccountInfo {
+        name,
+        handle,
+        photo_url,
+    })
 }
 
 fn parse_track_detail(requested_id: &str, root: &Value) -> Result<TrackDetail, SourceError> {
@@ -2035,43 +3713,82 @@ fn parse_track_detail(requested_id: &str, root: &Value) -> Result<TrackDetail, S
 }
 
 fn find_header_renderer(root: &Value) -> Option<&Value> {
-    root.get("header")
-        .and_then(|h| {
-            h.get("musicResponsiveHeaderRenderer")
-                .or_else(|| h.get("musicDetailHeaderRenderer"))
-                .or_else(|| h.get("musicImmersiveHeaderRenderer"))
-        })
-        .or_else(|| {
-            let mut found = None;
-            fn search_header<'b>(v: &'b Value, dst: &mut Option<&'b Value>) {
-                if dst.is_some() {
-                    return;
-                }
-                match v {
-                    Value::Object(m) => {
-                        if let Some(h) = m
-                            .get("musicResponsiveHeaderRenderer")
-                            .or_else(|| m.get("musicDetailHeaderRenderer"))
-                            .or_else(|| m.get("musicImmersiveHeaderRenderer"))
-                        {
-                            *dst = Some(h);
+    fn unwrap_editable(h: &Value) -> Option<&Value> {
+        h.get("musicResponsiveHeaderRenderer")
+            .or_else(|| h.get("musicDetailHeaderRenderer"))
+            .or_else(|| h.get("musicImmersiveHeaderRenderer"))
+            .or_else(|| h.get("musicHeaderRenderer"))
+            .or_else(|| {
+                h.get("musicEditablePlaylistDetailHeaderRenderer")
+                    .and_then(|e| e.get("header"))
+                    .and_then(|ih| {
+                        ih.get("musicResponsiveHeaderRenderer")
+                            .or_else(|| ih.get("musicDetailHeaderRenderer"))
+                    })
+            })
+    }
+
+    root.get("header").and_then(unwrap_editable).or_else(|| {
+        let mut found = None;
+        fn search_header<'b>(v: &'b Value, dst: &mut Option<&'b Value>) {
+            if dst.is_some() {
+                return;
+            }
+            match v {
+                Value::Object(m) => {
+                    if let Some(h) = m
+                        .get("musicResponsiveHeaderRenderer")
+                        .or_else(|| m.get("musicDetailHeaderRenderer"))
+                        .or_else(|| m.get("musicImmersiveHeaderRenderer"))
+                        .or_else(|| m.get("musicHeaderRenderer"))
+                    {
+                        *dst = Some(h);
+                        return;
+                    }
+                    if let Some(edit) = m.get("musicEditablePlaylistDetailHeaderRenderer") {
+                        if let Some(ih) = edit.get("header").and_then(|h| {
+                            h.get("musicResponsiveHeaderRenderer")
+                                .or_else(|| h.get("musicDetailHeaderRenderer"))
+                        }) {
+                            *dst = Some(ih);
                             return;
                         }
-                        for child in m.values() {
-                            search_header(child, dst);
-                        }
                     }
-                    Value::Array(a) => {
-                        for child in a {
-                            search_header(child, dst);
-                        }
+                    for child in m.values() {
+                        search_header(child, dst);
                     }
-                    _ => {}
+                }
+                Value::Array(a) => {
+                    for child in a {
+                        search_header(child, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        search_header(root, &mut found);
+        found
+    })
+}
+
+fn find_album_audio_playlist_id(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(pid) = map.get("playlistId").and_then(Value::as_str) {
+                if pid.starts_with("OLAK") {
+                    return Some(pid.to_string());
                 }
             }
-            search_header(root, &mut found);
-            found
-        })
+            for child in map.values() {
+                if let Some(found) = find_album_audio_playlist_id(child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_album_audio_playlist_id),
+        _ => None,
+    }
 }
 
 fn parse_album_detail(album_id: &str, root: &Value) -> Result<AlbumDetail, SourceError> {
@@ -2111,6 +3828,8 @@ fn parse_album_detail(album_id: &str, root: &Value) -> Result<AlbumDetail, Sourc
     }
 
     let thumbnails = parse_thumbnails(header.get("thumbnail"));
+    let audio_playlist_id =
+        find_album_audio_playlist_id(header).or_else(|| find_album_audio_playlist_id(root));
     let mut raw_items = Vec::new();
     walk_list_items(root, &mut raw_items);
 
@@ -2137,6 +3856,7 @@ fn parse_album_detail(album_id: &str, root: &Value) -> Result<AlbumDetail, Sourc
         year,
         thumbnails,
         tracks,
+        audio_playlist_id,
     })
 }
 
@@ -2147,12 +3867,23 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
     let name = collect_runs_text(header.get("title"));
     let description = Some(collect_runs_text(header.get("description"))).filter(|s| !s.is_empty());
     let thumbnails = parse_thumbnails(header.get("thumbnail"));
-    let subscribers = header
+    let sub_btn = header
         .get("subscriptionButton")
-        .and_then(|b| b.get("subscribeButtonRenderer"))
+        .and_then(|b| b.get("subscribeButtonRenderer"));
+    let subscribers = sub_btn
         .and_then(|s| s.get("subscriberCountText"))
         .map(|v| collect_runs_text(Some(v)))
         .filter(|s| !s.is_empty());
+    let subscribed = sub_btn
+        .and_then(|s| s.get("subscribed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let channel_id = sub_btn
+        .and_then(|s| s.get("channelId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| artist_id.starts_with("UC").then(|| artist_id.to_string()));
 
     let mut raw_list = Vec::new();
     walk_list_items(root, &mut raw_list);
@@ -2161,6 +3892,86 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
     let mut dummy_artists = Vec::new();
     for item in raw_list {
         classify_list_item(item, &mut top_tracks, &mut albums, &mut dummy_artists);
+    }
+
+    let mut singles = Vec::new();
+    let mut similar_artists = Vec::new();
+    let mut playlists = Vec::new();
+    let mut albums_browse = None;
+    let mut singles_browse = None;
+
+    let mut seen_albums: HashSet<String> = albums.iter().map(|a| a.id.0.clone()).collect();
+    let mut seen_singles: HashSet<String> = HashSet::new();
+    let mut seen_artists: HashSet<String> = HashSet::new();
+    let mut seen_playlists: HashSet<String> = HashSet::new();
+
+    let mut raw_shelves = Vec::new();
+    walk_shelves(root, &mut raw_shelves);
+    for raw in raw_shelves {
+        let lower = raw.title.trim().to_ascii_lowercase();
+        let is_single_shelf =
+            lower == "singles" || lower.starts_with("singles") || lower.contains("đĩa đơn");
+        let is_album_shelf = !is_single_shelf && lower.contains("album");
+        if let Some(ep) = raw
+            .node
+            .pointer("/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint")
+        {
+            if let Some(bid) = ep.get("browseId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let params = ep
+                    .get("params")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let desc = ArtistReleaseBrowse {
+                    browse_id: bid.to_string(),
+                    params,
+                    single: is_single_shelf,
+                };
+                if is_single_shelf && singles_browse.is_none() {
+                    singles_browse = Some(desc);
+                } else if is_album_shelf && albums_browse.is_none() {
+                    albums_browse = Some(desc);
+                }
+            }
+        }
+
+        let mut two_row = Vec::new();
+        walk_two_row_items(raw.node, &mut two_row);
+        let mut s_tracks = Vec::new();
+        let mut s_albums = Vec::new();
+        let mut s_playlists = Vec::new();
+        let mut s_artists = Vec::new();
+        for card in two_row {
+            classify_two_row_card(
+                card,
+                &mut s_tracks,
+                &mut s_albums,
+                &mut s_playlists,
+                &mut s_artists,
+            );
+        }
+        for mut alb in s_albums {
+            if alb.artists.is_empty() && !name.is_empty() {
+                alb.artists.push(name.clone());
+            }
+            if is_single_shelf {
+                if seen_singles.insert(alb.id.0.clone()) {
+                    singles.push(alb);
+                }
+            } else if seen_albums.insert(alb.id.0.clone()) {
+                albums.push(alb);
+            }
+        }
+        for p in s_playlists {
+            if seen_playlists.insert(p.id.0.clone()) {
+                playlists.push(p);
+            }
+        }
+        for ar in s_artists {
+            if seen_artists.insert(ar.id.0.clone()) {
+                similar_artists.push(ar);
+            }
+        }
     }
 
     let mut two_row = Vec::new();
@@ -2173,7 +3984,11 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
             .and_then(|b| b.get("browseId"))
             .and_then(Value::as_str);
         if let Some(id) = browse_id {
-            if id.starts_with("MPREb_") && !card_title.is_empty() {
+            if id.starts_with("MPREb_")
+                && !card_title.is_empty()
+                && !seen_singles.contains(id)
+                && seen_albums.insert(id.to_string())
+            {
                 let year = Some(collect_runs_text(card.get("subtitle"))).filter(|s| !s.is_empty());
                 let thumbs = parse_thumbnails(card.get("thumbnailRenderer"));
                 albums.push(AlbumSummary {
@@ -2195,6 +4010,15 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
         thumbnails,
         top_tracks,
         albums,
+        extras: Box::new(ArtistDetailExtras {
+            subscribed,
+            channel_id,
+            singles,
+            similar_artists,
+            playlists,
+            albums_browse,
+            singles_browse,
+        }),
     })
 }
 
@@ -2209,6 +4033,7 @@ mod tests {
     struct CapturedRequest {
         url: String,
         headers: Vec<(String, String)>,
+        body: String,
     }
 
     struct MockTransport {
@@ -2233,6 +4058,7 @@ mod tests {
                 .map(|r| CapturedRequest {
                     url: r.url.clone(),
                     headers: r.headers.clone(),
+                    body: r.body.clone(),
                 })
                 .collect()
         }
@@ -2243,7 +4069,7 @@ mod tests {
             &self,
             url: &str,
             headers: &[(&str, &str)],
-            _body: &str,
+            body: &str,
         ) -> Result<HttpResponse, SourceError> {
             self.captured.lock().expect("lock").push(CapturedRequest {
                 url: url.to_string(),
@@ -2251,6 +4077,7 @@ mod tests {
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
+                body: body.to_string(),
             });
             self.posts
                 .lock()
@@ -2353,6 +4180,20 @@ mod tests {
                               }
                             }
                           ]
+                        }
+                      },
+                      {
+                        "musicShelfRenderer": {
+                          "title": { "runs": [{ "text": "Videos" }] },
+                          "contents": [{
+                            "musicResponsiveListItemRenderer": {
+                              "playlistItemData": { "videoId": "MV_HOXWN1" },
+                              "flexColumns": [
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Yeu Mot Nguoi Co Le (MV)" }] } } },
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lou Hoang" }, { "text": " • " }, { "text": "4:20" }] } } }
+                              ]
+                            }
+                          }]
                         }
                       }]
                     }
@@ -3137,6 +4978,20 @@ mod tests {
                                                 }
                                             ]
                                         }
+                                    },
+                                    {
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Videos" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "MV_SONTUNG_1" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Cơn Mưa Xa Dần (MV)" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Sơn Tùng M-TP" }, { "text": " • " }, { "text": "3:55" }] } } }
+                                                    ]
+                                                }
+                                            }]
+                                        }
                                     }]
                                 }
                             }
@@ -3350,6 +5205,1432 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert!(captured[0].url.contains("/youtubei/v1/next"));
         assert!(captured[1].url.contains("/youtubei/v1/next"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parses_home_chips_and_continuation() {
+        let home_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "header": {
+                                        "chipCloudRenderer": {
+                                            "chips": [
+                                                {
+                                                    "chipCloudChipRenderer": {
+                                                        "text": { "runs": [{ "text": "Relax" }] },
+                                                        "isSelected": false,
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "params": "chip_relax" }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipCloudChipRenderer": {
+                                                        "text": { "runs": [{ "text": "Energize" }] },
+                                                        "isSelected": true
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Listen again" }] },
+                                                    "strapline": { "runs": [{ "text": "YOU" }] },
+                                                    "thumbnail": {
+                                                        "musicThumbnailRenderer": {
+                                                            "thumbnail": {
+                                                                "thumbnails": [{ "url": "https://img/av.jpg", "width": 88, "height": 88 }]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Home Song" }] },
+                                                    "subtitle": { "runs": [{ "text": "Artist H" }] },
+                                                    "navigationEndpoint": { "watchEndpoint": { "videoId": "H_1" } }
+                                                }
+                                            }]
+                                        }
+                                    }],
+                                    "continuations": [{
+                                        "nextContinuationData": { "continuation": "HOME_CONT_1" }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let cont_body = json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [{
+                        "musicCarouselShelfRenderer": {
+                            "header": {
+                                "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "More picks" }] }
+                                }
+                            },
+                            "contents": [{
+                                "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [{ "text": "Next Artist" }] },
+                                    "subtitle": { "runs": [{ "text": "1M subscribers" }] },
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": { "browseId": "UC_ART_1" }
+                                    }
+                                }
+                            }]
+                        }
+                    }],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "HOME_CONT_2" }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("home_cont");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: home_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: cont_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let home = client.get_home_page(Some("chip_relax")).expect("home");
+        assert_eq!(home.chips.len(), 2);
+        assert_eq!(home.chips[0].params.as_deref(), Some("chip_relax"));
+        assert!(home.chips[1].selected);
+        assert_eq!(home.continuation.as_deref(), Some("HOME_CONT_1"));
+        assert_eq!(home.sections[0].strapline.as_deref(), Some("YOU"));
+        assert_eq!(
+            home.sections[0].strap_thumb.as_deref(),
+            Some("https://img/av.jpg")
+        );
+
+        let next = client
+            .get_home_continuation("HOME_CONT_1")
+            .expect("home cont");
+        assert_eq!(next.continuation.as_deref(), Some("HOME_CONT_2"));
+        assert_eq!(next.sections[0].artists.len(), 1);
+        assert_eq!(next.sections[0].artists[0].id.0, "UC_ART_1");
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parses_mood_categories_and_mood_playlists() {
+        let moods_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "header": {
+                                                "gridHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Moods & moments" }] }
+                                                }
+                                            },
+                                            "items": [{
+                                                "musicNavigationButtonRenderer": {
+                                                    "buttonText": { "runs": [{ "text": "Chill" }] },
+                                                    "solid": { "leftStripeColor": 0xFF4C_AC4Cu64 },
+                                                    "clickCommand": {
+                                                        "browseEndpoint": {
+                                                            "browseId": "FEmusic_moods_and_genres_category",
+                                                            "params": "ggMPOg1uX2NoaWxs"
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let category_body = json!({
+            "header": {
+                "musicHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Chill" }] }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "header": {
+                                                "gridHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Playlists" }] }
+                                                }
+                                            },
+                                            "items": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Chilled Hits" }] },
+                                                    "subtitle": { "runs": [{ "text": "YouTube Music" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "RDCLAK5uy_chill" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("moods");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: moods_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: category_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let groups = client.get_mood_categories().expect("mood groups");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "Moods & moments");
+        assert_eq!(groups[0].moods[0].title, "Chill");
+        assert_eq!(groups[0].moods[0].params, "ggMPOg1uX2NoaWxs");
+        assert_eq!(groups[0].moods[0].color, 0xFF4C_AC4C);
+
+        let page = client
+            .get_mood_playlists("ggMPOg1uX2NoaWxs")
+            .expect("mood page");
+        assert_eq!(page.title, "Chill");
+        assert_eq!(page.sections.len(), 1);
+        assert_eq!(page.sections[0].playlists[0].id.0, "RDCLAK5uy_chill");
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parses_search_suggestions_scoped_search_and_continuation() {
+        let suggest_body = json!({
+            "contents": [
+                {
+                    "searchSuggestionsSectionRenderer": {
+                        "contents": [
+                            {
+                                "historySuggestionRenderer": {
+                                    "suggestion": { "runs": [{ "text": "midnight city" }] },
+                                    "serviceEndpoint": {
+                                        "feedbackEndpoint": { "feedbackToken": "FB_TOK_1" }
+                                    }
+                                }
+                            },
+                            {
+                                "searchSuggestionRenderer": {
+                                    "suggestion": { "runs": [{ "text": "midnight sky" }] }
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "searchSuggestionsSectionRenderer": {
+                        "contents": [
+                            {
+                                "musicResponsiveListItemRenderer": {
+                                    "flexColumns": [
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Midnight City" }] } } },
+                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song" }, { "text": " • " }, { "text": "M83" }] } } }
+                                    ],
+                                    "playlistItemData": { "videoId": "VID_SUG_1" }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+        let scoped_body = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Songs" }] },
+                                                "bottomEndpoint": {
+                                                    "searchEndpoint": { "params": "SONGS_MORE_P" }
+                                                },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lib Track" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist L" }, { "text": " • " }, { "text": "3:15" }] } } }
+                                                        ],
+                                                        "playlistItemData": { "videoId": "LIB_1" }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Videos" }] },
+                                                "continuations": [{
+                                                    "nextContinuationData": { "continuation": "VID_CONT_1" }
+                                                }],
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Lib Video" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist V" }, { "text": " • " }, { "text": "4:00" }] } } }
+                                                        ],
+                                                        "playlistItemData": { "videoId": "VID_1" }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let cont_body = json!({
+            "continuationContents": {
+                "musicShelfContinuation": {
+                    "contents": [{
+                        "musicResponsiveListItemRenderer": {
+                            "flexColumns": [
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Page Two Track" }] } } },
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist P" }, { "text": " • " }, { "text": "2:45" }] } } }
+                            ],
+                            "playlistItemData": { "videoId": "PAGE_2" }
+                        }
+                    }],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "NEXT_PAGE_3" }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("search_ext");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: suggest_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: json!({ "feedbackResponses": [{ "isProcessed": true }] }).to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: scoped_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: cont_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tLOGIN_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+
+        let sug = client.get_search_suggestions("midnight").expect("suggest");
+        assert_eq!(sug.terms.len(), 2);
+        assert_eq!(sug.terms[0].text, "midnight city");
+        assert_eq!(sug.terms[0].forget_token.as_deref(), Some("FB_TOK_1"));
+        assert_eq!(sug.terms[1].forget_token, None);
+        assert_eq!(sug.tracks[0].id.0, "VID_SUG_1");
+
+        client.forget_search_suggestion("FB_TOK_1").expect("forget");
+
+        let lib = client
+            .search_scoped("lib", SearchScope::Library)
+            .expect("scoped lib");
+        assert_eq!(lib.tracks.len(), 1);
+        assert_eq!(lib.videos.len(), 1);
+        assert_eq!(lib.videos[0].id.0, "VID_1");
+        assert_eq!(
+            lib.tracks_continuation.as_deref(),
+            Some("params:SONGS_MORE_P")
+        );
+        assert_eq!(lib.videos_continuation.as_deref(), Some("VID_CONT_1"));
+
+        let page = client
+            .get_search_continuation("lib", "VID_CONT_1")
+            .expect("cont");
+        assert_eq!(page.tracks.len(), 1);
+        assert_eq!(page.tracks[0].id.0, "PAGE_2");
+        assert_eq!(page.continuation.as_deref(), Some("NEXT_PAGE_3"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn fetches_related_account_info_and_uploads() {
+        let next_body = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "title": "Related",
+                                    "endpoint": { "browseEndpoint": { "browseId": "MPTRt_RELATED_1" } }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let related_browse = json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{
+                        "musicCarouselShelfRenderer": {
+                            "header": {
+                                "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "You might also like" }] }
+                                }
+                            },
+                            "contents": [{
+                                "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [{ "text": "Similar Song" }] },
+                                    "subtitle": { "runs": [{ "text": "Artist R" }] },
+                                    "navigationEndpoint": { "watchEndpoint": { "videoId": "REL_1" } }
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+        let account_body = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Test Listener" }] },
+                                    "channelHandle": { "runs": [{ "text": "@testlistener" }] },
+                                    "accountPhoto": {
+                                        "thumbnails": [
+                                            { "url": "https://img/a64.jpg", "width": 64, "height": 64 },
+                                            { "url": "https://img/a256.jpg", "width": 256, "height": 256 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+        let uploads_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Uploaded Track" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Indie Me" }, { "text": " • " }, { "text": "3:01" }] } } }
+                                                    ],
+                                                    "playlistItemData": { "videoId": "UP_1" }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("rel_acc_up");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: next_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: related_browse.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: account_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: uploads_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        assert!(client.get_account_info().expect("anon account").is_none());
+        assert!(matches!(
+            client.get_uploaded_songs(),
+            Err(SourceError::AuthRequired)
+        ));
+
+        let rel = client
+            .get_related(&TrackId("SONG_1".to_string()))
+            .expect("related");
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].tracks[0].id.0, "REL_1");
+
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tLOGIN_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+        let acc = client.get_account_info().expect("acc").expect("some acc");
+        assert_eq!(acc.name.as_deref(), Some("Test Listener"));
+        assert_eq!(acc.handle.as_deref(), Some("@testlistener"));
+        assert_eq!(acc.photo_url.as_deref(), Some("https://img/a256.jpg"));
+
+        let uploads = client.get_uploaded_songs().expect("uploads");
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].id.0, "UP_1");
+        assert_eq!(uploads[0].duration_secs, Some(181));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn fetches_library_albums_artists_and_artist_releases_with_shelves() {
+        let albums_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "items": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Saved Album" }] },
+                                                    "subtitle": { "runs": [{ "text": "Artist A" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "MPREb_LIB_1" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let artists_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Sub Artist" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "2M subscribers" }] } } }
+                                                    ],
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "UC_SUB_1" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let artist_detail_body = json!({
+            "header": {
+                "musicImmersiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Full Artist" }] },
+                    "subscriptionButton": {
+                        "subscribeButtonRenderer": {
+                            "channelId": "UC_CH_99",
+                            "subscribed": true,
+                            "subscriberCountText": { "runs": [{ "text": "5M" }] }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Albums" }] },
+                                                        "moreContentButton": {
+                                                            "buttonRenderer": {
+                                                                "navigationEndpoint": {
+                                                                    "browseEndpoint": {
+                                                                        "browseId": "MPAD_ALBUMS",
+                                                                        "params": "ALB_PARAMS"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Studio One" }] },
+                                                        "subtitle": { "runs": [{ "text": "2024" }] },
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_S1" } }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Singles & EPs" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Single Track" }] },
+                                                        "subtitle": { "runs": [{ "text": "2025" }] },
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_SG1" } }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Fans might also like" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Peer Artist" }] },
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_PEER_1" } }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let releases_page_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "gridRenderer": {
+                                            "items": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Older Album" }] },
+                                                    "subtitle": { "runs": [{ "text": "2021" }] },
+                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_OLD" } }
+                                                }
+                                            }],
+                                            "continuations": [{
+                                                "nextContinuationData": { "continuation": "REL_CONT_2" }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("lib_albums_artists");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: albums_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: artists_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: artist_detail_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: releases_page_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        assert!(matches!(
+            client.get_library_albums(),
+            Err(SourceError::AuthRequired)
+        ));
+        assert!(matches!(
+            client.get_library_artists(),
+            Err(SourceError::AuthRequired)
+        ));
+
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tLOGIN_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+
+        let lib_albums = client.get_library_albums().expect("lib albums");
+        assert_eq!(lib_albums.len(), 1);
+        assert_eq!(lib_albums[0].id.0, "MPREb_LIB_1");
+
+        let lib_artists = client.get_library_artists().expect("lib artists");
+        assert_eq!(lib_artists.len(), 1);
+        assert_eq!(lib_artists[0].id.0, "UC_SUB_1");
+
+        let artist = client
+            .get_artist(&ArtistId("UC_CH_99".to_string()))
+            .expect("artist");
+        assert!(artist.extras.subscribed);
+        assert_eq!(artist.extras.channel_id.as_deref(), Some("UC_CH_99"));
+        assert_eq!(artist.albums.len(), 1);
+        assert_eq!(artist.albums[0].id.0, "MPREb_S1");
+        assert_eq!(artist.extras.singles.len(), 1);
+        assert_eq!(artist.extras.singles[0].id.0, "MPREb_SG1");
+        assert_eq!(artist.extras.similar_artists.len(), 1);
+        assert_eq!(artist.extras.similar_artists[0].id.0, "UC_PEER_1");
+        let rel_src = artist.extras.albums_browse.expect("albums browse");
+        assert_eq!(rel_src.browse_id, "MPAD_ALBUMS");
+        assert_eq!(rel_src.params, "ALB_PARAMS");
+
+        let rel_page = client
+            .get_artist_releases(&rel_src.browse_id, &rel_src.params, None)
+            .expect("releases page");
+        assert_eq!(rel_page.albums.len(), 1);
+        assert_eq!(rel_page.albums[0].id.0, "MPREb_OLD");
+        assert_eq!(rel_page.continuation.as_deref(), Some("REL_CONT_2"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn saves_subscribes_rates_and_manages_playlists() {
+        let playlist_detail_body = json!({
+            "header": {
+                "musicEditablePlaylistDetailHeaderRenderer": {
+                    "header": {
+                        "musicResponsiveHeaderRenderer": {
+                            "title": { "runs": [{ "text": "My Owned List" }] }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicPlaylistShelfRenderer": {
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song One" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist O" }] } } }
+                                                    ],
+                                                    "playlistItemData": {
+                                                        "videoId": "VID_O1",
+                                                        "playlistSetVideoId": "SET_ID_1"
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let album_detail_body = json!({
+            "header": {
+                "musicResponsiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Saveable Album" }] },
+                    "buttons": [{
+                        "musicPlayButtonRenderer": {
+                            "playNavigationEndpoint": {
+                                "watchPlaylistEndpoint": { "playlistId": "OLAK5uy_SAV" }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let rating_next_body = json!({
+            "playerOverlays": {
+                "playerOverlayRenderer": {
+                    "actions": [{
+                        "likeButtonRenderer": {
+                            "likeStatus": "DISLIKE"
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("playlist_crud_rating");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // save_playlist_to_library
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // set_subscription
+            HttpResponse {
+                status: 200,
+                body: rating_next_body.to_string(),
+            }, // get_track_rating
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // set_track_rating
+            HttpResponse {
+                status: 200,
+                body: json!({ "playlistId": "PL_NEW_1" }).to_string(),
+            }, // create_playlist
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // edit_playlist
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // add_playlist_items
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // move_playlist_item
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // remove_playlist_items
+            HttpResponse {
+                status: 200,
+                body: json!({}).to_string(),
+            }, // delete_playlist
+            HttpResponse {
+                status: 200,
+                body: playlist_detail_body.to_string(),
+            }, // get_playlist
+            HttpResponse {
+                status: 200,
+                body: album_detail_body.to_string(),
+            }, // get_album
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tLOGIN_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+
+        client
+            .save_playlist_to_library("VLPL_123", true)
+            .expect("save pl");
+        client.set_subscription("UC_SUB_99", true).expect("sub");
+        assert_eq!(
+            client
+                .get_track_rating(&TrackId("V_1".to_string()))
+                .expect("rating"),
+            Some(TrackRating::Dislike)
+        );
+        client
+            .set_track_rating(&TrackId("V_1".to_string()), TrackRating::Dislike)
+            .expect("set dislike");
+
+        let created = client
+            .create_playlist("Roadtrip", &["V_1".to_string()])
+            .expect("create");
+        assert_eq!(created.0, "PL_NEW_1");
+
+        client
+            .edit_playlist(&created, "Roadtrip 2", "Desc", Some("PUBLIC"))
+            .expect("edit");
+        client
+            .add_playlist_items(&created, &["V_2".to_string()], true)
+            .expect("add");
+        client
+            .move_playlist_item(&created, "SET_ID_1", Some("SET_ID_2"))
+            .expect("move");
+        client
+            .remove_playlist_items(&created, &[("V_1".to_string(), "SET_ID_1".to_string())])
+            .expect("remove");
+        client.delete_playlist(&created).expect("delete");
+
+        let detail = client.get_playlist(&created).expect("playlist detail");
+        assert!(detail.owned);
+        assert_eq!(detail.title, "My Owned List");
+        assert_eq!(detail.set_video_ids, vec![Some("SET_ID_1".to_string())]);
+
+        let alb = client
+            .get_album(&AlbumId("MPREb_1".to_string()))
+            .expect("album");
+        assert_eq!(alb.audio_playlist_id.as_deref(), Some("OLAK5uy_SAV"));
+
+        let captured = client.transport.captured();
+        assert!(captured[0].url.contains("/like/like"));
+        assert!(captured[1].url.contains("/subscription/subscribe"));
+        assert!(captured[2].url.contains("/youtubei/v1/next"));
+        assert!(captured[3].url.contains("/like/dislike"));
+        assert!(captured[4].url.contains("/playlist/create"));
+        assert!(captured[5].url.contains("/browse/edit_playlist"));
+        assert!(captured[9].url.contains("/playlist/delete"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn applies_locale_hl_gl_to_innertube_context_and_cache() {
+        let explore_us = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Charts US" }] }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "US Top 100" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "PL_US_100" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let explore_vn = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Bảng xếp hạng VN" }] }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Top 100 Vietnam" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "browseId": "PL_VN_100" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("locale_hl_gl");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: explore_us.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: explore_vn.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let us_feed = client.get_explore().expect("us explore");
+        assert_eq!(us_feed.sections[0].title, "Charts US");
+
+        client.set_locale("vi", "VN");
+        let vn_feed = client.get_explore().expect("vn explore");
+        assert_eq!(vn_feed.sections[0].title, "Bảng xếp hạng VN");
+
+        let captured = client.transport.captured();
+        assert_eq!(captured.len(), 2);
+        let body0: Value = serde_json::from_str(&captured[0].body).expect("json 0");
+        assert_eq!(body0["context"]["client"]["hl"], "en");
+        assert_eq!(body0["context"]["client"]["gl"], "US");
+        let body1: Value = serde_json::from_str(&captured[1].body).expect("json 1");
+        assert_eq!(body1["context"]["client"]["hl"], "vi");
+        assert_eq!(body1["context"]["client"]["gl"], "VN");
+        assert!(captured[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Accept-Language" && v == "vi-VN,vi;q=0.9"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn rejects_wrong_artist_mv_and_prefers_videos_shelf_in_counterpart_fallback() {
+        let mk = |id: &str, title: &str, artist: &str, dur: u32| TrackSummary {
+            id: TrackId(id.to_string()),
+            title: title.to_string(),
+            artists: vec![artist.to_string()],
+            artist_refs: Vec::new(),
+            album: None,
+            duration_secs: Some(dur),
+            thumbnails: Vec::new(),
+        };
+
+        let wrong_artist_candidates = vec![mk(
+            "WRONG_MV_01",
+            "Blinding Lights (Official Music Video)",
+            "Someone Else",
+            210,
+        )];
+        let rejected = pick_best_music_video_candidate(
+            "J7p4bzqLvCw",
+            "Blinding Lights",
+            Some("The Weeknd"),
+            Some(200),
+            &wrong_artist_candidates,
+        );
+        assert_eq!(rejected, None, "wrong-artist OMV must not pass");
+
+        let cache_dir = temp_cache_dir("ytm-counterpart-videos-shelf");
+        let _ = fs::remove_dir_all(&cache_dir);
+        let empty_next = json!({ "contents": {} }).to_string();
+        let mixed_search = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Songs" }] },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "J7p4bzqLvCw" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Blinding Lights" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Weeknd" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Videos" }] },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "4NRXx6U8ABQ" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Blinding Lights (Official Music Video)" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "The Weeknd" }, { "text": " • " }, { "text": "4:23" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string();
+
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: empty_next,
+            },
+            HttpResponse {
+                status: 200,
+                body: mixed_search,
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let picked = client
+            .resolve_counterpart(
+                &TrackId("J7p4bzqLvCw".to_string()),
+                Some("Blinding Lights (feat. Someone)"),
+                Some("The Weeknd"),
+                Some(200),
+            )
+            .expect("resolve counterpart")
+            .expect("should resolve OMV from Videos shelf even when Songs is non-empty");
+        assert_eq!(picked.video_id.as_deref(), Some("4NRXx6U8ABQ"));
+        let captured = client.transport.captured();
+        let search_body: Value = serde_json::from_str(&captured[1].body).expect("search body");
+        assert_eq!(search_body["query"], "Blinding Lights The Weeknd");
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parses_home_immersive_shelf_and_continuation_item_renderer_with_ctoken_url() {
+        let cache_dir = temp_cache_dir("home-immersive-cont");
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let home_body = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicImmersiveCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Mixed for you" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Supermix" }] },
+                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLRDM" } }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": {
+                                                    "continuationCommand": {
+                                                        "token": "HOME+TOKEN/1="
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let cont_body = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {
+                            "musicCarouselShelfRenderer": {
+                                "header": {
+                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                        "title": { "runs": [{ "text": "More picks" }] }
+                                    }
+                                },
+                                "contents": [{
+                                    "musicTwoRowItemRenderer": {
+                                        "title": { "runs": [{ "text": "Chill Mix" }] },
+                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLCHILL" } }
+                                    }
+                                }]
+                            }
+                        },
+                        {
+                            "continuationItemRenderer": {
+                                "continuationEndpoint": {
+                                    "continuationCommand": {
+                                        "token": "HOME_TOKEN_2"
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: home_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: cont_body.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let feed = client.get_home_page(None).expect("home feed");
+        assert_eq!(feed.sections.len(), 1);
+        assert_eq!(feed.sections[0].title, "Mixed for you");
+        assert_eq!(feed.continuation.as_deref(), Some("HOME+TOKEN/1="));
+
+        let next = client
+            .get_home_continuation("HOME+TOKEN/1=")
+            .expect("home continuation");
+        assert_eq!(next.sections.len(), 1);
+        assert_eq!(next.sections[0].title, "More picks");
+        assert_eq!(next.continuation.as_deref(), Some("HOME_TOKEN_2"));
+
+        let captured = client.transport.captured();
+        assert!(captured[1]
+            .url
+            .contains("ctoken=HOME%2BTOKEN%2F1%3D&continuation=HOME%2BTOKEN%2F1%3D&type=next"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn extracts_top_result_artist_from_music_card_shelf_before_other_artists() {
+        let body = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCardShelfRenderer": {
+                                                "title": {
+                                                    "runs": [{
+                                                        "text": "TWICE",
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "UCzgxx_DM2Dcb9Y1spb9mUJA" }
+                                                        }
+                                                    }]
+                                                },
+                                                "subtitle": {
+                                                    "runs": [{ "text": "Artist • 18.5M monthly audience" }]
+                                                },
+                                                "thumbnail": {
+                                                    "musicThumbnailRenderer": {
+                                                        "thumbnail": {
+                                                            "thumbnails": [{ "url": "https://img.example/twice.jpg", "width": 544, "height": 544 }]
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Artists" }] },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "UC_OTHER_TWICE" }
+                                                        },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "twice (other)" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist" }] } } }
+                                                        ]
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let parsed = parse_search_results(&body);
+        assert_eq!(parsed.artists.len(), 2);
+        assert_eq!(parsed.artists[0].name, "TWICE");
+        assert_eq!(parsed.artists[0].id.0, "UCzgxx_DM2Dcb9Y1spb9mUJA");
+        assert_eq!(parsed.artists[1].id.0, "UC_OTHER_TWICE");
+    }
+
+    #[test]
+    fn enriches_search_with_videos_filter_when_unfiltered_has_no_videos_shelf() {
+        let unfiltered_no_videos = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Songs" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "SONG_TWICE_1" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "What is Love?" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "TWICE" }, { "text": " • " }, { "text": "3:28" }] } } }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let videos_filtered = json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Music videos" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "i0p1bmr0EmE" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "TWICE \"What is Love?\" M/V" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "TWICE" }, { "text": " • " }, { "text": "3:43" }] } } }
+                                                    ]
+                                                }
+                                            }],
+                                            "continuations": [{
+                                                "nextContinuationData": { "continuation": "VIDEO_NEXT_PAGE_1" }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("yourust_video_enrich_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: unfiltered_no_videos.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: videos_filtered.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let res = client
+            .search("twice what is love")
+            .expect("video enriched search");
+        assert_eq!(res.tracks.len(), 1);
+        assert_eq!(res.videos.len(), 1);
+        assert_eq!(res.videos[0].id.0, "i0p1bmr0EmE");
+        assert_eq!(res.videos[0].duration_secs, Some(223));
+        assert_eq!(
+            res.videos_continuation.as_deref(),
+            Some("VIDEO_NEXT_PAGE_1")
+        );
 
         let _ = fs::remove_dir_all(&cache_dir);
     }
