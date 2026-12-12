@@ -19,8 +19,7 @@
 ## Ghi công & Nguồn giao diện UI/UX
 
 - Phần giao diện người dùng (UI/UX) trong [`crates/yourust-egui`](crates/yourust-egui) — bao gồm bố cục cửa sổ, hệ thống 30+ theme, trình hiển thị karaoke lyrics (hiệu ứng nốt nhạc/chữ theo nhịp, theme preset), shader nền, biểu tượng và các tệp bản địa hóa giao diện — được lấy và chuyển thể trực tiếp từ dự án mã nguồn mở **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (giấy phép GPL-3.0, xem [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)).
-- Các crate backend xử lý nguồn nhạc, phát âm thanh/video, tải & đồng bộ lời bài hát, phiên âm và tích hợp Windows (`yourust-source`, `yourust-player`, `yourust-lyrics`, `yourust-translit`, `yourust-platform`) do YouRust phát triển và nối vào UI qua [`crates/yourust-egui/src/backend.rs`](crates/yourust-egui/src/backend.rs), đồng thời có tham khảo cách tối ưu luồng InnerTube trực tiếp từ `grapedjuice/ytm-rs`.
-
+- Các crate backend xử lý nguồn nhạc, phát âm thanh/video, tải & đồng bộ lời bài hát, phiên âm và tích hợp Windows (`yourust-source`, `yourust-player`, `yourust-lyrics`, `yourust-translit`, `yourust-platform`) do YouRust phát triển và nối vào UI qua [`crates/yourust-egui/src/backend.rs`](crates/yourust-egui/src/backend.rs).
 ## Yêu cầu chạy thực tế
 
 - Đặt `libmpv-2.dll`, `yt-dlp.exe` và `WebView2Loader.dll` (cho cửa sổ đăng nhập WebView2 nếu cần) vào thư mục `bin/` trên máy trước khi đóng gói hoặc cạnh file `.exe` / trong `PATH`. Các file nhị phân, thư viện DLL, gói nén (`bin/`, `dist/`, `*.dll`, `*.exe`, `*.zip`) và cookie/token không được đẩy lên Git.
