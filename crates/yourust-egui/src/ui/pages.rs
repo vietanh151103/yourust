@@ -2119,6 +2119,10 @@ impl SettingsTab {
             TabIcon::Path(d) => super::vector::lucide(ui, d, center, size, color),
         }
     }
+
+    fn is_unavailable(self) -> bool {
+        matches!(self, Self::Downloads)
+    }
 }
 
 /// What Settings' search box is looking for, for the frame being drawn. Only Settings
@@ -2547,6 +2551,7 @@ fn settings_nav_row(ui: &mut Ui, tab: SettingsTab, selected: bool, chevron: bool
         ui.painter().rect_filled(rect, theme::corner(8.0), theme::glass(0.05 * h + 0.09 * s));
     }
     let color = theme::lerp_color(theme::text_dim(), theme::text(), h.max(s));
+    let color = if tab.is_unavailable() { theme::with_alpha(color, 0.55) } else { color };
     tab.paint_icon(ui, pos2(rect.left() + 20.0, rect.center().y), 16.0, theme::lerp_color(color, accent, s));
     ui.painter().galley(pos2(rect.left() + 40.0, rect.center().y - text.size().y / 2.0), text, color);
     if chevron {
@@ -2721,8 +2726,11 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.autoplay, tr!("settings-autoplay"));
         });
         divider(ui);
-        setting_row(ui, tr!("settings-pick-up-queue"), Some(tr!("settings-pick-up-queue-desc")), |ui| {
-            toggle(ui, &mut app.pick_up_queue, tr!("settings-pick-up-queue"));
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-pick-up-queue"), Some(tr!("settings-pick-up-queue-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-pick-up-queue"));
+            });
         });
         divider(ui);
         setting_row(ui, tr!("settings-resume-on-open"), Some(tr!("settings-resume-on-open-desc")), |ui| {
@@ -2743,58 +2751,32 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        // Off (and shown off) while crossfade is on: songs overlap rather than chaining end to end.
-        ui.add_enabled_ui(!app.crossfade, |ui| {
+        unavailable_setting(ui, |ui| {
             setting_row(ui, tr!("settings-gapless-playback"), Some(tr!("settings-gapless-playback-desc")), |ui| {
-                let mut on = !app.crossfade && app.gapless;
-                if toggle(ui, &mut on, tr!("settings-gapless-playback")).changed() {
-                    app.gapless = on;
-                    app.set_gapless();
-                }
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-gapless-playback"));
             });
         });
         divider(ui);
-        setting_row(ui, tr!("settings-crossfade-songs"), Some(tr!("settings-crossfade-songs-desc")), |ui| {
-            if toggle(ui, &mut app.crossfade, tr!("settings-crossfade-songs")).changed() {
-                app.set_crossfade();
-            }
-        });
-        if app.crossfade {
-            divider(ui);
-            setting_row_wide(ui, tr!("settings-crossfade-length"), None, SLIDER_W, |ui| {
-                if seconds_slider(ui, &mut app.crossfade_secs, 1..=super::CROSSFADE_MAX, tr!("settings-crossfade-length")).changed() {
-                    app.set_crossfade();
-                }
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-crossfade-songs"), Some(tr!("settings-crossfade-songs-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-crossfade-songs"));
             });
-            divider(ui);
-            let title = tr!("settings-crossfade-style");
-            setting_row(ui, title, Some(tr!("settings-crossfade-style-desc")), |ui| {
-                let btn = dropdown_button(ui, app.crossfade_style.label(), 160.0, title);
-                widgets::menu_popup(&btn).show(|ui| {
-                    widgets::menu_body(ui, 160.0);
-                    for style in crate::audio::CrossfadeStyle::ALL {
-                        if option_row(ui, style.label(), style == app.crossfade_style).clicked() {
-                            app.crossfade_style = style;
-                            app.audio.set_crossfade_style(style);
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            divider(ui);
-            setting_row(ui, tr!("settings-crossfade-when-skipping"), Some(tr!("settings-crossfade-when-skipping-desc")), |ui| {
-                toggle(ui, &mut app.crossfade_skips, tr!("settings-crossfade-when-skipping"));
-            });
-        }
-        divider(ui);
-        setting_row(ui, tr!("settings-skip-silence"), Some(tr!("settings-skip-silence-desc")), |ui| {
-            if toggle(ui, &mut app.skip_silence, tr!("settings-skip-silence")).changed() {
-                app.audio.set_skip_silence(app.skip_silence);
-            }
         });
         divider(ui);
-        setting_row(ui, tr!("settings-keep-screen-on"), Some(tr!("settings-keep-screen-on-desc")), |ui| {
-            toggle(ui, &mut app.keep_screen_on, tr!("settings-keep-screen-on"));
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-skip-silence"), Some(tr!("settings-skip-silence-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-skip-silence"));
+            });
+        });
+        divider(ui);
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-keep-screen-on"), Some(tr!("settings-keep-screen-on-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-keep-screen-on"));
+            });
         });
     });
 }
@@ -2808,10 +2790,11 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, tr!("settings-show-podcasts"), Some(tr!("settings-show-podcasts-desc")), |ui| {
-            if toggle(ui, &mut app.show_podcasts, tr!("settings-show-podcasts")).changed() {
-                app.set_show_podcasts();
-            }
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-show-podcasts"), Some(tr!("settings-show-podcasts-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-show-podcasts"));
+            });
         });
         divider(ui);
         setting_row(ui, tr!("settings-show-comments"), Some(tr!("settings-show-comments-desc")), |ui| {
@@ -2820,14 +2803,10 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        // Only with hiding on: it's off (and shown off) until then.
-        ui.add_enabled_ui(app.hide_explicit, |ui| {
+        unavailable_setting(ui, |ui| {
             setting_row(ui, tr!("settings-use-youtubes-restricted-mode"), Some(tr!("settings-use-youtubes-restricted-mode-desc")), |ui| {
-                let mut on = app.hide_explicit && app.restricted_mode;
-                if toggle(ui, &mut on, tr!("settings-use-youtubes-restricted-mode")).changed() {
-                    app.restricted_mode = on;
-                    app.set_hide_explicit();
-                }
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-use-youtubes-restricted-mode"));
             });
         });
     });
@@ -2901,16 +2880,18 @@ fn settings_sound(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
-        setting_row(ui, tr!("settings-fade-when-pausing"), Some(tr!("settings-fade-when-pausing-desc")), |ui| {
-            if toggle(ui, &mut app.pause_fade, tr!("settings-fade-when-pausing")).changed() {
-                app.audio.set_pause_fade(app.pause_fade);
-            }
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-fade-when-pausing"), Some(tr!("settings-fade-when-pausing-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-fade-when-pausing"));
+            });
         });
         divider(ui);
-        setting_row(ui, tr!("settings-high-quality-audio"), Some(tr!("settings-high-quality-audio-desc")), |ui| {
-            if toggle(ui, &mut app.high_quality, tr!("settings-high-quality-audio")).changed() {
-                app.backend.set_high_quality(app.high_quality);
-            }
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-high-quality-audio"), Some(tr!("settings-high-quality-audio-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-high-quality-audio"));
+            });
         });
         divider(ui);
         stereo_settings(app, ui);
@@ -2920,11 +2901,12 @@ fn settings_sound(app: &mut App, ui: &mut Ui) {
             play_on_picker(app, ui);
         });
         divider(ui);
-        let label = tr!("settings-local-network");
-        setting_row(ui, label, Some(tr!("settings-local-network-desc")), |ui| {
-            if toggle(ui, &mut app.local_network, label).changed() {
-                app.set_local_network();
-            }
+        unavailable_setting(ui, |ui| {
+            let label = tr!("settings-local-network");
+            setting_row(ui, label, Some(tr!("settings-local-network-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, label);
+            });
         });
     });
 }
@@ -2961,8 +2943,11 @@ fn settings_videos(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.ambient_light, tr!("settings-ambient-light"));
         });
         divider(ui);
-        setting_row(ui, tr!("settings-animated-covers"), Some(tr!("settings-animated-covers-desc")), |ui| {
-            toggle(ui, &mut app.animated_covers, tr!("settings-animated-covers"));
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-animated-covers"), Some(tr!("settings-animated-covers-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-animated-covers"));
+            });
         });
         divider(ui);
         setting_row(ui, tr!("settings-hide-videos-in-search"), Some(tr!("settings-hide-videos-in-search-desc")), |ui| {
@@ -2979,100 +2964,60 @@ fn settings_videos(app: &mut App, ui: &mut Ui) {
 
 /// Settings › Downloads.
 fn settings_downloads(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, tr!("settings-downloads"), None, Some(tr!("settings-downloads-note")), |ui| {
-        let folder = crate::downloads::folder().display().to_string();
-        setting_row(ui, tr!("settings-download-folder"), Some(&folder), |ui| {
-            if pill(ui, tr!("settings-change"), None, false).clicked() {
-                crate::downloads::pick_folder(ui.ctx());
-            }
-            ui.add_space(6.0);
-            if pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false).clicked() {
-                crate::downloads::open_folder();
-            }
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-download-liked"), Some(tr!("settings-download-liked-desc")), |ui| {
-            let mut on = app.download_liked;
-            if toggle(ui, &mut on, tr!("settings-download-liked")).changed() {
-                app.keep_downloaded(super::lists::LIKED_MUSIC, on);
-            }
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-kept-cleanup"), Some(tr!("settings-kept-cleanup-desc")), |ui| {
-            let mut on = crate::downloads::cleanup();
-            if toggle(ui, &mut on, tr!("settings-kept-cleanup")).changed() {
-                crate::downloads::set_cleanup(on);
-                // Off: what kept playlists downloaded is the listener's from now on.
-                app.relist_kept();
-            }
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-folder-per-list"), Some(tr!("settings-folder-per-list-desc")), |ui| {
-            let mut on = crate::downloads::per_list();
-            if toggle(ui, &mut on, tr!("settings-folder-per-list")).changed() {
-                crate::downloads::set_per_list(on);
-            }
-        });
-        divider(ui);
-        use crate::downloads::FileLyrics;
-        let label = |m: FileLyrics| match m {
-            FileLyrics::Synced => tr!("settings-file-lyrics-synced"),
-            FileLyrics::Plain => tr!("settings-file-lyrics-plain"),
-            FileLyrics::Off => tr!("settings-file-lyrics-off"),
-        };
-        let mut pick = None;
-        setting_row(ui, tr!("settings-file-lyrics"), Some(tr!("settings-file-lyrics-desc")), |ui| {
-            let now = crate::downloads::file_lyrics();
-            let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-lyrics"));
-            widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 160.0);
-                for m in FileLyrics::ALL {
-                    if option_row(ui, label(m), m == now).clicked() {
-                        pick = Some(m);
-                        ui.close();
-                    }
-                }
+    settings_section(ui, tr!("settings-downloads"), None, Some(unavailable_note()), |ui| {
+        unavailable_setting(ui, |ui| {
+            let folder = crate::downloads::folder().display().to_string();
+            setting_row(ui, tr!("settings-download-folder"), Some(&folder), |ui| {
+                let _ = pill(ui, tr!("settings-change"), None, false);
+                ui.add_space(6.0);
+                let _ = pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false);
             });
-        });
-        if let Some(m) = pick {
-            crate::downloads::set_file_lyrics(m);
-        }
-        divider(ui);
-        use crate::downloads::FileFormat;
-        let label = |f: FileFormat| match f {
-            FileFormat::Aac => tr!("settings-file-format-aac"),
-            FileFormat::Opus => tr!("settings-file-format-opus"),
-        };
-        let now = crate::downloads::format();
-        setting_row(ui, tr!("settings-file-format"), Some(tr!("settings-file-format-desc")), |ui| {
-            let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
-            widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 160.0);
-                for f in FileFormat::ALL {
-                    if option_row(ui, label(f), f == now).clicked() {
-                        crate::downloads::set_format(f);
-                        ui.close();
-                    }
-                }
-            });
-        });
-        if now == FileFormat::Opus {
             divider(ui);
-            let label = |only: bool| if only { tr!("settings-no-opus-skip") } else { tr!("settings-no-opus-aac") };
-            let only = crate::downloads::opus_only();
-            setting_row(ui, tr!("settings-no-opus"), Some(tr!("settings-no-opus-desc")), |ui| {
-                let btn = dropdown_button(ui, label(only), 160.0, tr!("settings-no-opus"));
-                widgets::menu_popup(&btn).show(|ui| {
-                    widgets::menu_body(ui, 160.0);
-                    for o in [false, true] {
-                        if option_row(ui, label(o), o == only).clicked() {
-                            crate::downloads::set_opus_only(o);
-                            ui.close();
-                        }
-                    }
-                });
+            setting_row(ui, tr!("settings-download-liked"), Some(tr!("settings-download-liked-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-download-liked"));
             });
-        }
+            divider(ui);
+            setting_row(ui, tr!("settings-kept-cleanup"), Some(tr!("settings-kept-cleanup-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-kept-cleanup"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-folder-per-list"), Some(tr!("settings-folder-per-list-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-folder-per-list"));
+            });
+            divider(ui);
+            use crate::downloads::FileLyrics;
+            let label = |m: FileLyrics| match m {
+                FileLyrics::Synced => tr!("settings-file-lyrics-synced"),
+                FileLyrics::Plain => tr!("settings-file-lyrics-plain"),
+                FileLyrics::Off => tr!("settings-file-lyrics-off"),
+            };
+            setting_row(ui, tr!("settings-file-lyrics"), Some(tr!("settings-file-lyrics-desc")), |ui| {
+                let now = crate::downloads::file_lyrics();
+                let _ = dropdown_button(ui, label(now), 160.0, tr!("settings-file-lyrics"));
+            });
+            divider(ui);
+            use crate::downloads::FileFormat;
+            let label = |f: FileFormat| match f {
+                FileFormat::Aac => tr!("settings-file-format-aac"),
+                FileFormat::Opus => tr!("settings-file-format-opus"),
+            };
+            let now = crate::downloads::format();
+            setting_row(ui, tr!("settings-file-format"), Some(tr!("settings-file-format-desc")), |ui| {
+                let _ = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
+            });
+            if now == FileFormat::Opus {
+                divider(ui);
+                let label = |only: bool| if only { tr!("settings-no-opus-skip") } else { tr!("settings-no-opus-aac") };
+                let only = crate::downloads::opus_only();
+                setting_row(ui, tr!("settings-no-opus"), Some(tr!("settings-no-opus-desc")), |ui| {
+                    let _ = dropdown_button(ui, label(only), 160.0, tr!("settings-no-opus"));
+                });
+            }
+        });
+        let _ = app;
     });
 }
 
@@ -3210,66 +3155,40 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             });
         }
     });
-    settings_section(ui, tr!("settings-lyrics-sources"), None, None, |ui| {
+    settings_section(ui, tr!("settings-lyrics-sources"), None, Some(unavailable_note()), |ui| {
         // Source order: the first enabled source with lyrics for a song is shown; the
         // lyrics toolbar can pick another for that song.
         let names = app.lyric_prefs.order.iter().map(|(p, _)| p.name()).collect::<Vec<_>>().join(" ");
         if !filter_show(ui, &format!("{} {names}", tr!("settings-lyrics-sources-note"))) {
             return;
         }
-        ui.add_space(12.0);
-        widgets::note(ui, tr!("settings-lyrics-sources-note"), theme::regular(12.5), theme::text_dim());
-        ui.add_space(8.0);
-        let n = app.lyric_prefs.order.len();
-        let mut swap: Option<(usize, usize)> = None;
-        let mut changed = false;
-        let mut netease_enabled = false;
-        for (i, entry) in app.lyric_prefs.order.iter_mut().enumerate() {
-            let (p, on) = *entry;
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
-            let mut enabled = on;
-            let toggle = toggle(&mut row, &mut enabled, p.name());
-            let toggle = if p.is_netease() {
-                toggle.on_hover_text(tr!("settings-netease-source-desc"))
-            } else {
-                toggle
-            };
-            if toggle.changed() {
-                entry.1 = enabled;
-                changed = true;
-                netease_enabled |= p.is_netease() && enabled;
+        unavailable_setting(ui, |ui| {
+            ui.add_space(12.0);
+            widgets::note(ui, tr!("settings-lyrics-sources-note"), theme::regular(12.5), theme::text_dim());
+            ui.add_space(8.0);
+            let n = app.lyric_prefs.order.len();
+            for (i, entry) in app.lyric_prefs.order.iter().enumerate() {
+                let (p, on) = *entry;
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                let mut enabled = on;
+                let _ = toggle(&mut row, &mut enabled, p.name());
+                row.add_space(10.0);
+                let kind = match p.sync() {
+                    crate::lyrics::SyncKind::Syllable => "syllable",
+                    crate::lyrics::SyncKind::Word => "word",
+                    crate::lyrics::SyncKind::Line => "line",
+                    crate::lyrics::SyncKind::Unsynced => "plain",
+                };
+                row.label(egui::RichText::new(p.name()).font(theme::semibold(13.5)).color(if on { theme::text() } else { theme::text_dim() }));
+                row.label(egui::RichText::new(kind).font(theme::regular(12.0)).color(theme::text_dim()));
+                row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let _ = ui.add_enabled(i + 1 < n, egui::Button::new("↓").min_size(vec2(28.0, 24.0)));
+                    let _ = ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(28.0, 24.0)));
+                });
             }
-            row.add_space(10.0);
-            let kind = match p.sync() {
-                crate::lyrics::SyncKind::Syllable => "syllable",
-                crate::lyrics::SyncKind::Word => "word",
-                crate::lyrics::SyncKind::Line => "line",
-                crate::lyrics::SyncKind::Unsynced => "plain",
-            };
-            row.label(egui::RichText::new(p.name()).font(theme::semibold(13.5)).color(if on { theme::text() } else { theme::text_dim() }));
-            row.label(egui::RichText::new(kind).font(theme::regular(12.0)).color(theme::text_dim()));
-            row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(i + 1 < n, egui::Button::new("↓").min_size(vec2(28.0, 24.0))).on_hover_text(tr!("settings-lower")).clicked() {
-                    swap = Some((i, i + 1));
-                }
-                if ui.add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(28.0, 24.0))).on_hover_text(tr!("settings-higher")).clicked() {
-                    swap = Some((i, i - 1));
-                }
-            });
-        }
-        if let Some((a, b)) = swap {
-            app.lyric_prefs.order.swap(a, b);
-            changed = true;
-        }
-        // Downloaded files' lyrics follow the new order the next time each song plays.
-        if changed {
-            app.lyric_prefs.share();
-        }
-        if netease_enabled && let Some(track) = app.playing_as().or_else(|| app.current()).cloned() {
-            app.backend.request(crate::backend::Req::Lyrics(track));
-        }
-        ui.add_space(6.0);
+            ui.add_space(6.0);
+        });
     });
 }
 
@@ -3464,14 +3383,18 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             });
         }
         divider(ui);
-        setting_row(ui, tr!("settings-pulse-with-the-music"), Some(tr!("settings-pulse-with-the-music-desc")), |ui| {
-            toggle(ui, &mut app.reactive_bg, tr!("settings-pulse-with-the-music"));
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-pulse-with-the-music"), Some(tr!("settings-pulse-with-the-music-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-pulse-with-the-music"));
+            });
         });
         divider(ui);
-        setting_row(ui, tr!("settings-visualizer"), Some(tr!("settings-visualizer-desc")), |ui| {
-            if toggle(ui, &mut app.visualizer, tr!("settings-visualizer")).changed() {
-                app.audio.set_spectrum(app.visualizer);
-            }
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-visualizer"), Some(tr!("settings-visualizer-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-visualizer"));
+            });
         });
         divider(ui);
         setting_row(ui, tr!("settings-dim-bright-covers"), Some(tr!("settings-dim-bright-covers-desc")), |ui| {
@@ -3688,26 +3611,17 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
-        // Linux tray icons only open their menu on click.
-        let how = if cfg!(target_os = "linux") {
-            tr!("settings-close-to-tray-desc-linux")
-        } else {
-            tr!("settings-close-to-tray-desc")
-        };
-        setting_row(ui, tr!("settings-close-to-tray"), Some(how), |ui| {
-            toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
-        });
-        if let Some(e) = &app.tray_error {
-            ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
-            ui.add_space(8.0);
-        }
-        // Linux tray icons can't tell a click from a menu request.
-        if app.close_to_tray && !cfg!(target_os = "linux") {
-            divider(ui);
-            setting_row(ui, tr!("settings-tray-click-plays"), Some(tr!("settings-tray-click-plays-desc")), |ui| {
-                toggle(ui, &mut app.tray_click_plays, tr!("settings-tray-click-plays"));
+        unavailable_setting(ui, |ui| {
+            let how = if cfg!(target_os = "linux") {
+                tr!("settings-close-to-tray-desc-linux")
+            } else {
+                tr!("settings-close-to-tray-desc")
+            };
+            setting_row(ui, tr!("settings-close-to-tray"), Some(how), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-close-to-tray"));
             });
-        }
+        });
         if crate::autostart::supported() {
             use crate::autostart::Start;
             divider(ui);
@@ -3804,14 +3718,13 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
         });
         if cfg!(windows) {
             divider(ui);
-            let title = tr!("settings-disable-rtss");
-            let desc = tr!("settings-disable-rtss-desc");
-            setting_row(ui, title, Some(desc), |ui| {
-                if toggle(ui, &mut app.disable_rtss, title).changed()
-                    && let Err(e) = crate::rtss::save(app.backend.data_dir(), app.disable_rtss)
-                {
-                    log::warn!("rtss: couldn't save the setting: {e}");
-                }
+            unavailable_setting(ui, |ui| {
+                let title = tr!("settings-disable-rtss");
+                let desc = tr!("settings-disable-rtss-desc");
+                setting_row(ui, title, Some(desc), |ui| {
+                    let mut off = false;
+                    toggle(ui, &mut off, title);
+                });
             });
         }
         divider(ui);
@@ -3957,10 +3870,12 @@ fn settings_app_icon(app: &mut App, ui: &mut Ui) {
 
 /// Settings › Connections, above Discord's sections (`presence::settings`).
 fn settings_connections(app: &mut App, ui: &mut Ui) {
-    let mut remote_enabled = app.remote_enabled;
     settings_section(ui, tr!("settings-connections"), None, None, |ui| {
-        setting_row(ui, tr!("settings-stream-deck"), Some(tr!("settings-stream-deck-desc")), |ui| {
-            toggle(ui, &mut remote_enabled, tr!("settings-stream-deck"));
+        unavailable_setting(ui, |ui| {
+            setting_row(ui, tr!("settings-stream-deck"), Some(tr!("settings-stream-deck-desc")), |ui| {
+                let mut off = false;
+                toggle(ui, &mut off, tr!("settings-stream-deck"));
+            });
         });
         divider(ui);
         let busy = app.lastfm_busy.load(Ordering::Relaxed);
@@ -3988,44 +3903,13 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
             app.lastfm_sign_out();
         }
         divider(ui);
-        let busy = app.listenbrainz_busy.load(Ordering::Relaxed);
-        let desc = match (&app.listenbrainz_user, crate::listenbrainz::server_host()) {
-            (Some(name), Some(server)) => tr!("settings-listenbrainz-connected-server", name = name.as_str(), server = server),
-            (Some(name), None) => tr!("settings-listenbrainz-connected", name = name.as_str()),
-            (None, _) => tr!("settings-listenbrainz-desc").to_owned(),
-        };
-        let (mut connect, mut disconnect) = (false, false);
-        let typed = !app.listenbrainz_token.trim().is_empty();
-        setting_row(ui, "ListenBrainz", Some(&desc), |ui| {
-            if app.listenbrainz_user.is_some() {
-                disconnect = pill(ui, tr!("settings-disconnect"), None, false).clicked();
-            } else if busy {
-                widgets::loader(ui);
-            } else {
-                connect = pill(ui, tr!("settings-connect"), None, typed).clicked() && typed;
-            }
-        });
-        // Shown with its row in a search.
-        if app.listenbrainz_user.is_none() && filter_hit(&format!("ListenBrainz {desc}")) {
-            let resp = super::text_field(ui, tr!("settings-user-token"), &mut app.listenbrainz_token, false, tr!("settings-listenbrainz-token-hint"));
-            connect |= typed && !busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.horizontal(|ui| {
-                ui.hyperlink_to(widgets::ui_text(tr!("settings-listenbrainz-token-link"), theme::regular(12.5), if theme::light() { Color32::from_rgb(0, 102, 204) } else { Color32::from_rgb(62, 166, 255) }), "https://listenbrainz.org/settings/");
+        unavailable_setting(ui, |ui| {
+            let desc = tr!("settings-listenbrainz-desc").to_owned();
+            setting_row(ui, "ListenBrainz", Some(&desc), |ui| {
+                let _ = pill(ui, tr!("settings-connect"), None, false);
             });
-
-            ui.add_space(12.0);
-            let resp = super::text_field(ui, tr!("settings-listenbrainz-server"), &mut app.listenbrainz_server, false, tr!("settings-listenbrainz-server-hint"));
-            connect |= typed && !busy && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(12.0);
-        }
-        if connect {
-            app.listenbrainz_connect();
-        }
-        if disconnect {
-            app.listenbrainz_sign_out();
-        }
+        });
     });
-    app.remote_enabled = remote_enabled;
 }
 
 /// Settings › Updates.
@@ -4035,104 +3919,111 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
     let (mut check, mut restart, mut channel) = (false, false, None);
     settings_section(ui, tr!("settings-updates"), None, None, |ui| {
         use crate::update::State;
-        let status = if !installed {
-            tr!("settings-updates-dev-build").to_owned()
-        } else {
-            match &state {
-                Some(State::Checking) => tr!("settings-checking-for-updates").to_owned(),
-                Some(State::UpToDate) => tr!("settings-up-to-date", version = crate::update::current_version()),
-                Some(State::Downloading { version, percent }) => tr!("settings-update-downloading", version = version.as_str(), percent = *percent),
-                Some(State::Ready { version, .. }) => tr!("settings-update-ready", version = version.as_str()),
-                Some(State::Available { version, .. }) => tr!("settings-update-available", version = version.as_str(), step = crate::update::package_step()),
-                Some(State::RateLimited { until }) => {
-                    let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
-                    tr!("settings-update-rate-limited", minutes = secs.div_ceil(60).max(1))
+        let mut render_updates = |ui: &mut Ui| {
+            let status = if !installed {
+                tr!("settings-updates-dev-build").to_owned()
+            } else {
+                match &state {
+                    Some(State::Checking) => tr!("settings-checking-for-updates").to_owned(),
+                    Some(State::UpToDate) => tr!("settings-up-to-date", version = crate::update::current_version()),
+                    Some(State::Downloading { version, percent }) => tr!("settings-update-downloading", version = version.as_str(), percent = *percent),
+                    Some(State::Ready { version, .. }) => tr!("settings-update-ready", version = version.as_str()),
+                    Some(State::Available { version, .. }) => tr!("settings-update-available", version = version.as_str(), step = crate::update::package_step()),
+                    Some(State::RateLimited { until }) => {
+                        let secs = until.saturating_duration_since(std::time::Instant::now()).as_secs();
+                        tr!("settings-update-rate-limited", minutes = secs.div_ceil(60).max(1))
+                    }
+                    Some(State::Failed(e)) => tr!("settings-update-failed", error = e.to_string()),
+                    _ => tr!("settings-version", version = crate::update::current_version()),
                 }
-                Some(State::Failed(e)) => tr!("settings-update-failed", error = e.to_string()),
-                _ => tr!("settings-version", version = crate::update::current_version()),
-            }
-        };
-        let auto_desc = if crate::update::packaged() {
-            tr!("settings-automatic-updates-desc-packaged")
-        } else {
-            tr!("settings-automatic-updates-desc")
-        };
-        setting_row(ui, tr!("settings-automatic-updates"), Some(auto_desc), |ui| {
-            ui.add_enabled_ui(installed, |ui| toggle(ui, &mut app.auto_update, tr!("settings-automatic-updates")));
-        });
-        divider(ui);
-        // A Flatpak gets whichever version Flatpak gives it: there's no channel to pick.
-        if !crate::update::flatpak() {
-            let desc = tr!("extra-channel-release-desc");
-            setting_row(ui, tr!("settings-update-channel"), Some(desc), |ui| {
-                ui.add_enabled_ui(installed, |ui| {
-                    let btn = dropdown_button(ui, if app.update_nightly { tr!("settings-nightly") } else { tr!("settings-stable") }, 140.0, tr!("settings-update-channel"));
-                    widgets::menu_popup(&btn).show(|ui| {
-                        widgets::menu_body(ui, 140.0);
-                        for (label, nightly) in [(tr!("settings-stable"), false), (tr!("settings-nightly"), true)] {
-                            if option_row(ui, label, nightly == app.update_nightly).clicked() {
-                                channel = Some(nightly);
-                                ui.close();
-                            }
-                        }
-                    });
-                });
+            };
+            let auto_desc = if crate::update::packaged() {
+                tr!("settings-automatic-updates-desc-packaged")
+            } else {
+                tr!("settings-automatic-updates-desc")
+            };
+            setting_row(ui, tr!("settings-automatic-updates"), Some(auto_desc), |ui| {
+                ui.add_enabled_ui(installed, |ui| toggle(ui, &mut app.auto_update, tr!("settings-automatic-updates")));
             });
             divider(ui);
-        }
-        setting_row(ui, tr!("settings-status"), Some(&status), |ui| {
-            if !installed {
-                return;
-            }
-            match &state {
-                Some(State::Ready { .. }) => restart = pill(ui, tr!("settings-restart-to-update"), Some(icon::SPARKLES), true).clicked(),
-                // A Flatpak has nothing to download: Flatpak updates it.
-                Some(State::Available { url, .. }) if !crate::update::flatpak() => {
-                    if pill(ui, tr!("settings-download"), Some(icon::SPARKLES), true).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                    }
-                }
-                Some(State::Checking | State::Downloading { .. }) => {
-                    widgets::loader(ui);
-                }
-                _ => check = pill(ui, tr!("settings-check-now"), None, false).clicked(),
-            }
-        });
-        // The other kind of Linux install, still there beside this one.
-        if let Some((kind, cmd)) = crate::update::other_copy() {
-            divider(ui);
-            setting_row(ui, tr!("settings-another-copy"), Some(&tr!("settings-another-copy-desc", kind = kind.to_string(), cmd = cmd.to_string())), |_| {});
-        }
-        // Release notes for the version that's ready, else the one running.
-        let (notes_v, ready) = match &state {
-            Some(State::Ready { version, .. } | State::Available { version, .. }) => (version.clone(), true),
-            _ => (crate::update::current_version(), false),
-        };
-        if let Some(md) = app.updater.as_ref().and_then(|u| u.notes(&notes_v)).filter(|_| !filtering()) {
-            divider(ui);
-            let id = egui::Id::unique(("whats-new-open", &notes_v));
-            let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(ready);
-            ui.add_space(12.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-            let resp = widgets::named(resp, tr!("settings-whats-new")).on_hover_cursor(egui::CursorIcon::PointingHand);
-            widgets::icon_at(ui, pos2(rect.left() + 8.0, rect.center().y), if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT }, 16.0, theme::text());
-            ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, tr!("settings-whats-new-in", version = notes_v.to_string()), theme::semibold(14.0), theme::text());
-            if resp.clicked() {
-                open = !open;
-                ui.data_mut(|d| d.insert_temp(id, open));
-            }
-            if open {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    ui.vertical(|ui| {
-                        crate::ui::notes::show(ui, &crate::ui::notes::parse(&md), 13.5);
-                        ui.add_space(6.0);
-                        crate::ui::notes::github_link(ui);
+            // A Flatpak gets whichever version Flatpak gives it: there's no channel to pick.
+            if !crate::update::flatpak() {
+                let desc = tr!("extra-channel-release-desc");
+                setting_row(ui, tr!("settings-update-channel"), Some(desc), |ui| {
+                    ui.add_enabled_ui(installed, |ui| {
+                        let btn = dropdown_button(ui, if app.update_nightly { tr!("settings-nightly") } else { tr!("settings-stable") }, 140.0, tr!("settings-update-channel"));
+                        widgets::menu_popup(&btn).show(|ui| {
+                            widgets::menu_body(ui, 140.0);
+                            for (label, nightly) in [(tr!("settings-stable"), false), (tr!("settings-nightly"), true)] {
+                                if option_row(ui, label, nightly == app.update_nightly).clicked() {
+                                    channel = Some(nightly);
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
                 });
+                divider(ui);
             }
-            ui.add_space(12.0);
+            setting_row(ui, tr!("settings-status"), Some(&status), |ui| {
+                if !installed {
+                    return;
+                }
+                match &state {
+                    Some(State::Ready { .. }) => restart = pill(ui, tr!("settings-restart-to-update"), Some(icon::SPARKLES), true).clicked(),
+                    // A Flatpak has nothing to download: Flatpak updates it.
+                    Some(State::Available { url, .. }) if !crate::update::flatpak() => {
+                        if pill(ui, tr!("settings-download"), Some(icon::SPARKLES), true).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                    Some(State::Checking | State::Downloading { .. }) => {
+                        widgets::loader(ui);
+                    }
+                    _ => check = pill(ui, tr!("settings-check-now"), None, false).clicked(),
+                }
+            });
+            // The other kind of Linux install, still there beside this one.
+            if let Some((kind, cmd)) = crate::update::other_copy() {
+                divider(ui);
+                setting_row(ui, tr!("settings-another-copy"), Some(&tr!("settings-another-copy-desc", kind = kind.to_string(), cmd = cmd.to_string())), |_| {});
+            }
+            // Release notes for the version that's ready, else the one running.
+            let (notes_v, ready) = match &state {
+                Some(State::Ready { version, .. } | State::Available { version, .. }) => (version.clone(), true),
+                _ => (crate::update::current_version(), false),
+            };
+            if let Some(md) = app.updater.as_ref().and_then(|u| u.notes(&notes_v)).filter(|_| !filtering()) {
+                divider(ui);
+                let id = egui::Id::unique(("whats-new-open", &notes_v));
+                let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(ready);
+                ui.add_space(12.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let resp = widgets::named(resp, tr!("settings-whats-new")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                widgets::icon_at(ui, pos2(rect.left() + 8.0, rect.center().y), if open { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT }, 16.0, theme::text());
+                ui.painter().text(pos2(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, tr!("settings-whats-new-in", version = notes_v.to_string()), theme::semibold(14.0), theme::text());
+                if resp.clicked() {
+                    open = !open;
+                    ui.data_mut(|d| d.insert_temp(id, open));
+                }
+                if open {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        ui.vertical(|ui| {
+                            crate::ui::notes::show(ui, &crate::ui::notes::parse(&md), 13.5);
+                            ui.add_space(6.0);
+                            crate::ui::notes::github_link(ui);
+                        });
+                    });
+                }
+                ui.add_space(12.0);
+            }
+        };
+        if installed {
+            render_updates(ui);
+        } else {
+            unavailable_setting(ui, render_updates);
         }
     });
     if let Some(nightly) = channel {
@@ -4265,139 +4156,23 @@ fn settings_sign_off(app: &mut App, ui: &mut Ui) {
 
 /// Settings › Network: the stream fallback, proxy, and connection test.
 fn network(app: &mut App, ui: &mut Ui) {
-    use crate::proxy::{self, Setting};
-    const HIGHLIGHT_SECS: f64 = 3.0;
-    let label = tr!("settings-backup-stream");
-    setting_row(ui, label, Some(tr!("settings-backup-stream-desc")), |ui| {
-        let response = toggle(ui, &mut app.backup_stream, label);
-        let now = ui.input(|input| input.time);
-        if std::mem::take(&mut app.reveal_backup_setting) {
-            response.scroll_to_me(Some(egui::Align::Center));
-            response.request_focus();
-            app.backup_setting_highlight_until = now + HIGHLIGHT_SECS;
-        }
-        let remaining = app.backup_setting_highlight_until - now;
-        if remaining > 0.0 {
-            let elapsed = (HIGHLIGHT_SECS - remaining) as f32;
-            let pulse = 0.5 + 0.5 * (elapsed * std::f32::consts::TAU).cos();
-            let fade = (remaining / theme::secs(0.25)).min(1.0) as f32;
-            let color = theme::with_alpha(app.accent_color(), (0.2 + 0.8 * pulse) * fade);
-            let stroke = egui::Stroke::new(2.0, color);
-            ui.painter().rect_stroke(response.rect.expand(4.0), response.rect.height() / 2.0 + 4.0, stroke, egui::StrokeKind::Outside);
-            ui.ctx().request_repaint();
-        }
-        if response.changed() {
-            app.backend.set_backup_stream(app.backup_stream);
-        }
-    });
-    divider(ui);
-    let same = |a: &Setting, b: &Setting| std::mem::discriminant(a) == std::mem::discriminant(b);
-    let mut pick = None;
-    setting_row(ui, tr!("settings-proxy"), Some(tr!("settings-proxy-desc")), |ui| {
-        let btn = dropdown_button(ui, app.proxy_mode.label(), 220.0, tr!("settings-proxy"));
-        widgets::menu_popup(&btn).show(|ui| {
-            widgets::menu_body(ui, 220.0);
-            for s in [Setting::System, Setting::Off, Setting::Custom(String::new())] {
-                if option_row(ui, s.label(), same(&s, &app.proxy_mode)).clicked() {
-                    pick = Some(s);
-                    ui.close();
-                }
-            }
+    use crate::proxy::Setting;
+    unavailable_setting(ui, |ui| {
+        let label = tr!("settings-backup-stream");
+        setting_row(ui, label, Some(tr!("settings-backup-stream-desc")), |ui| {
+            let mut off = false;
+            toggle(ui, &mut off, label);
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-proxy"), Some(tr!("settings-proxy-desc")), |ui| {
+            let _ = dropdown_button(ui, Setting::System.label(), 220.0, tr!("settings-proxy"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-test-connection"), Some(tr!("settings-proxy-test-desc")), |ui| {
+            let _ = pill(ui, tr!("settings-test"), None, false);
         });
     });
-    if let Some(s) = pick {
-        app.proxy_error = None;
-        *app.proxy_test.lock().unwrap() = None;
-        app.proxy_mode = s.clone();
-        // System and Off take effect as picked; a custom address once it's saved.
-        if !matches!(s, Setting::Custom(_)) {
-            match proxy::save(app.backend.data_dir(), &s) {
-                Ok(()) => app.proxy_saved = s,
-                Err(e) => app.proxy_error = Some(format!("{e:#}")),
-            }
-        }
-    }
-    match &app.proxy_mode {
-        Setting::System => {
-            divider(ui);
-            // Read from the registry: every couple of seconds, not every frame.
-            let now = ui.input(|i| i.time);
-            let id = egui::Id::unique("windows-proxy-desc");
-            let cached = ui.data(|d| d.get_temp::<(f64, String)>(id)).filter(|(at, _)| now - at < 2.0);
-            let desc = match cached {
-                Some((_, desc)) => desc,
-                None => {
-                    let desc = match (proxy::system(), cfg!(windows)) {
-                        (Some(p), true) => tr!("settings-proxy-windows-uses", proxy = proxy::redact(&p)),
-                        (None, true) => tr!("settings-proxy-windows-none").to_owned(),
-                        (Some(p), false) => tr!("settings-proxy-environment-sets", proxy = proxy::redact(&p)),
-                        (None, false) => tr!("settings-proxy-environment-none").to_owned(),
-                    };
-                    ui.data_mut(|d| d.insert_temp(id, (now, desc.clone())));
-                    desc
-                }
-            };
-            setting_row(ui, if cfg!(windows) { tr!("settings-windows-proxy") } else { tr!("settings-system-proxy") }, Some(&desc), |_| {});
-        }
-        Setting::Custom(_) if !filter_hit(tr!("settings-proxy-address")) => {}
-        Setting::Custom(_) => {
-            divider(ui);
-            ui.add_space(12.0);
-            super::text_field(ui, tr!("settings-address"), &mut app.proxy_url, false, "http://127.0.0.1:8080 or socks5://user:pass@host:1080");
-            ui.add_space(10.0);
-            let custom = Setting::Custom(app.proxy_url.trim().to_owned());
-            let saved = app.proxy_saved == custom;
-            let mut save = false;
-            ui.horizontal(|ui| {
-                save = pill(ui, if saved { tr!("settings-saved") } else { tr!("settings-save") }, None, !saved).clicked() && !saved;
-                ui.add_space(8.0);
-                let note = if cfg!(windows) { tr!("settings-proxy-password-note") } else { tr!("settings-proxy-password-note-system") };
-                widgets::note(ui, note, theme::regular(12.5), theme::text_dim());
-            });
-            if save {
-                match proxy::save(app.backend.data_dir(), &custom) {
-                    Ok(()) => {
-                        app.proxy_saved = custom;
-                        app.proxy_error = None;
-                    }
-                    Err(e) => app.proxy_error = Some(format!("{e:#}")),
-                }
-            }
-            ui.add_space(12.0);
-        }
-        Setting::Off => {}
-    }
-    if let Some(e) = &app.proxy_error {
-        ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
-        ui.add_space(8.0);
-    }
-    divider(ui);
-    let result = app.proxy_test.lock().unwrap().clone();
-    let desc = match &result {
-        Some(Some((_, msg))) => msg.clone(),
-        Some(None) => tr!("settings-checking").to_owned(),
-        None => tr!("settings-proxy-test-desc").to_owned(),
-    };
-    setting_row(ui, tr!("settings-test-connection"), Some(&desc), |ui| {
-        if matches!(result, Some(None)) {
-            widgets::loader(ui);
-        } else if pill(ui, tr!("settings-test"), None, false).clicked() {
-            let s = match &app.proxy_mode {
-                Setting::Custom(_) => Setting::Custom(app.proxy_url.trim().to_owned()),
-                other => other.clone(),
-            };
-            let (slot, b) = (app.proxy_test.clone(), app.backend.clone());
-            *slot.lock().unwrap() = Some(None);
-            app.backend.spawn(async move {
-                let out = match proxy::test(&s).await {
-                    Ok(t) => (true, tr!("settings-test-working", ms = t.as_millis() as u64)),
-                    Err(e) => (false, tr!("settings-test-failed", error = format!("{e:#}"))),
-                };
-                *slot.lock().unwrap() = Some(Some(out));
-                b.wake();
-            });
-        }
-    });
+    let _ = app;
 }
 
 /// The icon picker: a tile per icon in even rows, five across (two when that's too tight).
@@ -4810,11 +4585,12 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                 toggle(ui, &mut app.keep_pitch, tr!("settings-keep-pitch"));
             });
             divider(ui);
-            setting_row_wide(ui, tr!("settings-transpose"), Some(tr!("settings-transpose-desc")), SLIDER_W, |ui| {
-                let mut v = app.transpose as f32;
-                let max = crate::audio::tempo::MAX_SEMITONES as f32;
-                step_slider(ui, &mut v, (-max, max, 1.0), Some(0.0), |v| semitones(v.round() as i32), tr!("settings-transpose"));
-                app.transpose = v.round() as i32;
+            unavailable_setting(ui, |ui| {
+                setting_row_wide(ui, tr!("settings-transpose"), Some(tr!("settings-transpose-desc")), SLIDER_W, |ui| {
+                    let mut v = 0.0;
+                    let max = crate::audio::tempo::MAX_SEMITONES as f32;
+                    step_slider(ui, &mut v, (-max, max, 1.0), Some(0.0), |v| semitones(v.round() as i32), tr!("settings-transpose"));
+                });
             });
             divider(ui);
             setting_row_wide(ui, tr!("settings-reverb"), Some(tr!("settings-reverb-desc")), SLIDER_W, |ui| {
@@ -4958,19 +4734,9 @@ fn stereo_settings(app: &mut App, ui: &mut Ui) {
     use crate::audio::stereo::Crossfeed;
     let before = app.stereo;
     // Nothing for it to do on mono: it's off (and shown off) until then.
-    ui.add_enabled_ui(!app.stereo.mono, |ui| {
+    unavailable_setting(ui, |ui| {
         setting_row(ui, tr!("settings-headphone-crossfeed"), Some(tr!("settings-headphone-crossfeed-desc")), |ui| {
-            let shown = if app.stereo.mono { Crossfeed::Off } else { app.stereo.crossfeed };
-            let btn = dropdown_button(ui, shown.label(), 120.0, tr!("settings-headphone-crossfeed"));
-            widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 120.0);
-                for c in Crossfeed::ALL {
-                    if option_row(ui, c.label(), c == app.stereo.crossfeed).clicked() {
-                        app.stereo.crossfeed = c;
-                        ui.close();
-                    }
-                }
-            });
+            let _ = dropdown_button(ui, Crossfeed::Off.label(), 120.0, tr!("settings-headphone-crossfeed"));
         });
     });
     divider(ui);
@@ -5089,6 +4855,24 @@ fn settings_frame() -> egui::Frame {
         .stroke(egui::Stroke::new(1.0, theme::glass_panel(0.05)))
         .corner_radius(theme::panel_radius())
         .inner_margin(egui::Margin::symmetric(20, 6))
+}
+
+pub(super) fn unavailable_note() -> &'static str {
+    if crate::i18n::current().starts_with("vi") {
+        "Chưa hỗ trợ trong phiên bản này"
+    } else {
+        "Not available in this build yet"
+    }
+}
+
+pub(super) fn unavailable_setting(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    ui.add_enabled_ui(false, |ui| {
+        let r = ui.scope(|ui| {
+            ui.multiply_opacity(0.45);
+            body(ui);
+        });
+        let _ = r.response.on_disabled_hover_text(unavailable_note());
+    });
 }
 
 pub(super) fn settings_card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {

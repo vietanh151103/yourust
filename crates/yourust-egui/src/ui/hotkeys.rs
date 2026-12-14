@@ -262,44 +262,52 @@ pub(super) fn settings_rows(app: &mut App, ui: &mut Ui, commands: &[Cmd]) {
         if i > 0 {
             pages::divider(ui);
         }
-        let refused = app.hotkeys.active.as_ref().is_some_and(|k| k.failed(cmd));
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
-        let mid = rect.center().y;
-        // Reset goes under the name, so the keys and Change hold still when it appears.
-        let customized = app.hotkeys.bindings.get(cmd) != defaults.get(cmd);
-        let label_y = if refused || customized { mid - 9.0 } else { mid };
-        ui.painter().text(pos2(rect.left(), label_y), Align2::LEFT_CENTER, cmd.label(), theme::regular(14.0), theme::text());
-        let mut detail_x = rect.left();
-        if refused {
-            let text = ui.painter().text(pos2(detail_x, mid + 10.0), Align2::LEFT_CENTER, crate::tr!("extra-shortcut-app-conflict"), theme::regular(12.5), theme::RED);
-            detail_x = text.right() + 10.0;
-        }
-        if customized {
-            let size = ui.painter().layout_no_wrap(crate::tr!("extra-reset").to_owned(), theme::regular(12.5), theme::text_dim()).size();
-            let area = Align2::LEFT_CENTER.anchor_size(pos2(detail_x, mid + 10.0), size);
-            let link = ui.interact(area.expand(3.0), ui.scope_id().with(("hotkey-reset", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let color = if link.hovered() { theme::text() } else { theme::text_dim() };
-            ui.painter().text(area.left_center(), Align2::LEFT_CENTER, crate::tr!("extra-reset"), theme::regular(12.5), color);
-            if link.clicked() {
-                reset = Some(cmd);
+        let available = cmd != Cmd::Recognize;
+        let refused = available && app.hotkeys.active.as_ref().is_some_and(|k| k.failed(cmd));
+        let mut render_row = |ui: &mut Ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+            let mid = rect.center().y;
+            // Reset goes under the name, so the keys and Change hold still when it appears.
+            let customized = available && app.hotkeys.bindings.get(cmd) != defaults.get(cmd);
+            let label_y = if refused || customized { mid - 9.0 } else { mid };
+            ui.painter().text(pos2(rect.left(), label_y), Align2::LEFT_CENTER, cmd.label(), theme::regular(14.0), theme::text());
+            let mut detail_x = rect.left();
+            if refused {
+                let text = ui.painter().text(pos2(detail_x, mid + 10.0), Align2::LEFT_CENTER, crate::tr!("extra-shortcut-app-conflict"), theme::regular(12.5), theme::RED);
+                detail_x = text.right() + 10.0;
             }
-        }
-        let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        let mut on = app.hotkeys.bindings.is_on(cmd);
-        if pages::toggle(&mut controls, &mut on, cmd.label()).changed() {
-            switched = Some((cmd, on));
-        }
-        controls.add_space(12.0);
-        if widgets::pill(&mut controls, crate::tr!("settings-change"), None, false).clicked() {
-            change = Some(cmd);
-        }
-        let mut x = controls.cursor().right() - 14.0;
-        for (j, key) in caps.iter().enumerate().rev() {
-            x = pages::keycap(ui, pos2(x, mid), key) - 6.0;
-            if j > 0 {
-                let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
-                x = plus.left() - 6.0;
+            if customized {
+                let size = ui.painter().layout_no_wrap(crate::tr!("extra-reset").to_owned(), theme::regular(12.5), theme::text_dim()).size();
+                let area = Align2::LEFT_CENTER.anchor_size(pos2(detail_x, mid + 10.0), size);
+                let link = ui.interact(area.expand(3.0), ui.scope_id().with(("hotkey-reset", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                let color = if link.hovered() { theme::text() } else { theme::text_dim() };
+                ui.painter().text(area.left_center(), Align2::LEFT_CENTER, crate::tr!("extra-reset"), theme::regular(12.5), color);
+                if link.clicked() {
+                    reset = Some(cmd);
+                }
             }
+            let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            let mut on = available && app.hotkeys.bindings.is_on(cmd);
+            if pages::toggle(&mut controls, &mut on, cmd.label()).changed() && available {
+                switched = Some((cmd, on));
+            }
+            controls.add_space(12.0);
+            if widgets::pill(&mut controls, crate::tr!("settings-change"), None, false).clicked() && available {
+                change = Some(cmd);
+            }
+            let mut x = controls.cursor().right() - 14.0;
+            for (j, key) in caps.iter().enumerate().rev() {
+                x = pages::keycap(ui, pos2(x, mid), key) - 6.0;
+                if j > 0 {
+                    let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
+                    x = plus.left() - 6.0;
+                }
+            }
+        };
+        if available {
+            render_row(ui);
+        } else {
+            pages::unavailable_setting(ui, render_row);
         }
     }
     if let Some(cmd) = reset {

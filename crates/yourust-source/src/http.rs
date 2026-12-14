@@ -49,8 +49,8 @@ mod winhttp_impl {
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     struct HandleGuard(*mut c_void);
@@ -174,13 +174,14 @@ mod winhttp_impl {
             Self
         }
 
-        fn execute(
+        fn open_and_send(
             &self,
             method: &str,
             url: &str,
             headers: &[(&str, &str)],
             body: Option<&[u8]>,
-        ) -> Result<(u16, Vec<u8>), SourceError> {
+            read_timeout_ms: i32,
+        ) -> Result<(HandleGuard, HandleGuard, u16), SourceError> {
             let parsed = crack_url(url)?;
             let ua = headers
                 .iter()
@@ -197,7 +198,7 @@ mod winhttp_impl {
                     std::io::Error::last_os_error()
                 )));
             }
-            let _connect = HandleGuard(connect_raw);
+            let connect = HandleGuard(connect_raw);
 
             let method_wide = HSTRING::from(method);
             let path_wide = HSTRING::from(parsed.path_and_query.as_str());
@@ -224,10 +225,10 @@ mod winhttp_impl {
                     std::io::Error::last_os_error()
                 )));
             }
-            let _request = HandleGuard(req_raw);
+            let request = HandleGuard(req_raw);
 
             unsafe {
-                let _ = WinHttpSetTimeouts(req_raw, 10_000, 10_000, 15_000, 15_000);
+                let _ = WinHttpSetTimeouts(req_raw, 15_000, 15_000, 30_000, read_timeout_ms);
             }
 
             if !headers.is_empty() {
@@ -286,11 +287,24 @@ mod winhttp_impl {
                 .map_err(|e| SourceError::Http(format!("WinHttpQueryHeaders failed: {e}")))?;
             }
 
+            Ok((connect, request, status_code as u16))
+        }
+
+        fn execute(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+        ) -> Result<(u16, Vec<u8>), SourceError> {
+            let (_connect, request, status_code) =
+                self.open_and_send(method, url, headers, body, 15_000)?;
+
             let mut response_bytes = Vec::new();
             loop {
                 let mut available: u32 = 0;
                 unsafe {
-                    WinHttpQueryDataAvailable(req_raw, &mut available).map_err(|e| {
+                    WinHttpQueryDataAvailable(request.0, &mut available).map_err(|e| {
                         SourceError::Http(format!("WinHttpQueryDataAvailable failed: {e}"))
                     })?;
                 }
@@ -301,7 +315,7 @@ mod winhttp_impl {
                 let mut read: u32 = 0;
                 unsafe {
                     WinHttpReadData(
-                        req_raw,
+                        request.0,
                         chunk.as_mut_ptr().cast::<c_void>(),
                         available,
                         &mut read,
@@ -314,7 +328,93 @@ mod winhttp_impl {
                 response_bytes.extend_from_slice(&chunk[..read as usize]);
             }
 
-            Ok((status_code as u16, response_bytes))
+            Ok((status_code, response_bytes))
+        }
+
+        /// Streams an HTTPS/HTTP GET response directly to `dest` using bounded memory and reporting progress.
+        pub fn download_to_file(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            dest: &std::path::Path,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<u16, SourceError> {
+            use std::io::{BufWriter, Write};
+
+            let (_connect, request, status_code) =
+                self.open_and_send("GET", url, headers, None, 60_000)?;
+            if !(200..300).contains(&status_code) {
+                return Ok(status_code);
+            }
+
+            let mut cl_buf = [0u16; 32];
+            let mut cl_bytes = (cl_buf.len() * size_of::<u16>()) as u32;
+            let total_len = unsafe {
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    PCWSTR::null(),
+                    Some(cl_buf.as_mut_ptr().cast::<c_void>()),
+                    &mut cl_bytes,
+                    std::ptr::null_mut(),
+                )
+            }
+            .ok()
+            .and_then(|()| {
+                let count = (cl_bytes as usize) / size_of::<u16>();
+                String::from_utf16_lossy(&cl_buf[..count.min(cl_buf.len())])
+                    .trim_matches('\0')
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+            });
+
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| SourceError::Http(format!("create download dir failed: {e}")))?;
+            }
+            let file = std::fs::File::create(dest)
+                .map_err(|e| SourceError::Http(format!("create download file failed: {e}")))?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut written: u64 = 0;
+
+            loop {
+                let mut available: u32 = 0;
+                unsafe {
+                    WinHttpQueryDataAvailable(request.0, &mut available).map_err(|e| {
+                        SourceError::Http(format!("WinHttpQueryDataAvailable failed: {e}"))
+                    })?;
+                }
+                if available == 0 {
+                    break;
+                }
+                let to_read = (available as usize).min(buf.len()) as u32;
+                let mut read: u32 = 0;
+                unsafe {
+                    WinHttpReadData(
+                        request.0,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        to_read,
+                        &mut read,
+                    )
+                    .map_err(|e| SourceError::Http(format!("WinHttpReadData failed: {e}")))?;
+                }
+                if read == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..read as usize])
+                    .map_err(|e| SourceError::Http(format!("write download file failed: {e}")))?;
+                written = written.saturating_add(u64::from(read));
+                on_progress(written, total_len);
+            }
+            writer
+                .flush()
+                .map_err(|e| SourceError::Http(format!("flush download file failed: {e}")))?;
+
+            Ok(status_code)
         }
     }
 

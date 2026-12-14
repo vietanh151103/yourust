@@ -1851,45 +1851,34 @@ pub fn settings_section(app: &mut App, ui: &mut Ui) {
     let xfer = app.transfer.clone();
     xfer.ensure_account(&app.backend);
     let account = xfer.account.lock().unwrap().clone();
-    let mut open = false;
-    section(ui, crate::tr!("transfer-import"), None, None, |ui| {
+    section(ui, crate::tr!("transfer-import"), None, Some(super::pages::unavailable_note()), |ui| {
         if !filter_show(ui, &format!("{} {}", crate::tr!("transfer-title"), crate::tr!("transfer-intro"))) {
             return;
         }
-        let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
-        let b = Rect::from_min_size(pos2(rect.left(), rect.center().y - 22.0), vec2(44.0, 44.0));
-        badge(ui, b);
-        let x = b.right() + 16.0;
-        let tw = rect.right() - x - 120.0;
-        ui.painter().text(pos2(x, rect.center().y - 10.0), Align2::LEFT_CENTER, crate::tr!("transfer-title"), theme::semibold(14.5), theme::text());
-        let intro = crate::tr!("transfer-intro");
-        let g = widgets::galley_wrapped(ui, intro, theme::regular(12.5), theme::text_dim(), tw, 2);
-        let pos = pos2(x, rect.center().y + 2.0);
-        widgets::galley_tipped(ui, pos, g, theme::text_dim(), intro);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        open = pill(&mut child, crate::tr!("settings-open"), None, true).clicked();
-        super::pages::divider(ui);
-        spotify_account_row(app, ui, &account, false);
-        super::pages::divider(ui);
-        let title = crate::tr!("sync-auto");
-        setting_row(ui, title, Some(crate::tr!("sync-auto-desc")), |ui| {
-            let auto = xfer.auto();
-            let btn = super::pages::dropdown_button(ui, auto.label(), 190.0, title);
-            widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 190.0);
-                for choice in Auto::ALL {
-                    if super::pages::option_row(ui, choice.label(), choice == auto).clicked() {
-                        xfer.set_auto(choice);
-                        ui.close();
-                    }
-                }
+        super::pages::unavailable_setting(ui, |ui| {
+            let w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
+            let b = Rect::from_min_size(pos2(rect.left(), rect.center().y - 22.0), vec2(44.0, 44.0));
+            badge(ui, b);
+            let x = b.right() + 16.0;
+            let tw = rect.right() - x - 120.0;
+            ui.painter().text(pos2(x, rect.center().y - 10.0), Align2::LEFT_CENTER, crate::tr!("transfer-title"), theme::semibold(14.5), theme::text());
+            let intro = crate::tr!("transfer-intro");
+            let g = widgets::galley_wrapped(ui, intro, theme::regular(12.5), theme::text_dim(), tw, 2);
+            let pos = pos2(x, rect.center().y + 2.0);
+            widgets::galley_tipped(ui, pos, g, theme::text_dim(), intro);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            let _ = pill(&mut child, crate::tr!("settings-open"), None, false);
+            super::pages::divider(ui);
+            spotify_account_row(app, ui, &account, false);
+            super::pages::divider(ui);
+            let title = crate::tr!("sync-auto");
+            setting_row(ui, title, Some(crate::tr!("sync-auto-desc")), |ui| {
+                let auto = xfer.auto();
+                let _ = super::pages::dropdown_button(ui, auto.label(), 190.0, title);
             });
         });
     });
-    if open {
-        app.actions.push(Action::Go(Page::Transfer));
-    }
 }
 
 /// Whether the sidebar shows the transfer card: while it runs, waits or failed, and for

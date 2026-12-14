@@ -246,5 +246,24 @@ Kiểm tra: toàn bộ test workspace (gồm test mới `parses_home_immersive_s
 - **Kiểm tra & đồng bộ Git**:
   - `cargo fmt -p yourust-setup -- --check`, `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, `cargo test -p yourust-setup --offline` (`6/6`), kiểm chứng E2E cài im lặng -> mở `yourust-egui.exe --exit-after 4` -> gỡ sạch (`DIR_EXISTS_AFTER_UNINSTALL=False`), commit & push sạch mã nguồn/tài liệu `EGUI-15`..`EGUI-18` lên `origin/main`.
 
+## EGUI-19. Làm mờ các mục Cài đặt chưa có backend & tạo bộ cài đặt Windows bằng Inno Setup 7
+- **Làm mờ và khóa tương tác các mục Cài đặt chưa nối backend (`crates/yourust-egui/src/ui/{pages.rs,transfer.rs,hotkeys.rs}`)**:
+  - Bổ sung `unavailable_note()` / `unavailable_setting()` (disable + `multiply_opacity(0.45)` + tooltip `"Chưa hỗ trợ trong phiên bản này"`), giữ nguyên mọi `SettingsTab::ALL` và tiêu đề section để bảo toàn 100% kiểm tra của `palette::tests::sections_are_in_settings`.
+  - Làm mờ các mục chưa nối backend: `pick-up-queue`, `gapless`, `crossfade`, `skip-silence`, `keep-screen-on`, `transpose` (giữ `speed`/`keep-pitch`/`reverb`), `pause-fade`, `high-quality`, `local-network`, `headphone-crossfeed` (giữ `mono`/`balance`), sắp xếp nguồn lời thủ công, `animated-covers`, `show-podcasts`, `restricted-mode`, `pulse-with-the-music`, `visualizer`, `stream-deck`, `ListenBrainz`, `Import/Transfer Spotify`, `close-to-tray`, `Downloads`, phím tắt `Recognize`, `disable-rtss`, `Network` (`backup-stream`/`proxy`) và `Updates` trên dev build.
+- **Bộ cài đặt Windows Wizard bằng Inno Setup 7 (`installer/yourust.iss`, `installer/Vietnamese.isl`, `scripts/build-installer.ps1`)**:
+  - Bổ sung `installer/Vietnamese.isl` (UTF-8 có BOM, kế thừa `compiler:Default.isl`) và `installer/yourust.iss` (`WizardStyle=modern dynamic`, `Compression=lzma2/max`, hỗ trợ per-user `PrivilegesRequired=lowest`, đóng app tự động khi cài/gỡ, chọn lối tắt Desktop/Start Menu, `unins000.exe`).
+  - Cập nhật `scripts/build-installer.ps1` hỗ trợ `-Mode Auto|Inno|Native` (tự nhận `ISCC.exe` của Inno Setup 6/7, giữ `Native` làm dự phòng).
+- **Kiểm tra**:
+  - `cargo test -p yourust-egui --offline` (`622` passed / `0` failed / `10` ignored), `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, `cargo test -p yourust-setup --offline` (`6/6`), build release `yourust-egui.exe` (`21.777.408 bytes`), biên dịch `dist\YouRust-Setup-x64.exe` bằng Inno Setup `7.1.1` (`67.501.352 bytes`), kiểm chứng E2E cài/chạy/gỡ sạch (`INSTALL_EXIT=0`, `APP_EXIT=0`, `UNINSTALL_EXIT=0`, `DIR_EXISTS=False`, `REG_EXISTS=False`).
+
+## EGUI-20. Tính năng tự cập nhật trong ứng dụng (`GitHub Releases` + Inno Setup)
+- **Tải tệp dạng luồng không tốn RAM (`crates/yourust-source/src/http.rs`)**:
+  - Bổ sung `WinHttpTransport::download_to_file` đọc `Content-Length` và ghi từng khối 64 KiB trực tiếp xuống tệp đích kèm callback tiến trình `%`.
+- **Triển khai trình tự cập nhật hoàn chỉnh (`crates/yourust-egui/src/update.rs`)**:
+  - Đọc feed `https://api.github.com/repos/vietanh151103/yourust/releases?per_page=10` (hoặc `YTM_UPDATE_FEED` cục bộ khi test offline), hỗ trợ kênh `stable`/`nightly`, so sánh SemVer chính xác (kể cả `-beta` / prerelease), tự bật trên bản cài đặt có `unins000.exe` hoặc `Uninstall-YouRust.exe` (giữ mờ trên dev build).
+  - Tải nền `YouRust-Setup-x64.exe` về `<data_dir>/updates/` có báo tiến trình `%`, kiểm tra SHA-256 thuần Rust theo `YouRust-Setup-x64.sha256.txt` (xóa file và báo lỗi nếu sai), lưu ghi chú phát hành, và khi người dùng bấm "Khởi động lại để cập nhật" hoặc đóng app sẽ tự chạy `/SILENT [/CURRENTUSER] /CLOSEAPPLICATIONS /SUPPRESSMSGBOXES /NORESTART /SP- /DIR="<app_dir>"`, dọn tệp tạm và khởi chạy lại `yourust-egui.exe`. Triển khai luôn `start_after_exit`.
+- **Kiểm tra**:
+  - `cargo fmt -p yourust-source -- --check`, `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, `cargo test -p yourust-source --offline` (`43/43`), `cargo test -p yourust-egui --offline` (`628` passed / `0` failed / `10` ignored, +6 unit test offline cho `update::tests`), đóng gói release `yourust-egui.exe` (`21.830.144 bytes`) + `dist\YouRust-Setup-x64.exe` (`67.517.886 bytes`) và kiểm chứng E2E cài -> cập nhật đè tại chỗ -> mở app -> gỡ sạch (`INSTALL_EXIT=0`, `UPDATE_EXIT=0`, `APP_EXIT=0`, `UNINSTALL_EXIT=0`, `DIR_EXISTS=False`, `REG_EXISTS=False`).
+
 ## Sau này (không làm nếu chưa được yêu cầu)
 Podcast, âm Hán-Việt, Jyutping, tiếng Nhật.
