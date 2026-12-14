@@ -602,7 +602,7 @@ settings-updates-dev-build = Updates only work in the installed or portable app 
 settings-checking-for-updates = Checking for updates…
 settings-up-to-date = You're on the latest version ({ $version }).
 settings-update-downloading = Downloading { $version }… { $percent }%
-settings-update-ready = Version { $version } is ready. It installs when you close ytm-rs.
+settings-update-ready = Version { $version } is ready. It installs when you close YouRust.
 settings-update-available = Version { $version } is out. { $step }
 settings-update-failed = Couldn't check for updates: { $error }
 settings-update-rate-limited = { $minutes ->
@@ -631,7 +631,7 @@ settings-whats-new-in = What's new in { $version }
 
 ## About
 
-settings-about-tagline = A fast, native YouTube Music client.
+settings-about-tagline = A fast, lightweight native music player for Windows.
 settings-copy = Copy
 settings-copy-version-tip = Double-click to copy the version
 settings-version-copied = Version copied

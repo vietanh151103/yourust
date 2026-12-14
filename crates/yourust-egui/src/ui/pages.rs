@@ -4095,7 +4095,7 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
         // The row only senses hover, so it's no extra Tab stop: the pill is the one for
         // the keyboard and screen readers.
         let (mut copy, mut on_pill) = (false, false);
-        let row = setting_row_response(ui, &format!("ytm-rs {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
+        let row = setting_row_response(ui, &format!("YouRust {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
             let p = pill(ui, tr!("settings-copy"), Some(icon::COPY), false);
             (copy, on_pill) = (p.clicked(), p.contains_pointer());
         });
@@ -4127,6 +4127,38 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
                 crate::downloads::open_dir(&crate::data_dir());
             }
         });
+        divider(ui);
+        let vi = crate::i18n::current().starts_with("vi");
+        let (repo_title, open_repo, open_releases, license_title, license_desc) = if vi {
+            (
+                "Mã nguồn & Bản phát hành",
+                "Mở repo",
+                "Phát hành",
+                "Giấy phép & Ghi công",
+                "GPL-3.0 • UI/UX chuyển thể từ grapedjuice/ytm-rs • Mini Player lấy cảm hứng từ AndrewQng/DynamicRust • Phát media qua libmpv & yt-dlp",
+            )
+        } else {
+            (
+                "Repository & Releases",
+                "Repository",
+                "Releases",
+                "License & Credits",
+                "GPL-3.0 • UI/UX adapted from grapedjuice/ytm-rs • Liquid Glass Mini Player inspired by AndrewQng/DynamicRust • Media engine via libmpv & yt-dlp",
+            )
+        };
+        setting_row_wide(ui, repo_title, Some("github.com/vietanh151103/yourust"), 260.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if pill(ui, open_repo, Some(icon::LINK), false).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/vietanh151103/yourust"));
+                }
+                if pill(ui, open_releases, Some(icon::SPARKLES), false).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::RELEASES));
+                }
+            });
+        });
+        divider(ui);
+        setting_row(ui, license_title, Some(license_desc), |_| {});
         for (title, desc) in [
             (tr!("settings-lyrics"), tr!("settings-about-lyrics-sources")),
             (tr!("settings-themes"), tr!("settings-about-themes-credit")),
@@ -4150,7 +4182,7 @@ fn settings_sign_off(app: &mut App, ui: &mut Ui) {
     ui.add_space(40.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
     icon_at(ui, crate::appicon::get(app.app_icon), Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(44.0, 44.0)));
-    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, "ytm-rs", theme::bold(17.0), theme::text());
+    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, "YouRust", theme::bold(17.0), theme::text());
     ui.painter().text(pos2(rect.center().x, rect.top() + 82.0), Align2::CENTER_CENTER, text, theme::regular(13.0), theme::text_dim());
 }
 

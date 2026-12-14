@@ -551,7 +551,7 @@ settings-updates-dev-build = Các bản cập nhật chỉ hoạt động trong 
 settings-checking-for-updates = Đang kiểm tra cập nhật…
 settings-up-to-date = Bạn đang sử dụng phiên bản mới nhất ({ $version }).
 settings-update-downloading = Đang tải xuống { $version }… { $percent }%
-settings-update-ready = Phiên bản { $version } đã sẵn sàng. Nó cài đặt khi bạn đóng ytm-rs.
+settings-update-ready = Phiên bản { $version } đã sẵn sàng. Nó cài đặt khi bạn đóng YouRust.
 settings-update-available = Phiên bản { $version } đã ra mắt. { $step }
 settings-update-failed = Không thể kiểm tra các bản cập nhật: { $error }
 settings-update-rate-limited = GitHub đang giới hạn việc kiểm tra bản cập nhật từ mạng của bạn. Hãy thử lại sau { $minutes } phút.
@@ -577,7 +577,7 @@ settings-whats-new-in = { $version } có gì mới
 
 ## About
 
-settings-about-tagline = Máy khách YouTube Music gốc, nhanh chóng.
+settings-about-tagline = Ứng dụng nghe nhạc native, gọn nhẹ cho Windows.
 settings-copy = Sao chép
 settings-copy-version-tip = Nhấp đúp để sao chép phiên bản
 settings-version-copied = Đã sao chép phiên bản
