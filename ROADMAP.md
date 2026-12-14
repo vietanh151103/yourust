@@ -203,5 +203,48 @@ Kiểm tra: toàn bộ test workspace (gồm test mới `parses_home_immersive_s
   - Cập nhật `.gitignore` bỏ qua `/docs/screens/` và 7 skill bên thứ ba trong `.agents/skills/` (chỉ giữ lại các skill `yourust-*` và chặn tuyệt đối `bin/`, `dist/`, `target/`, `*.dll`, `*.exe`, `*.zip`, cookie/secret).
 **Kiểm tra**: `cargo fmt --check` (các crate YouRust), `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, toàn bộ test workspace (`yourust-lyrics` 36/36, `yourust-platform` 13/13, `yourust-player` 36/36, `yourust-source` 40/40, `yourust-translit` 8/8, `yourust-app` 65/65, `yourust-egui` 611 passed / 10 ignored), build release & đóng gói `dist\yourust-win-x64.zip`, và đẩy lên `origin/main`.
 
+## EGUI-15. Dịch & phiên âm lời bài hát và chuyển đổi thiết bị đầu ra âm thanh trực tiếp trong app
+- **Dịch & phiên âm lời bài hát (`yourust-egui/src/translate.rs`, `backend.rs`, `ui/playback.rs`)**:
+  - Triển khai `translate::fetch_extras` / `fetch_extras_with`: tính phiên âm offline tức thì qua `yourust_translit` (tiếng Trung pinyin, tiếng Hàn Revised Romanization, tự động phát hiện tiếng Quảng Đông), đồng thời dịch gộp theo lô (~900 ký tự / 24 dòng mỗi request, tự lùi sang từng dòng nếu số dòng lệch) và lấy phiên âm phụ cho ngôn ngữ khác (như Nhật romaji) qua endpoint công khai `translate.googleapis.com` (`client=gtx&dt=t&dt=rm`, không gửi cookie/tài khoản, dừng ngay khi gặp HTTP `429`/`403`).
+  - Cache hai tầng trong RAM (tối đa 128 mục) và trên đĩa (`lyrics-translate-cache/`, khớp đúng số dòng hiện tại để tương thích dòng nhạc dạo), nối `Req::LyricsExtras -> Resp::LyricsExtras` trong `backend.rs`, và sửa chốt `extras_asked` trong `ui/playback.rs` để bật `Dịch` sau khi từng kiểm tra `Phiên âm` vẫn gửi yêu cầu dịch bình thường.
+  - Thêm 4 unit test mock HTTP offline trong `translate.rs::tests`.
+- **Chuyển thiết bị đầu ra âm thanh trong app (`yourust-player`, `yourust-egui/src/audio.rs`)**:
+  - Bổ sung `AudioOutputDevice`, `parse_audio_device_list` (lọc `"auto"`, ưu tiên WASAPI trên Windows để tránh trùng OpenAL/SDL), `PlayerConfig::initial_audio_device`, `PlayerCommand::{SetAudioDevice, ListAudioDevices}` và `PlayerHandle::{set_audio_device, list_audio_devices}` trong `yourust-player` (+2 unit test gồm đọc/chuyển thiết bị thật trên `libmpv-2.dll`).
+  - Nối `output_devices`, `AudioCmd::ListDevices`, `AudioCmd::SetDestination` và `initial_audio_device` trong `crates/yourust-egui/src/audio.rs` (kèm cập nhật `initial_audio_device: None` tại `yourust-app`).
+**Kiểm tra**: `cargo fmt --check`, `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, toàn bộ test workspace (`36/36` `yourust-lyrics`, `13/13` `yourust-platform`, `38/38` `yourust-player`, `40/40` `yourust-source`, `8/8` `yourust-translit`, `65/65` `yourust-app`, `615` passed/`10` ignored `yourust-egui`), build release, đóng gói `dist\yourust-win-x64.zip` và đo idle `--exit-after 12`.
+
+## EGUI-16. Tích hợp Discord Rich Presence (1), Last.fm API 2.0 (2) & Bình luận / Credits / Mục phụ YouTube Music (4)
+- **Discord Rich Presence (`yourust-platform::discord`, `yourust-egui/src/discord.rs`, `ui/integrations.rs`)**:
+  - Mở rộng `DiscordActivity` thêm các trường Listening giàu chi tiết (`activity_type: 2`, `name`, `status_display_type`, `details_url`/`state_url`, `large_image`/`large_text`/`large_url`, `small_image`/`small_text`, tối đa 2 `buttons`) và cập nhật `yourust-app/src/integration.rs` dùng `Box<DiscordActivity>` giữ sạch `clippy`.
+  - Hoàn thiện `Card::new` (liên kết dòng, liên kết ảnh bìa, 2 nút bấm), `card_to_activity`, `resolve_client_id` (đọc `YOURUST_DISCORD_CLIENT_ID` / `YTM_DISCORD_CLIENT_ID`, `discord_client_id.txt` hoặc `config.toml`), và luồng nền `Discord` kết nối IPC Windows với cơ chế gộp cập nhật + backoff 15s (+3 test: 1 test `yourust-platform`, 2 test `yourust-egui`).
+- **Last.fm API 2.0 (`yourust-egui/src/lastfm.rs`, `yourust-platform::credentials`, `yourust-source::http`)**:
+  - Xuất `protect_bytes`/`unprotect_bytes` DPAPI từ `yourust-platform`, sửa `WinHttpTransport::post_json` giữ nguyên `Content-Type` khi caller truyền `application/x-www-form-urlencoded`.
+  - Triển khai MD5 thuần RFC 1321, chữ ký `api_sig`, nạp API key/secret qua env/tệp `lastfm_app.json`/build-time XOR, luồng đăng nhập `auth.getToken` + mở trình duyệt + thăm dò `auth.getSession`, lưu phiên mã hóa DPAPI tại `lastfm_session.dpapi`, `track.updateNowPlaying` / `track.scrobble` và tự đăng xuất khi gặp lỗi `9` (+3 test offline `MockHttp`).
+- **Mục phụ trợ YouTube Music (`yourust-source`, `yourust-egui/src/backend.rs`)**:
+  - Bổ sung `TrackCredit`, `get_comments`, `get_comments_page`, `perform_comment_action` (`/youtubei/v1/next` & `comment/*` WEB), `get_track_credits` (`parse_credits_from_description`), `get_playlists_containing_track` (`/youtubei/v1/playlist/get_add_to_playlist`), nối thêm `Req::ArtistPicture`, `Req::MoreQuickPicks` và mở rộng nhận diện bảng xếp hạng/thịnh hành trong `Req::Explore` (+3 test `MockTransport` trong `yourust-source`).
+**Kiểm tra**: `cargo fmt --check`, `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, toàn bộ test workspace (`36/36` `yourust-lyrics`, `14/14` `yourust-platform`, `38/38` `yourust-player`, `43/43` `yourust-source`, `8/8` `yourust-translit`, `65/65` `yourust-app`, `620` passed/`10` ignored `yourust-egui`), build release, đóng gói `dist\yourust-win-x64.zip` và đo idle `--exit-after 12`.
+
+## EGUI-17. Tối ưu tài nguyên & giảm RAM cho `yourust-egui` xuống dưới 100 MB (bỏ phân bậc Đầy đủ/Nhẹ/Tắt)
+- **Ánh xạ file font hệ thống chỉ-đọc (`Win32 CreateFileMappingW`/`MapViewOfFile`) & quét lười (`crates/yourust-egui/src/theme.rs`, `main.rs`, `Cargo.toml`)**:
+  - Thay `std::fs::read` + `Box::leak` ở `theme::map()` và `std::fs::read` ở `theme::scan_fonts()` bằng wrapper RAII `MappedFile` dùng ánh xạ trang ảo chỉ-đọc Windows (`Win32_Security` trên `windows 0.62.2` sẵn có, không thêm crate mới), giúp các tệp font CJK/Emoji/Symbol (~146 MB) không còn bị đọc hết vào Private Heap ngay lúc khởi động.
+  - Bỏ `theme::warm_fonts(&ctx)` lúc khởi động; truyền `ctx.request_repaint()` trong `load_choice` để tải lười khi người dùng chọn font hệ thống (+1 test `mapped_file_reads_bytes_rejects_empty_and_unmaps_cleanly`).
+- **Giới hạn chiều rộng Font Atlas (`crates/yourust-egui/src/ui/mod.rs`)**:
+  - Thêm `cap_max_texture_side` trong `raw_input_hook` để giới hạn `max_texture_side <= 4096` (hạ kích thước atlas từ `16384×32` xuống `4096×32`, giảm 4× RAM atlas khi hiển thị CJK/lyrics) (+1 test `cap_max_texture_side_clamps_above_4096`).
+- **Thu gọn cache ảnh/texture & cache phụ (`images.rs`, `backend.rs`, `translate.rs`, `sponsorblock.rs`)**:
+  - Hạ `BYTES_BUDGET` (`32 -> 6 MiB`), `TEXTURE_BUDGET` (`64 -> 20 MiB`), `BIG_UNUSED` (`30s -> 15s`), `UNUSED` (`240s -> 90s`).
+  - Giới hạn `tokio` blocking pool (`max_blocking_threads(6)`, `thread_keep_alive(15s)`), `track_cache` (`2000 -> 512`), `translate` RAM cache (`128 -> 48`), `sponsorblock` RAM cache (`256 -> 64`).
+- **Cấu hình `libmpv2` thuần âm thanh & tiết kiệm thức dậy (`yourust-player/src/{engine.rs,video_decoder.rs,lib.rs}`, `yourust-egui/src/{audio.rs,trim.rs}`, `yourust-app/src/{main.rs,ui.rs}`)**:
+  - Bổ sung `PlayerConfig::audio_only` (`vo=null`, `hwdec=no`, `demuxer-max-bytes=4MiB`, `demuxer-max-back-bytes=1MiB`, `demuxer-readahead-secs=15`, tắt script tích hợp thừa `load-stats-overlay`/`load-auto-profiles`/`load-console`) và bật `audio_only: true` trên `yourust-egui` (+1 test `audio_only_config_initializes_mpv_and_plays_wav_to_eof`).
+  - Hạ bộ đệm `video_decoder` (`32MiB -> 12MiB`/`2MiB`), dùng `rx.recv_timeout(120ms)` khi luồng `yourust-audio` đang dừng, hạ `trim::AFTER` (`60s -> 15s`) và thêm `trim::maybe_trim_after_startup` (chạy 1 lần ở `t >= 5s`).
+**Kiểm tra**: `fmt`, `clippy --exclude yourust-egui -D warnings`, toàn bộ unit test workspace offline (`622` passed/`10` ignored `yourust-egui`, `39/39` `yourust-player`, `36/36` `yourust-lyrics`, `14/14` `yourust-platform`, `43/43` `yourust-source`, `8/8` `yourust-translit`, `65/65` `yourust-app`), build release, đóng gói `dist\yourust-win-x64.zip` và đo trước/sau trên `yourust-egui.exe --exit-after 12`.
+
+## EGUI-18. Tạo bộ cài đặt 1 tệp Windows (`YouRust-Setup-x64.exe`) & đẩy mã nguồn lên `origin/main`
+- **Crate cài đặt native không phụ thuộc ngoài (`crates/yourust-setup`)**:
+  - `sha256.rs` (SHA-256 + CRC-32 thuần Rust), `zip.rs` (kiểm tra footer `YRSTINST` + giải nén ZIP Store/Deflate qua `miniz_oxide` sẵn có và chặn path traversal), `win.rs` (`MessageBoxW`, `%LOCALAPPDATA%\Programs\YouRust`, shortcut Desktop/Start Menu COM `IShellLinkW`, đăng ký `HKCU\...\Uninstall\YouRust`, tự dọn `Uninstall-YouRust.exe` qua `cmd.exe /C`), và `main.rs` hỗ trợ cài đặt GUI / `--silent` / `--uninstall` và tự khởi chạy `yourust-egui.exe` ngay sau khi cài xong.
+- **Script đóng gói (`scripts/build-installer.ps1`)**:
+  - Build release `yourust-setup`, đóng gói toàn bộ `yourust-egui.exe`, `libmpv-2.dll`, `WebView2Loader.dll`, `yt-dlp.exe`, `yourust.ico`, `config.example.toml`, `README.txt`, `SHA256SUMS.txt` vào `dist\YouRust-Setup-x64.exe` (kèm `dist\YouRust-Setup-x64.sha256.txt`).
+- **Kiểm tra & đồng bộ Git**:
+  - `cargo fmt -p yourust-setup -- --check`, `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`, `cargo test -p yourust-setup --offline` (`6/6`), kiểm chứng E2E cài im lặng -> mở `yourust-egui.exe --exit-after 4` -> gỡ sạch (`DIR_EXISTS_AFTER_UNINSTALL=False`), commit & push sạch mã nguồn/tài liệu `EGUI-15`..`EGUI-18` lên `origin/main`.
+
 ## Sau này (không làm nếu chưa được yêu cầu)
 Podcast, âm Hán-Việt, Jyutping, tiếng Nhật.

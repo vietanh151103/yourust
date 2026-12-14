@@ -8,6 +8,7 @@ members = [
     "crates/yourust-lyrics",
     "crates/yourust-translit",
     "crates/yourust-platform",
+    "crates/yourust-setup",
 ]
 exclude = ["t0-poc"]
 default-members = ["crates/yourust-app"]

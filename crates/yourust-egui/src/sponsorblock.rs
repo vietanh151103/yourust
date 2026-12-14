@@ -8,7 +8,7 @@ use yourust_source::{HttpTransport, WinHttpTransport};
 
 const SPONSORBLOCK_API: &str = "https://sponsor.ajay.app/api/skipSegments";
 const CATEGORIES_PARAM: &str = "%5B%22music_offtopic%22%2C%22sponsor%22%2C%22selfpromo%22%2C%22interaction%22%2C%22intro%22%2C%22outro%22%5D";
-const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_CACHE_ENTRIES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Segment {

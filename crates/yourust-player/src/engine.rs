@@ -8,6 +8,8 @@ use crate::resolver::{
 use libmpv2::events::Event;
 use libmpv2::{mpv_end_file_reason, Mpv};
 use log::{debug, info, warn};
+use serde::Deserialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -35,6 +37,55 @@ pub enum EndReason {
     Error,
 }
 
+/// Audio output device reported by `libmpv`'s `audio-device-list` property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Parses mpv's `audio-device-list` JSON string into normalized output devices.
+pub fn parse_audio_device_list(json: &str) -> Vec<AudioOutputDevice> {
+    #[derive(Deserialize)]
+    struct RawDevice {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        description: String,
+    }
+
+    let Ok(raw) = serde_json::from_str::<Vec<RawDevice>>(json) else {
+        return Vec::new();
+    };
+    let has_wasapi = raw.iter().any(|d| d.name.starts_with("wasapi/"));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    for d in raw {
+        let id = d.name.trim();
+        if id.is_empty() || id == "auto" {
+            continue;
+        }
+        if has_wasapi && !id.starts_with("wasapi/") {
+            continue;
+        }
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let label = d.description.trim();
+        let name = if label.is_empty() {
+            id.to_owned()
+        } else {
+            label.to_owned()
+        };
+        out.push(AudioOutputDevice {
+            id: id.to_owned(),
+            name,
+        });
+    }
+    out
+}
+
 /// Configuration passed when spawning [`PlayerHandle`].
 #[derive(Debug, Clone)]
 pub struct PlayerConfig {
@@ -48,6 +99,10 @@ pub struct PlayerConfig {
     pub cookie_file: Option<PathBuf>,
     /// Use mpv null audio output (`ao=null`), intended for headless tests.
     pub audio_device_null: bool,
+    /// Configure mpv purely for audio (`vo=null`, `hwdec=no`, smaller demuxer buffers).
+    pub audio_only: bool,
+    /// Optional initial mpv `audio-device` ID (`None` or empty uses `"auto"`).
+    pub initial_audio_device: Option<String>,
     /// Optional cache directory passed to `yt-dlp --cache-dir` for faster extractor reuse.
     pub cache_dir: Option<PathBuf>,
     /// Enables background stream prefetching for queue-next and featured tracks.
@@ -62,6 +117,8 @@ impl Default for PlayerConfig {
             js_runtime: "node".to_string(),
             cookie_file: None,
             audio_device_null: false,
+            audio_only: false,
+            initial_audio_device: None,
             cache_dir: None,
             enable_prefetch: true,
         }
@@ -128,6 +185,10 @@ pub enum PlayerCommand {
         speed: f64,
         pitch_correction: bool,
     },
+    /// Switches mpv's `audio-device` output (`""` or `"auto"` selects system default).
+    SetAudioDevice(String),
+    /// Queries mpv's live `audio-device-list` and returns parsed devices over the channel.
+    ListAudioDevices(Sender<Vec<AudioOutputDevice>>),
     /// Gracefully stops mpv and exits the player thread.
     Shutdown,
 }
@@ -399,6 +460,25 @@ impl PlayerHandle {
         })
     }
 
+    pub fn set_audio_device(&self, device_id: Option<String>) -> Result<(), PlayerError> {
+        let target = device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_owned();
+        self.send(PlayerCommand::SetAudioDevice(target))
+    }
+
+    pub fn list_audio_devices(&self) -> Vec<AudioOutputDevice> {
+        let (tx, rx) = mpsc::channel();
+        if self.send(PlayerCommand::ListAudioDevices(tx)).is_err() {
+            return Vec::new();
+        }
+        rx.recv_timeout(Duration::from_millis(600))
+            .unwrap_or_default()
+    }
+
     /// Signals the player thread to stop `mpv` and waits for it to exit cleanly.
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(PlayerCommand::Shutdown);
@@ -467,17 +547,20 @@ impl PlayerWorker {
 
         let mpv = Mpv::with_initializer(|init| {
             init.set_option("load-scripts", "yes")?;
+            let _ = init.set_option("load-stats-overlay", "no");
+            let _ = init.set_option("load-auto-profiles", "no");
+            let _ = init.set_option("load-console", "no");
             init.set_option("ytdl", "yes")?;
             init.set_option("vid", "no")?;
             init.set_option("force-window", "no")?;
-            init.set_option("hwdec", "auto-safe")?;
+            init.set_option("hwdec", if config.audio_only { "no" } else { "auto-safe" })?;
             init.set_option("osc", "no")?;
             init.set_option("keepaspect", "yes")?;
             init.set_option("title", "YouRust Video")?;
             init.set_option("geometry", "960x540")?;
             init.set_option(
                 "vo",
-                if config.audio_device_null {
+                if config.audio_device_null || config.audio_only {
                     "null"
                 } else {
                     "gpu"
@@ -489,8 +572,17 @@ impl PlayerWorker {
             init.set_option("cache", "yes")?;
             init.set_option("cache-secs", "10")?;
             init.set_option("cache-pause-initial", "no")?;
-            init.set_option("demuxer-max-bytes", "16MiB")?;
-            init.set_option("demuxer-max-back-bytes", "4MiB")?;
+            init.set_option(
+                "demuxer-max-bytes",
+                if config.audio_only { "4MiB" } else { "16MiB" },
+            )?;
+            init.set_option(
+                "demuxer-max-back-bytes",
+                if config.audio_only { "1MiB" } else { "4MiB" },
+            )?;
+            if config.audio_only {
+                let _ = init.set_option("demuxer-readahead-secs", "15");
+            }
             init.set_option("audio-buffer", "0.2")?;
             init.set_option("network-timeout", "15")?;
             init.set_option(
@@ -500,6 +592,13 @@ impl PlayerWorker {
             init.set_option("volume", i64::from(initial_volume))?;
             if config.audio_device_null {
                 init.set_option("ao", "null")?;
+            } else if let Some(dev) = config
+                .initial_audio_device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                init.set_option("audio-device", dev)?;
             }
             if let Some(ref opts) = script_opts {
                 init.set_option("script-opts", opts.as_str())?;
@@ -1171,6 +1270,26 @@ impl PlayerWorker {
                 if let Err(err) = self.mpv.set_property("audio-pitch-correction", val) {
                     warn!("set audio-pitch-correction failed: {err}");
                 }
+            }
+            PlayerCommand::SetAudioDevice(id) => {
+                let trimmed = id.trim();
+                let target = if trimmed.is_empty() { "auto" } else { trimmed };
+                if let Err(err) = self.mpv.set_property("audio-device", target) {
+                    warn!("set audio-device={target} failed: {err}");
+                    if target != "auto" {
+                        let _ = self.mpv.set_property("audio-device", "auto");
+                    }
+                }
+            }
+            PlayerCommand::ListAudioDevices(reply) => {
+                let list = match self.mpv.get_property::<String>("audio-device-list") {
+                    Ok(json) => parse_audio_device_list(&json),
+                    Err(err) => {
+                        warn!("read audio-device-list failed: {err}");
+                        Vec::new()
+                    }
+                };
+                let _ = reply.send(list);
             }
             PlayerCommand::Shutdown => return true,
         }

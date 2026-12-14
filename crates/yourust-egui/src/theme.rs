@@ -1257,6 +1257,7 @@ static INSTALLED_FONTS: std::sync::OnceLock<Vec<SysFamily>> = std::sync::OnceLoc
 static SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SCANNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[allow(dead_code)]
 /// Start looking for installed fonts, so nothing on the UI thread has to wait for it.
 pub fn warm_fonts(ctx: &egui::Context) {
     let ctx = ctx.clone();
@@ -1323,7 +1324,7 @@ fn scan_fonts() -> Vec<SysFamily> {
     }
     let mut families: std::collections::BTreeMap<String, SysFamily> = std::collections::BTreeMap::new();
     for path in files {
-        let Ok(data) = std::fs::read(&path) else { continue };
+        let Some(data) = MappedFile::open(&path) else { continue };
         let Ok(fonts) = skrifa::raw::FileRef::new(&data) else { continue };
         for (index, font) in fonts.fonts().enumerate() {
             let Ok(font) = font else { continue };
@@ -1381,7 +1382,7 @@ fn face_near(family: &SysFamily, target: f32) -> Option<Face> {
 /// in `others`, for the rest. A name can list fallbacks, "Segoe UI Variable, Segoe UI",
 /// tried in order. Until the scan has finished they're all Inter; `fonts_became_ready`
 /// says when to come back.
-fn load_choice(ui_font: &str, others: &[&str]) {
+fn load_choice(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     let wanted = |n: &str| !n.is_empty() && lyric_key(n).is_none() && !n.eq_ignore_ascii_case("inter");
     let ui_name = effective_font(ui_font);
     let mut extras: Vec<String> = Vec::new();
@@ -1396,7 +1397,12 @@ fn load_choice(ui_font: &str, others: &[&str]) {
     if CHOICE.read().unwrap().as_ref().map(|c| &c.name) == name.as_ref() && EXTRAS.read().unwrap().iter().map(|c| &c.name).eq(extras.iter()) {
         return;
     }
-    let scan = if name.is_some() || !extras.is_empty() { installed_fonts(|| {}) } else { None };
+    let scan = if name.is_some() || !extras.is_empty() {
+        let c = ctx.clone();
+        installed_fonts(move || c.request_repaint())
+    } else {
+        None
+    };
     let Some(all) = scan else {
         *CHOICE.write().unwrap() = None;
         EXTRAS.write().unwrap().clear();
@@ -1553,7 +1559,7 @@ fn font_data(face: Face, y_offset_factor: f32) -> FontData {
 ///
 /// `others`: what else the theme names, beyond what's bundled and `ui_font`.
 pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
-    load_choice(ui_font, others);
+    load_choice(ctx, ui_font, others);
     let ui_key = font_key(ui_font);
     // Installing rebuilds the font atlas; most themes share a UI font, so skip repeats.
     static INSTALLED: std::sync::Mutex<Option<(&'static str, String, Vec<String>)>> = std::sync::Mutex::new(None);
@@ -1687,6 +1693,97 @@ fn shared_bytes(blob: &egui::epaint::text::Blob) -> egui::epaint::text::Blob {
     blob.clone()
 }
 
+/// Read-only memory-mapped view of a font file (Windows `MapViewOfFile`, fallback read elsewhere).
+struct MappedFile {
+    #[cfg(windows)]
+    ptr: *const u8,
+    #[cfg(windows)]
+    len: usize,
+    #[cfg(not(windows))]
+    data: Vec<u8>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for MappedFile {}
+#[cfg(windows)]
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    fn open(path: &std::path::Path) -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+
+            let file = std::fs::File::open(path).ok()?;
+            let len_u64 = file.metadata().ok()?.len();
+            let len = usize::try_from(len_u64).ok().filter(|&n| n > 0)?;
+            unsafe {
+                let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+                let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+                let _ = CloseHandle(mapping);
+                if view.Value.is_null() {
+                    return None;
+                }
+                Some(Self { ptr: view.Value.cast::<u8>(), len })
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let data = std::fs::read(path).ok()?;
+            if data.is_empty() {
+                return None;
+            }
+            Some(Self { data })
+        }
+    }
+
+    fn leak_static(self) -> &'static [u8] {
+        #[cfg(windows)]
+        {
+            let ptr = self.ptr;
+            let len = self.len;
+            std::mem::forget(self);
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        }
+        #[cfg(not(windows))]
+        {
+            let data = self.data.clone();
+            drop(self);
+            Box::leak(data.into_boxed_slice())
+        }
+    }
+}
+
+impl std::ops::Deref for MappedFile {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        #[cfg(windows)]
+        {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+        #[cfg(not(windows))]
+        {
+            &self.data
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr as *mut std::ffi::c_void });
+            }
+            self.ptr = std::ptr::null();
+        }
+    }
+}
+
 /// Map a font file for the rest of the process. Kept by canonical path, so a file is
 /// mapped once however many weights, faces or installed-font picks use it, and whichever
 /// spelling names it (the installed-font scan's C:\WINDOWS, the fallback list's C:\Windows).
@@ -1697,8 +1794,7 @@ fn map(path: impl AsRef<std::path::Path>) -> Option<&'static [u8]> {
     if let Some((_, bytes)) = mapped.iter().find(|(p, _)| *p == path) {
         return Some(bytes);
     }
-    let data = std::fs::read(&path).ok()?;
-    let bytes: &'static [u8] = Box::leak(data.into_boxed_slice());
+    let bytes = MappedFile::open(&path)?.leak_static();
     mapped.push((path, bytes));
     Some(bytes)
 }
@@ -1991,6 +2087,25 @@ mod tests {
         assert_eq!(cjk_order("ja-JP"), Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]));
         assert_eq!(cjk_order("ko-KR"), Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW]));
         assert_eq!(cjk_order("en-US"), None);
+    }
+
+    #[test]
+    fn mapped_file_reads_bytes_rejects_empty_and_unmaps_cleanly() {
+        let dir = std::env::temp_dir().join(format!("yourust-mmap-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_path = dir.join("sample.bin");
+        let empty_path = dir.join("empty.bin");
+        std::fs::write(&data_path, b"YourustFontBytes").unwrap();
+        std::fs::write(&empty_path, b"").unwrap();
+
+        assert!(MappedFile::open(&empty_path).is_none());
+        {
+            let mapped = MappedFile::open(&data_path).expect("non-empty file maps");
+            assert_eq!(&*mapped, b"YourustFontBytes");
+        }
+        std::fs::remove_file(&data_path).unwrap();
+        std::fs::remove_file(&empty_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The font atlas stays 4096 wide on a GPU that allows 16384, so it can't grow

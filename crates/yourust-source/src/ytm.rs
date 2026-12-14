@@ -8,7 +8,7 @@ use crate::model::{
     ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage, ArtistSummary, FeedChip,
     HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage, PlaylistDetail, PlaylistId,
     PlaylistSummary, SearchPage, SearchResults, SearchScope, SearchSuggestionTerm,
-    SearchSuggestions, Thumbnail, TrackCounterpart, TrackDetail, TrackId, TrackRating,
+    SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail, TrackId, TrackRating,
     TrackSummary,
 };
 use crate::rate_limit::RateLimiter;
@@ -44,6 +44,12 @@ const EDIT_PLAYLIST_URL: &str =
     "https://music.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false";
 const DELETE_PLAYLIST_URL: &str =
     "https://music.youtube.com/youtubei/v1/playlist/delete?prettyPrint=false";
+const GET_ADD_TO_PLAYLIST_URL: &str =
+    "https://music.youtube.com/youtubei/v1/playlist/get_add_to_playlist?prettyPrint=false";
+const YT_WEB_ORIGIN: &str = "https://www.youtube.com";
+const YT_WEB_API_BASE: &str = "https://www.youtube.com/youtubei/v1/";
+const YT_WEB_CLIENT_NAME: &str = "WEB";
+const YT_WEB_CLIENT_VERSION: &str = "2.20261201.00.00";
 
 const ORIGIN: &str = "https://music.youtube.com";
 const CLIENT_NAME: &str = "WEB_REMIX";
@@ -236,6 +242,54 @@ impl<T: HttpTransport> YtmClient<T> {
 
         let body = serde_json::to_string(payload)?;
         let resp = self.transport.post_json(url, &headers, &body)?;
+        check_response_safety(resp.status, &resp.body)?;
+        let parsed: Value = serde_json::from_str(&resp.body)?;
+        Ok(parsed)
+    }
+
+    fn post_youtube_web(&self, endpoint: &str, extra_body: &Value) -> Result<Value, SourceError> {
+        self.limiter.acquire();
+
+        let (hl, gl) = self.locale();
+        let accept_lang = format!("{hl}-{gl},{hl};q=0.9");
+        let mut header_owned: Vec<(&str, String)> = vec![
+            ("Origin", YT_WEB_ORIGIN.to_string()),
+            ("Referer", format!("{YT_WEB_ORIGIN}/")),
+            ("X-Origin", YT_WEB_ORIGIN.to_string()),
+            ("X-YouTube-Client-Name", "1".to_string()),
+            (
+                "X-YouTube-Client-Version",
+                YT_WEB_CLIENT_VERSION.to_string(),
+            ),
+            ("Accept-Language", accept_lang),
+        ];
+
+        if let Some(auth) = self.auth_snapshot() {
+            header_owned.push(("Cookie", auth.cookie_header().to_string()));
+            header_owned.push(("X-Goog-AuthUser", "0".to_string()));
+            if let Some(sapi_hdr) = auth.current_sapisidhash(YT_WEB_ORIGIN) {
+                header_owned.push(("Authorization", sapi_hdr));
+            }
+        }
+
+        let mut payload_map = extra_body.as_object().cloned().unwrap_or_default();
+        payload_map.insert(
+            "context".to_string(),
+            json!({
+                "client": {
+                    "clientName": YT_WEB_CLIENT_NAME,
+                    "clientVersion": YT_WEB_CLIENT_VERSION,
+                    "hl": hl,
+                    "gl": gl
+                }
+            }),
+        );
+
+        let url = format!("{YT_WEB_API_BASE}{endpoint}?prettyPrint=false");
+        let headers: Vec<(&str, &str)> =
+            header_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = serde_json::to_string(&Value::Object(payload_map))?;
+        let resp = self.transport.post_json(&url, &headers, &body)?;
         check_response_safety(resp.status, &resp.body)?;
         let parsed: Value = serde_json::from_str(&resp.body)?;
         Ok(parsed)
@@ -1549,6 +1603,253 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         }
         Ok(result)
     }
+
+    fn get_comments(&self, id: &TrackId) -> Result<Value, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        let next_root = self.post_youtube_web("next", &json!({ "videoId": trimmed }))?;
+        let Some(token) = find_comments_continuation_token(&next_root) else {
+            return Ok(json!({ "commentsOff": true }));
+        };
+        self.get_comments_page(&token)
+    }
+
+    fn get_comments_page(&self, token: &str) -> Result<Value, SourceError> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "comments token cannot be empty".to_string(),
+            ));
+        }
+        self.post_youtube_web("next", &json!({ "continuation": trimmed }))
+    }
+
+    fn perform_comment_action(&self, endpoint: &str, body: &Value) -> Result<Value, SourceError> {
+        self.require_auth()?;
+        let clean = endpoint.trim().trim_start_matches('/');
+        if !clean.starts_with("comment/") {
+            return Err(SourceError::InvalidInput(format!(
+                "unsupported comment endpoint: {clean}"
+            )));
+        }
+        self.post_youtube_web(clean, body)
+    }
+
+    fn get_track_credits(&self, id: &TrackId) -> Result<Vec<TrackCredit>, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        let (hl, gl) = self.locale();
+        let cache_key = format!("v1:{}:{hl}:{gl}:{trimmed}", self.auth_scope());
+        if let Some(cached) = self
+            .cache
+            .get_json::<Vec<TrackCredit>>("credits", &cache_key)
+        {
+            return Ok(cached);
+        }
+
+        let payload = json!({
+            "context": self.innertube_context(),
+            "videoId": trimmed,
+        });
+        let root = self.post_innertube(PLAYER_URL, &payload)?;
+        let desc = root
+            .pointer("/videoDetails/shortDescription")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mut credits = parse_credits_from_description(desc);
+        if credits.is_empty() {
+            if let Some(author) = root
+                .pointer("/videoDetails/author")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
+                credits.push(TrackCredit {
+                    role: "Channel".to_string(),
+                    names: vec![author.to_string()],
+                });
+            }
+        }
+        if let Err(err) = self
+            .cache
+            .put_json("credits", &cache_key, METADATA_CACHE_TTL, &credits)
+        {
+            warn!("failed to cache track credits: {err}");
+        }
+        Ok(credits)
+    }
+
+    fn get_playlists_containing_track(&self, id: &TrackId) -> Result<HashSet<String>, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "track id cannot be empty".to_string(),
+            ));
+        }
+        if !self.is_authenticated() {
+            return Ok(HashSet::new());
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "videoIds": [trimmed],
+        });
+        let root = self.post_innertube(GET_ADD_TO_PLAYLIST_URL, &payload)?;
+        Ok(parse_playlists_containing_track(&root))
+    }
+}
+
+fn find_first_token_in_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(tok) = map
+                .get("continuationCommand")
+                .and_then(|c| c.get("token"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+            if let Some(tok) = map
+                .get("nextContinuationData")
+                .and_then(|d| d.get("continuation"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tok.to_string());
+            }
+            for child in map.values() {
+                if let Some(tok) = find_first_token_in_value(child) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(find_first_token_in_value),
+        _ => None,
+    }
+}
+
+fn find_comments_continuation_token(root: &Value) -> Option<String> {
+    let panels = root.get("engagementPanels").and_then(Value::as_array)?;
+    for panel in panels {
+        let Some(renderer) = panel.get("engagementPanelSectionListRenderer") else {
+            continue;
+        };
+        let target_id = renderer
+            .get("targetId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let panel_id = renderer
+            .get("panelIdentifier")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if target_id.contains("comments") || panel_id.contains("comment") {
+            if let Some(tok) = find_first_token_in_value(renderer) {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts structured role credits (e.g. `Producer: ...`, `Composer: ...`) from YouTube Music track descriptions.
+pub fn parse_credits_from_description(desc: &str) -> Vec<TrackCredit> {
+    let mut out: Vec<TrackCredit> = Vec::new();
+    let push_role = |out: &mut Vec<TrackCredit>, role: &str, name: &str| {
+        let r = role.trim();
+        let n = name.trim();
+        if r.is_empty() || n.is_empty() {
+            return;
+        }
+        if let Some(existing) = out.iter_mut().find(|c| c.role.eq_ignore_ascii_case(r)) {
+            if !existing.names.iter().any(|x| x == n) {
+                existing.names.push(n.to_string());
+            }
+        } else {
+            out.push(TrackCredit {
+                role: r.to_string(),
+                names: vec![n.to_string()],
+            });
+        }
+    };
+
+    for raw_line in desc.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.eq_ignore_ascii_case("Auto-generated by YouTube.") {
+            continue;
+        }
+        if let Some(provider) = line.strip_prefix("Provided to YouTube by ") {
+            push_role(&mut out, "Provided by", provider);
+            continue;
+        }
+        if line.starts_with('℗') || line.starts_with('©') {
+            push_role(&mut out, "Copyright", line);
+            continue;
+        }
+        let Some((left, right)) = line.split_once(':') else {
+            continue;
+        };
+        let role = left.trim();
+        let value = right.trim();
+        if role.is_empty()
+            || value.is_empty()
+            || role.len() > 48
+            || role.starts_with("http")
+            || value.starts_with("//")
+            || role.chars().any(char::is_control)
+        {
+            continue;
+        }
+        push_role(&mut out, role, value);
+    }
+
+    out
+}
+
+fn parse_playlists_containing_track(val: &Value) -> HashSet<String> {
+    fn walk(v: &Value, out: &mut HashSet<String>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(opt) = map.get("playlistAddToOptionRenderer") {
+                    let status = opt
+                        .get("containsSelectedVideos")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if status == "ALL" {
+                        if let Some(pid) = opt
+                            .get("playlistId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.insert(pid.to_string());
+                        }
+                    }
+                }
+                for child in map.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = HashSet::new();
+    walk(val, &mut out);
+    out
 }
 
 /// Extracts paired `ATV` <-> `OMV` video IDs from InnerTube `/youtubei/v1/next` `playlistPanelVideoWrapperRenderer`.
@@ -6633,5 +6934,121 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn fetches_comments_token_from_engagement_panel_and_returns_comments_off_when_missing() {
+        let next_with_comments = json!({
+            "engagementPanels": [
+                {
+                    "engagementPanelSectionListRenderer": {
+                        "targetId": "engagement-panel-comments-section",
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [{
+                                    "itemSectionRenderer": {
+                                        "contents": [{
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": {
+                                                    "continuationCommand": { "token": "COMMENTS_TOK_1" }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let comments_page = json!({
+            "onResponseReceivedEndpoints": [{
+                "reloadContinuationItemsCommand": {
+                    "continuationItems": []
+                }
+            }]
+        });
+        let next_without_comments = json!({ "engagementPanels": [] });
+
+        let cache_dir =
+            std::env::temp_dir().join(format!("yourust_comments_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache_dir);
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: next_with_comments.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: comments_page.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: next_without_comments.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let page = client
+            .get_comments(&TrackId("w4nihuYVTW0".to_string()))
+            .expect("comments page ok");
+        assert!(page.get("onResponseReceivedEndpoints").is_some());
+
+        let off = client
+            .get_comments(&TrackId("disabled123".to_string()))
+            .expect("comments off fallback");
+        assert_eq!(off["commentsOff"], true);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parses_structured_track_credits_from_art_track_description() {
+        let desc = "Provided to YouTube by JYP Entertainment\n\nWhat is Love? · TWICE\n\nWhat is Love?\n\n℗ 2018 JYP Entertainment\n\nReleased on: 2018-04-09\n\nComposer: J.Y. Park\nLyricist: J.Y. Park\nComposer: Lee Woo Min\nAuto-generated by YouTube.";
+        let credits = parse_credits_from_description(desc);
+        assert_eq!(credits[0].role, "Provided by");
+        assert_eq!(credits[0].names, vec!["JYP Entertainment"]);
+        assert_eq!(credits[2].role, "Released on");
+        assert_eq!(credits[2].names, vec!["2018-04-09"]);
+        let composers = credits
+            .iter()
+            .find(|c| c.role == "Composer")
+            .expect("composer credit");
+        assert_eq!(composers.names, vec!["J.Y. Park", "Lee Woo Min"]);
+    }
+
+    #[test]
+    fn extracts_playlist_ids_containing_track_from_add_to_playlist() {
+        let body = json!({
+            "contents": [{
+                "addToPlaylistRenderer": {
+                    "playlists": [
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "PL_MATCH_1",
+                                "containsSelectedVideos": "ALL"
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "PL_OTHER_2",
+                                "containsSelectedVideos": "NONE"
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "LM",
+                                "containsSelectedVideos": "ALL"
+                            }
+                        }
+                    ]
+                }
+            }]
+        });
+        let ids = parse_playlists_containing_track(&body);
+        assert!(ids.contains("PL_MATCH_1"));
+        assert!(ids.contains("LM"));
+        assert!(!ids.contains("PL_OTHER_2"));
     }
 }

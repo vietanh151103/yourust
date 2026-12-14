@@ -12,12 +12,23 @@ const OP_FRAME: u32 = 1;
 const MAX_FRAME_BYTES: u32 = 64 * 1024;
 
 /// Activity shown on the user's Discord profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscordActivity {
     pub details: String,
     pub state: String,
     pub start_unix: Option<i64>,
     pub end_unix: Option<i64>,
+    pub activity_type: Option<u8>,
+    pub name: Option<String>,
+    pub status_display_type: Option<u8>,
+    pub details_url: Option<String>,
+    pub state_url: Option<String>,
+    pub large_image: Option<String>,
+    pub large_text: Option<String>,
+    pub large_url: Option<String>,
+    pub small_image: Option<String>,
+    pub small_text: Option<String>,
+    pub buttons: Vec<(String, String)>,
 }
 
 /// Encodes one IPC frame: little-endian opcode, little-endian length, JSON payload.
@@ -47,10 +58,37 @@ pub fn handshake_payload(client_id: &str) -> String {
 /// Builds a `SET_ACTIVITY` command payload (`None` clears the activity).
 pub fn activity_payload(pid: u32, nonce: u64, activity: Option<&DiscordActivity>) -> String {
     let activity_json = activity.map(|a| {
-        let mut obj = json!({
-            "details": clamp_field(&a.details),
-            "state": clamp_field(&a.state),
-        });
+        let mut obj = serde_json::Map::new();
+        if let Some(kind) = a.activity_type {
+            obj.insert("type".to_string(), json!(kind));
+        }
+        if let Some(name) = a.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert(
+                "name".to_string(),
+                json!(name.chars().take(128).collect::<String>()),
+            );
+        }
+        if let Some(display_type) = a.status_display_type {
+            obj.insert("status_display_type".to_string(), json!(display_type));
+        }
+        obj.insert("details".to_string(), json!(clamp_field(&a.details)));
+        obj.insert("state".to_string(), json!(clamp_field(&a.state)));
+        if let Some(url) = a
+            .details_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("details_url".to_string(), json!(url));
+        }
+        if let Some(url) = a
+            .state_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("state_url".to_string(), json!(url));
+        }
         if a.start_unix.is_some() || a.end_unix.is_some() {
             let mut ts = serde_json::Map::new();
             if let Some(s) = a.start_unix {
@@ -59,9 +97,66 @@ pub fn activity_payload(pid: u32, nonce: u64, activity: Option<&DiscordActivity>
             if let Some(e) = a.end_unix {
                 ts.insert("end".to_string(), json!(e));
             }
-            obj["timestamps"] = serde_json::Value::Object(ts);
+            obj.insert("timestamps".to_string(), serde_json::Value::Object(ts));
         }
-        obj
+        let mut assets = serde_json::Map::new();
+        if let Some(img) = a
+            .large_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            assets.insert("large_image".to_string(), json!(img));
+        }
+        if let Some(txt) = a
+            .large_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            assets.insert("large_text".to_string(), json!(clamp_field(txt)));
+        }
+        if let Some(url) = a
+            .large_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            assets.insert("large_url".to_string(), json!(url));
+        }
+        if let Some(img) = a
+            .small_image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            assets.insert("small_image".to_string(), json!(img));
+        }
+        if let Some(txt) = a
+            .small_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            assets.insert("small_text".to_string(), json!(clamp_field(txt)));
+        }
+        if !assets.is_empty() {
+            obj.insert("assets".to_string(), serde_json::Value::Object(assets));
+        }
+        let buttons: Vec<serde_json::Value> = a
+            .buttons
+            .iter()
+            .filter_map(|(label, url)| {
+                let lbl: String = label.trim().chars().take(32).collect();
+                let u = url.trim();
+                (!lbl.is_empty() && !u.is_empty()).then(|| json!({ "label": lbl, "url": u }))
+            })
+            .take(2)
+            .collect();
+        if !buttons.is_empty() {
+            obj.insert("buttons".to_string(), serde_json::Value::Array(buttons));
+        }
+        serde_json::Value::Object(obj)
     });
     json!({
         "cmd": "SET_ACTIVITY",
@@ -185,6 +280,7 @@ mod tests {
             state: "x".repeat(300),
             start_unix: Some(1_700_000_000),
             end_unix: None,
+            ..Default::default()
         };
         let raw = activity_payload(42, 7, Some(&act));
         let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
@@ -206,6 +302,53 @@ mod tests {
     }
 
     #[test]
+    fn builds_rich_listening_payload_with_assets_and_buttons() {
+        let act = DiscordActivity {
+            details: "What is Love?".to_string(),
+            state: "TWICE".to_string(),
+            start_unix: Some(100),
+            end_unix: Some(300),
+            activity_type: Some(2),
+            name: Some("YouRust".to_string()),
+            status_display_type: Some(2),
+            details_url: Some("https://music.youtube.com/watch?v=w4nihuYVTW0".to_string()),
+            large_image: Some("https://lh3.googleusercontent.com/cover".to_string()),
+            large_text: Some("What is Love?".to_string()),
+            small_image: Some("https://lh3.googleusercontent.com/artist".to_string()),
+            small_text: Some("TWICE".to_string()),
+            buttons: vec![
+                (
+                    "Listen on YouTube Music".to_string(),
+                    "https://music.youtube.com/watch?v=w4nihuYVTW0".to_string(),
+                ),
+                (
+                    "Extra ignored?".to_string(),
+                    "https://example.com/2".to_string(),
+                ),
+                (
+                    "Third button".to_string(),
+                    "https://example.com/3".to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+        let raw = activity_payload(10, 2, Some(&act));
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(v["args"]["activity"]["type"], 2);
+        assert_eq!(v["args"]["activity"]["name"], "YouRust");
+        assert_eq!(v["args"]["activity"]["status_display_type"], 2);
+        assert_eq!(
+            v["args"]["activity"]["assets"]["large_image"],
+            "https://lh3.googleusercontent.com/cover"
+        );
+        assert_eq!(v["args"]["activity"]["assets"]["small_text"], "TWICE");
+        assert_eq!(
+            v["args"]["activity"]["buttons"].as_array().map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[test]
     fn performs_handshake_and_set_activity_over_mock_pipe() {
         let mut incoming = encode_frame(1, r#"{"cmd":"DISPATCH","evt":"READY"}"#);
         incoming.extend(encode_frame(1, r#"{"cmd":"SET_ACTIVITY"}"#));
@@ -218,8 +361,7 @@ mod tests {
             .set_activity(Some(&DiscordActivity {
                 details: "Song".to_string(),
                 state: "Artist".to_string(),
-                start_unix: None,
-                end_unix: None,
+                ..Default::default()
             }))
             .expect("activity ok");
         let written = &client.stream.written;

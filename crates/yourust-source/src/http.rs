@@ -325,8 +325,14 @@ mod winhttp_impl {
             headers: &[(&str, &str)],
             body: &str,
         ) -> Result<HttpResponse, SourceError> {
-            let mut merged: Vec<(&str, &str)> = Vec::with_capacity(headers.len() + 1);
-            merged.push(("Content-Type", "application/json; charset=utf-8"));
+            let has_ct = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+            let mut merged: Vec<(&str, &str)> =
+                Vec::with_capacity(headers.len() + usize::from(!has_ct));
+            if !has_ct {
+                merged.push(("Content-Type", "application/json; charset=utf-8"));
+            }
             merged.extend_from_slice(headers);
             let (status, raw) = self.execute("POST", url, &merged, Some(body.as_bytes()))?;
             let text = String::from_utf8(raw)

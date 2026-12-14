@@ -662,6 +662,8 @@ impl YouRustApp {
             js_runtime: init.app_config.playback.js_runtime.clone(),
             cookie_file: initial_cookie_path,
             audio_device_null: false,
+            audio_only: false,
+            initial_audio_device: None,
             cache_dir: Some(player_cache_dir),
             enable_prefetch: true,
         };

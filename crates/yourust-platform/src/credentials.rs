@@ -365,6 +365,16 @@ mod win_sec {
 use win_sec::{cred_delete, cred_exists, cred_read_bytes, cred_write_bytes};
 pub use win_sec::{dpapi_protect, dpapi_unprotect};
 
+/// Encrypts `plain` bytes for the current Windows user via DPAPI.
+pub fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, AuthError> {
+    dpapi_protect(plain)
+}
+
+/// Decrypts DPAPI-protected `cipher` bytes for the current Windows user.
+pub fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>, AuthError> {
+    dpapi_unprotect(cipher)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

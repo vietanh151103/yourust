@@ -399,6 +399,9 @@ fn run_decoder_loop(
     // Declare `mpv` BEFORE `render_ctx` so Rust drops `render_ctx` first.
     let mpv = Mpv::with_initializer(|init| {
         init.set_option("load-scripts", "yes")?;
+        let _ = init.set_option("load-stats-overlay", "no");
+        let _ = init.set_option("load-auto-profiles", "no");
+        let _ = init.set_option("load-console", "no");
         init.set_option("vo", "libmpv")?;
         init.set_option("ao", "null")?;
         init.set_option("audio", "no")?;
@@ -411,7 +414,8 @@ fn run_decoder_loop(
         init.set_option("keep-open", "always")?;
         init.set_option("loop-file", "inf")?;
         init.set_option("cache", "yes")?;
-        init.set_option("demuxer-max-bytes", "32MiB")?;
+        init.set_option("demuxer-max-bytes", "12MiB")?;
+        let _ = init.set_option("demuxer-max-back-bytes", "2MiB");
         init.set_option("demuxer-readahead-secs", "5")?;
         init.set_option("network-timeout", "15")?;
         init.set_option(

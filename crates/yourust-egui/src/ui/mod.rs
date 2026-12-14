@@ -2153,6 +2153,12 @@ fn focus_mini_request(
     None
 }
 
+fn cap_max_texture_side(raw: &mut egui::RawInput) {
+    if let Some(side) = raw.max_texture_side {
+        raw.max_texture_side = Some(side.min(4096));
+    }
+}
+
 impl eframe::App for App {
     /// With a window material, nothing under the pages but what they paint.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -2332,6 +2338,7 @@ impl eframe::App for App {
         self.sync_title(ctx);
         self.window_hidden = self.in_tray || ctx.input(|i| i.viewport().minimized == Some(true));
         self.trim_hidden(ctx);
+        crate::trim::maybe_trim_after_startup(ctx, now);
         self.sync_spectrum();
         // Nothing takes a video's frames now, while its decoder would go on working in bursts.
         if self.window_hidden || self.mini.busy() {
@@ -2805,6 +2812,7 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        cap_max_texture_side(raw);
         self.zoom = ctx.zoom_factor();
         dev::dev_script(ctx, raw);
         if self.focus_mini_active
@@ -3713,6 +3721,21 @@ mod focus_mini_tests {
         let mut f = Focus::default();
         assert_eq!(f.frame(false, SHOWN, true, false, 0.0), None);
         assert_eq!(f.frame(false, SHOWN, false, false, 0.1), None);
+    }
+
+    #[test]
+    fn cap_max_texture_side_clamps_above_4096() {
+        let mut raw = egui::RawInput { max_texture_side: Some(16384), ..Default::default() };
+        super::cap_max_texture_side(&mut raw);
+        assert_eq!(raw.max_texture_side, Some(4096));
+
+        raw.max_texture_side = Some(2048);
+        super::cap_max_texture_side(&mut raw);
+        assert_eq!(raw.max_texture_side, Some(2048));
+
+        raw.max_texture_side = None;
+        super::cap_max_texture_side(&mut raw);
+        assert_eq!(raw.max_texture_side, None);
     }
 }
 

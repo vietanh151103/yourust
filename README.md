@@ -15,6 +15,7 @@
 | `yourust-lyrics` | Đồng bộ, phân tích và cache lyric (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, tùy chọn QQ/NetEase/Kugou, plain YTM) |
 | `yourust-translit` | Phiên âm tiếng Trung (pinyin) và tiếng Hàn (Revised Romanization) |
 | `yourust-platform` | WebView2 login, Credential Manager/DPAPI, SMTC, khay hệ thống, phím tắt, 1-instance, Discord RPC |
+| `yourust-setup` | Trình cài đặt & gỡ cài đặt Windows 1 tệp không cần quyền admin (`YouRust-Setup-x64.exe`) |
 
 ## Ghi công & Nguồn giao diện UI/UX
 
@@ -41,6 +42,14 @@ cargo build --release --workspace --offline
 ```
 
 Lệnh trên build `target/release/yourust.exe` và `target/release/yourust-egui.exe`, gom đủ DLL (`libmpv-2.dll`, `WebView2Loader.dll`), `yt-dlp.exe`, `config.example.toml`, hướng dẫn `README.txt` và `SHA256SUMS.txt` vào `dist/yourust-win-x64/` (và file nén `dist/yourust-win-x64.zip`).
+
+## Tạo bộ cài đặt 1 tệp Windows (`dist/YouRust-Setup-x64.exe`)
+
+```powershell
+.\scripts\build-installer.ps1
+```
+
+Dùng `-SkipAppBuild` nếu `dist/yourust-win-x64/` đã được build sẵn trước đó. Bộ cài đặt giải nén vào `%LOCALAPPDATA%\Programs\YouRust` (không cần quyền Administrator), tạo shortcut Desktop & Start Menu, đăng ký mục gỡ cài đặt trong Windows Apps (`HKCU`), giữ lại `Uninstall-YouRust.exe` (~374 KiB) và tự mở `yourust-egui.exe` ngay sau khi cài xong.
 
 ## Phím tắt & cập nhật `yt-dlp`
 

@@ -510,6 +510,8 @@ fn run_cli_playback(config: &AppConfig, args: CliPlaybackArgs) -> Result<(), Box
         js_runtime: config.playback.js_runtime.clone(),
         cookie_file: None,
         audio_device_null: false,
+        audio_only: false,
+        initial_audio_device: None,
         cache_dir: Some(cache_dir),
         enable_prefetch: true,
     };

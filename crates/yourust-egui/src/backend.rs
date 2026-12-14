@@ -961,6 +961,8 @@ impl Backend {
         std::fs::create_dir_all(&storage)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(6)
+            .thread_keep_alive(Duration::from_secs(15))
             .thread_name("yourust-net")
             .enable_all()
             .build()?;
@@ -1189,7 +1191,7 @@ impl Backend {
 
     fn cache_tracks(&self, tracks: &[Track]) {
         let mut cache = self.track_cache.lock().unwrap();
-        if cache.len() > 2000 {
+        if cache.len() > 512 {
             cache.clear();
         }
         for t in tracks {
@@ -1219,10 +1221,16 @@ impl Backend {
                 self.cache_tracks(&tracks);
                 Ok(Some(Resp::HomeMore(page)))
             }
-            Req::MoreQuickPicks(seed) => Ok(Some(Resp::QuickPicksMore {
-                seed,
-                tracks: Vec::new(),
-            })),
+            Req::MoreQuickPicks(seed) => {
+                let raw = self.ytm.get_radio_queue(&TrackId(seed.clone()))?;
+                let tracks: Vec<Track> = raw
+                    .into_iter()
+                    .map(|t| map_track(&t))
+                    .filter(|t| t.id != seed)
+                    .collect();
+                self.cache_tracks(&tracks);
+                Ok(Some(Resp::QuickPicksMore { seed, tracks }))
+            }
             Req::Explore(_) => {
                 let feed = self.ytm.get_explore()?;
                 let mut new_albums = Vec::new();
@@ -1230,7 +1238,11 @@ impl Backend {
                 let mut top = Vec::new();
                 for sec in feed.sections {
                     let lower = sec.title.to_ascii_lowercase();
-                    if lower.contains("chart") || lower.contains("bảng xếp hạng") {
+                    if lower.contains("chart")
+                        || lower.contains("bảng xếp hạng")
+                        || lower.contains("trending")
+                        || lower.contains("thịnh hành")
+                    {
                         charts.extend(sec.playlists.iter().map(map_playlist_card));
                         charts.extend(sec.albums.iter().map(map_album_card));
                     } else {
@@ -1862,7 +1874,65 @@ impl Backend {
                 let segments = crate::sponsorblock::fetch(&video_id);
                 Ok(Some(Resp::Segments { video_id, segments }))
             }
-            Req::ArtistPicture { id, .. } => Ok(Some(Resp::ArtistPicture { id, pic: None })),
+            Req::ArtistPicture { id, name } => {
+                let pic = self
+                    .ytm
+                    .get_artist(&ArtistId(id.clone()))
+                    .ok()
+                    .and_then(|detail| {
+                        yourust_source::select_thumbnail(&detail.thumbnails, 512)
+                            .or_else(|| detail.thumbnails.last())
+                            .map(|th| th.url.clone())
+                    })
+                    .map(|url| crate::discord::Badge { name, url });
+                Ok(Some(Resp::ArtistPicture { id, pic }))
+            }
+            Req::Comments { video_id } => {
+                let page = match self.ytm.get_comments(&TrackId(video_id.clone())) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        if matches!(e, SourceError::RateLimited) {
+                            self.api.set_limited(true);
+                        }
+                        log::debug!("comments fetch failed: {e}");
+                        None
+                    }
+                };
+                Ok(Some(Resp::CommentsPage {
+                    token: format!("video:{video_id}"),
+                    page,
+                }))
+            }
+            Req::CommentsPage { token } => {
+                let page = match self.ytm.get_comments_page(&token) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        if matches!(e, SourceError::RateLimited) {
+                            self.api.set_limited(true);
+                        }
+                        log::debug!("comments page failed: {e}");
+                        None
+                    }
+                };
+                Ok(Some(Resp::CommentsPage { token, page }))
+            }
+            Req::CommentAction {
+                endpoint,
+                body,
+                tag,
+            } => {
+                let page = match self.ytm.perform_comment_action(&endpoint, &body) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        if matches!(e, SourceError::RateLimited) {
+                            self.api.set_limited(true);
+                        }
+                        log::debug!("comment action failed: {e}");
+                        None
+                    }
+                };
+                Ok(Some(Resp::CommentsPage { token: tag, page }))
+            }
             Req::Canvas(track) => Ok(Some(Resp::Canvas {
                 video_id: track.id,
                 clip: None,
@@ -2000,14 +2070,58 @@ impl Backend {
                     stream: Some(stream),
                 }))
             }
-            Req::Credits(t) => Ok(Some(Resp::Credits {
-                video_id: t.id,
-                credits: Some(Vec::new()),
-            })),
-            Req::PlaylistsWith(video_id) => Ok(Some(Resp::PlaylistsWith {
+            Req::LyricsExtras {
                 video_id,
-                ids: Some(HashSet::new()),
-            })),
+                source,
+                lines,
+                lang,
+                target,
+            } => {
+                let extras = crate::translate::fetch_extras(
+                    &self.data_dir.join("lyrics-translate-cache"),
+                    &video_id,
+                    &source,
+                    &lines,
+                    lang.as_deref(),
+                    &target,
+                );
+                Ok(Some(Resp::LyricsExtras {
+                    video_id,
+                    source,
+                    target,
+                    extras,
+                }))
+            }
+            Req::Credits(t) => {
+                let credits = match self.ytm.get_track_credits(&TrackId(t.id.clone())) {
+                    Ok(list) => Some(
+                        list.into_iter()
+                            .map(|c| ytm::Credit {
+                                role: c.role,
+                                names: c.names,
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => {
+                        if matches!(e, SourceError::RateLimited) {
+                            self.api.set_limited(true);
+                        }
+                        log::debug!("track credits failed: {e}");
+                        None
+                    }
+                };
+                Ok(Some(Resp::Credits {
+                    video_id: t.id,
+                    credits,
+                }))
+            }
+            Req::PlaylistsWith(video_id) => {
+                let ids = self
+                    .ytm
+                    .get_playlists_containing_track(&TrackId(video_id.clone()))
+                    .ok();
+                Ok(Some(Resp::PlaylistsWith { video_id, ids }))
+            }
             _ => Ok(None),
         }
     }

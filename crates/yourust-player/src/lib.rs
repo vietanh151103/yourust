@@ -6,8 +6,8 @@ pub mod resolver;
 pub mod video_decoder;
 
 pub use engine::{
-    build_ytdl_raw_options, EndReason, PlaybackState, PlayerCommand, PlayerConfig, PlayerError,
-    PlayerEvent, PlayerHandle,
+    build_ytdl_raw_options, parse_audio_device_list, AudioOutputDevice, EndReason, PlaybackState,
+    PlayerCommand, PlayerConfig, PlayerError, PlayerEvent, PlayerHandle,
 };
 pub use queue::{PlayQueue, QueueEdit, QueueItem, RepeatMode};
 pub use resolver::{
@@ -973,5 +973,119 @@ mod tests {
             pos >= 1.2,
             "expected playback to begin near 1.5s, got {pos}"
         );
+    }
+
+    #[test]
+    fn parse_audio_device_list_filters_auto_and_prefers_wasapi_duplicates() {
+        let raw_with_wasapi = r#"[
+            {"name":"auto","description":"Autoselect device"},
+            {"name":"wasapi/{guid-1}","description":"Speakers (Realtek High Definition Audio)"},
+            {"name":"wasapi/{guid-1}","description":"Speakers (Realtek High Definition Audio)"},
+            {"name":"wasapi/{guid-2}","description":"Headphones (USB DAC)"},
+            {"name":"openal/Speakers","description":"OpenAL Soft on Speakers"},
+            {"name":"sdl/Headphones","description":"SDL Headphones"}
+        ]"#;
+        let parsed = parse_audio_device_list(raw_with_wasapi);
+        assert_eq!(
+            parsed,
+            vec![
+                AudioOutputDevice {
+                    id: "wasapi/{guid-1}".to_string(),
+                    name: "Speakers (Realtek High Definition Audio)".to_string(),
+                },
+                AudioOutputDevice {
+                    id: "wasapi/{guid-2}".to_string(),
+                    name: "Headphones (USB DAC)".to_string(),
+                },
+            ]
+        );
+
+        let fallback_non_wasapi = r#"[
+            {"name":"auto","description":"Autoselect device"},
+            {"name":"sdl/default","description":""}
+        ]"#;
+        let parsed_fallback = parse_audio_device_list(fallback_non_wasapi);
+        assert_eq!(
+            parsed_fallback,
+            vec![AudioOutputDevice {
+                id: "sdl/default".to_string(),
+                name: "sdl/default".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn lists_and_switches_audio_output_device_on_libmpv() {
+        let (mut player, _events) = PlayerHandle::spawn(PlayerConfig {
+            audio_device_null: false,
+            enable_prefetch: false,
+            ..Default::default()
+        })
+        .expect("spawn player");
+
+        let devices = player.list_audio_devices();
+        assert!(
+            !devices.is_empty(),
+            "expected at least one output device from libmpv audio-device-list"
+        );
+        // Verify "auto" is filtered and switching to a live device + restoring default succeeds.
+        assert!(devices.iter().all(|d| d.id != "auto" && !d.id.is_empty()));
+        if let Some(first) = devices.first() {
+            player
+                .set_audio_device(Some(first.id.clone()))
+                .expect("switch to live output device");
+        }
+        player
+            .set_audio_device(None)
+            .expect("restore default auto output device");
+        player.shutdown();
+    }
+
+    #[test]
+    fn audio_only_config_initializes_mpv_and_plays_wav_to_eof() {
+        let wav_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join("audio-only-tone.wav");
+        write_test_wav(&wav_path, 0.5).expect("create test wav");
+
+        let config = PlayerConfig {
+            audio_device_null: true,
+            audio_only: true,
+            enable_prefetch: false,
+            ..Default::default()
+        };
+        let (mut player, events) = PlayerHandle::spawn(config).expect("spawn audio_only player");
+        let url = wav_path.to_str().expect("utf8 path").to_string();
+        player
+            .play_track(QueueItem::from_url(url).with_title("Audio Only Tone"))
+            .expect("send play_track");
+
+        let mut saw_playing = false;
+        let mut saw_eof = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(50)) {
+                Ok(PlayerEvent::StateChanged(PlaybackState::Playing)) => saw_playing = true,
+                Ok(PlayerEvent::TrackEnded {
+                    reason: EndReason::Eof,
+                    ..
+                }) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(PlayerEvent::Error(e)) => panic!("unexpected player error: {e}"),
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        player.shutdown();
+        let _ = fs::remove_file(&wav_path);
+        assert!(saw_playing, "expected Playing state");
+        assert!(saw_eof, "expected TrackEnded(Eof)");
     }
 }

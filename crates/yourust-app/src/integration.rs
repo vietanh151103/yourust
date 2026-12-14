@@ -12,7 +12,7 @@ const DISCORD_MIN_UPDATE_GAP: Duration = Duration::from_secs(5);
 const DISCORD_RECONNECT_GAP: Duration = Duration::from_secs(60);
 
 enum DiscordCommand {
-    Update(Option<DiscordActivity>),
+    Update(Option<Box<DiscordActivity>>),
     Stop,
 }
 
@@ -32,7 +32,7 @@ impl DiscordWorker {
             .name("yourust-discord".to_string())
             .spawn(move || {
                 let mut client: Option<DiscordRpcClient<std::fs::File>> = None;
-                let mut pending: Option<Option<DiscordActivity>> = None;
+                let mut pending: Option<Option<Box<DiscordActivity>>> = None;
                 let mut last_sent: Option<Instant> = None;
                 let mut last_connect_fail: Option<Instant> = None;
                 loop {
@@ -66,7 +66,7 @@ impl DiscordWorker {
                         }
                     }
                     if let Some(ref mut c) = client {
-                        if let Err(err) = c.set_activity(act.as_ref()) {
+                        if let Err(err) = c.set_activity(act.as_deref()) {
                             warn!("Discord RPC update failed, will reconnect: {err}");
                             client = None;
                         }
@@ -86,7 +86,7 @@ impl DiscordWorker {
 
     /// Queues a presence update (`None` clears it).
     pub fn update(&self, activity: Option<DiscordActivity>) {
-        let _ = self.tx.send(DiscordCommand::Update(activity));
+        let _ = self.tx.send(DiscordCommand::Update(activity.map(Box::new)));
     }
 }
 
@@ -129,6 +129,7 @@ pub fn build_discord_activity(
         state,
         start_unix,
         end_unix,
+        ..Default::default()
     }
 }
 

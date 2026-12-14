@@ -195,7 +195,6 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             theme::install_style(&ctx);
             theme::install_fonts(&ctx, "inter", &[]);
-            theme::warm_fonts(&ctx);
 
             static CTX: OnceLock<egui::Context> = OnceLock::new();
             let _ = CTX.set(ctx.clone());

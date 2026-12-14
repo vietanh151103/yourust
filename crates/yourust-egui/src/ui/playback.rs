@@ -123,8 +123,8 @@ impl App {
             lang: l.language.clone(),
             target,
         });
-        self.extras_asked = Some(want);
         if let Some(r) = req {
+            self.extras_asked = Some(want);
             self.backend.request(r);
         }
     }

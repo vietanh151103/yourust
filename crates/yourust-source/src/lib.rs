@@ -18,10 +18,11 @@ pub use model::{
     ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
     ArtistSummary, FeedChip, HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage,
     PlaylistDetail, PlaylistId, PlaylistSummary, SearchPage, SearchResults, SearchScope,
-    SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackDetail, TrackId,
-    TrackRating, TrackSummary,
+    SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail,
+    TrackId, TrackRating, TrackSummary,
 };
 pub use rate_limit::RateLimiter;
+use std::collections::HashSet;
 pub use stream::{
     parse_innertube_player_response, select_hls_media_variant, DirectStream, InnerTubeStreamClient,
     StreamMediaKind,
@@ -200,4 +201,36 @@ pub trait MusicSource: Send + Sync {
         artist: Option<&str>,
         duration_secs: Option<u32>,
     ) -> Result<Option<TrackCounterpart>, SourceError>;
+
+    /// Fetches the initial YouTube comments page JSON for `id` (`{"commentsOff": true}` when disabled).
+    fn get_comments(&self, _id: &TrackId) -> Result<serde_json::Value, SourceError> {
+        Ok(serde_json::json!({ "commentsOff": true }))
+    }
+
+    /// Fetches a continuation or reply page of YouTube comments by token.
+    fn get_comments_page(&self, _token: &str) -> Result<serde_json::Value, SourceError> {
+        Err(SourceError::Parse("comments page not implemented".into()))
+    }
+
+    /// Executes an authenticated YouTube comment mutation (post, reply, or like).
+    fn perform_comment_action(
+        &self,
+        _endpoint: &str,
+        _body: &serde_json::Value,
+    ) -> Result<serde_json::Value, SourceError> {
+        Err(SourceError::AuthRequired)
+    }
+
+    /// Fetches structured song credits (`Producer`, `Composer`, `Lyricist`, etc.) for `id`.
+    fn get_track_credits(&self, _id: &TrackId) -> Result<Vec<TrackCredit>, SourceError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns playlist IDs owned by the user that currently contain `id`.
+    fn get_playlists_containing_track(
+        &self,
+        _id: &TrackId,
+    ) -> Result<HashSet<String>, SourceError> {
+        Ok(HashSet::new())
+    }
 }

@@ -6387,7 +6387,18 @@ dependencies = [
  "fastrand",
  "libmpv2",
  "log",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "yourust-setup"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide 0.9.1",
+ "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]

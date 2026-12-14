@@ -22,7 +22,9 @@ pub use cookies::{
     format_netscape_cookie_file, has_youtube_login_cookies, is_relevant_domain,
     parse_manual_cookies, NetscapeCookie, TempCookieFile,
 };
-pub use credentials::{SessionStatus, SessionStore, StorageBackend, CREDENTIAL_TARGET};
+pub use credentials::{
+    protect_bytes, unprotect_bytes, SessionStatus, SessionStore, StorageBackend, CREDENTIAL_TARGET,
+};
 pub use discord::{DiscordActivity, DiscordRpcClient};
 #[cfg(windows)]
 pub use single_instance::{acquire_single_instance, InstanceStatus, SingleInstanceGuard};

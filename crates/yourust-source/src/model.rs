@@ -317,6 +317,13 @@ pub struct TrackCounterpart {
     pub via: String,
 }
 
+/// Structured song credit entry (e.g. Producer, Composer, Lyricist) for a track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackCredit {
+    pub role: String,
+    pub names: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

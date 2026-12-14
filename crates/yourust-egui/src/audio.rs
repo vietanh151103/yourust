@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, unbounded};
@@ -45,6 +45,7 @@ pub enum AudioCmd {
     },
     Volume(f32),
     SetDestination(Destination),
+    ListDevices(Sender<Vec<OutputDevice>>),
     SleepAt(Option<Instant>),
     SyncDsp,
 }
@@ -349,8 +350,22 @@ pub struct OutputDevice {
     pub name: String,
 }
 
+static ACTIVE_AUDIO_TX: OnceLock<Mutex<Option<Sender<AudioCmd>>>> = OnceLock::new();
+
 pub fn output_devices(_picked: Option<&str>) -> Vec<OutputDevice> {
-    Vec::new()
+    let Some(tx) = ACTIVE_AUDIO_TX
+        .get()
+        .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+    else {
+        return Vec::new();
+    };
+    let (reply_tx, reply_rx) = unbounded();
+    if tx.send(AudioCmd::ListDevices(reply_tx)).is_err() {
+        return Vec::new();
+    }
+    reply_rx
+        .recv_timeout(Duration::from_millis(700))
+        .unwrap_or_default()
 }
 
 #[derive(Clone)]
@@ -580,11 +595,14 @@ fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> 
 pub fn spawn(
     volume: f32,
     log_volume: bool,
-    _device: Destination,
+    device: Destination,
     events: Sender<AudioEvent>,
     wake: impl Fn() + Send + 'static,
 ) -> AudioHandle {
     let (tx, rx) = unbounded();
+    if let Ok(mut slot) = ACTIVE_AUDIO_TX.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(tx.clone());
+    }
     let status = Arc::new(AudioStatus::default());
     status.volume.store(volume.to_bits(), Ordering::Relaxed);
     status.norm_db.store(f32::NAN.to_bits(), Ordering::Relaxed);
@@ -598,9 +616,15 @@ pub fn spawn(
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
                 .filter(|p| p.exists());
+            let initial_audio_device = match &device {
+                Destination::Local(Some(id)) if !id.trim().is_empty() => Some(id.clone()),
+                _ => None,
+            };
             let mut config = PlayerConfig {
                 initial_volume: mpv_volume(&st, volume),
                 yt_dlp_path: bundled_yt_dlp,
+                audio_only: true,
+                initial_audio_device,
                 cache_dir: Some(crate::data_dir().join("ytdlp-cache")),
                 enable_prefetch: true,
                 ..Default::default()
@@ -633,8 +657,10 @@ pub fn spawn(
             let mut playing_since: Option<Instant> = None;
             let mut sleep_at: Option<Instant> = None;
 
+            let mut pending_cmd: Option<AudioCmd> = None;
+
             loop {
-                while let Ok(cmd) = rx.try_recv() {
+                while let Some(cmd) = pending_cmd.take().or_else(|| rx.try_recv().ok()) {
                     match cmd {
                         AudioCmd::PlayTrack {
                             generation,
@@ -714,7 +740,27 @@ pub fn spawn(
                                 let _ = player.set_playback_speed(f64::from(d.speed), d.keep_pitch);
                             }
                         }
-                        AudioCmd::ClearNext | AudioCmd::Warm | AudioCmd::SetDestination(_) => {}
+                        AudioCmd::SetDestination(dest) => match dest {
+                            Destination::Local(None) => {
+                                let _ = player.set_audio_device(None);
+                            }
+                            Destination::Local(Some(id)) => {
+                                let _ = player.set_audio_device(Some(id));
+                            }
+                            Destination::Remote { .. } => {}
+                        },
+                        AudioCmd::ListDevices(reply) => {
+                            let devices = player
+                                .list_audio_devices()
+                                .into_iter()
+                                .map(|d| OutputDevice {
+                                    id: d.id,
+                                    name: d.name,
+                                })
+                                .collect();
+                            let _ = reply.send(devices);
+                        }
+                        AudioCmd::ClearNext | AudioCmd::Warm => {}
                     }
                 }
 
@@ -804,7 +850,15 @@ pub fn spawn(
                     wake();
                 }
 
-                std::thread::sleep(Duration::from_millis(20));
+                if st.playing.load(Ordering::Relaxed) || active_gen != 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                } else {
+                    match rx.recv_timeout(Duration::from_millis(120)) {
+                        Ok(cmd) => pending_cmd = Some(cmd),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
             }
         })
         .expect("spawn audio thread");
