@@ -1,7 +1,7 @@
 {
   "id": "ytm-rs",
-  "name": "ytm-rs",
-  "creators": ["ytm-rs"],
+  "name": "YouRust",
+  "creators": ["YouRust"],
   "blurb": "The app's own look: animated album-art background, left-aligned karaoke lyrics.",
   "source": "ytm-rs",
   "accent": "cover",

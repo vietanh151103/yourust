@@ -16,7 +16,7 @@ ui-theme = Theme
 ui-from-file = From file
 ui-automatic = Automatic
 window-system-titlebar = System's
-window-app-titlebar = ytm-rs's
+window-app-titlebar = YouRust's
 window-minimize = Minimize
 window-maximize = Maximize
 # macOS menu bar: the app menu's item that opens Settings, the Window menu and its Close.

@@ -2,6 +2,11 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.1] - 2026-12-14
+
+### Fixed & Improved
+- Fix bugs and improve performance, including consistent `YouRust` branding and log filenames across UI strings, theme presets, and all 22 locales.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
