@@ -2,7 +2,7 @@
 
 All notable changes to **YouRust** are documented in this file.
 
-## [0.1.1] - 2026-12-14
+## [0.2.0] - 2026-12-14
 
 ### Added
 - **Liquid Glass Mini Player (`EGUI-21`):**
@@ -10,7 +10,7 @@ All notable changes to **YouRust** are documented in this file.
   - Strictly single-line pill lyric layout with clean `0.16s` in-place opacity crossfading (no vertical sliding or 2-line wrapping).
   - Smooth spring physics (`step_spring`) morphing between collapsed pill and expanded `444 × 286 px` Liquid Glass control card on hover/click, with pin lock, close (`X`) button, cover art click-to-Now-Playing, and straight seek bar.
 - **In-App About & Bilingual Docs:**
-  - Updated **Settings → About** (`YouRust 0.1.1`) with direct Repository & Releases links, clear license/credits attribution, and localized branding across `en-US` / `vi-VN` update dialogs.
+  - Updated **Settings → About** (`YouRust 0.2.0`) with direct Repository & Releases links, clear license/credits attribution, and localized branding across `en-US` / `vi-VN` update dialogs.
   - Updated `README.md` with full **English** and **Tiếng Việt** documentation plus `About` overview.
 
 ### Fixed
