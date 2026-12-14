@@ -47,15 +47,20 @@ const CREDIT_SECS: f64 = 6.0;
 /// window can be clipped to a shape (Windows). Elsewhere a window big enough for the card
 /// would take the clicks meant for what's around the pill.
 const CARD: bool = cfg!(windows);
-const PILL_REST: f32 = 216.0;
-const PILL_OPEN: f32 = 290.0 + if CARD { 26.0 } else { 0.0 };
-const PILL_HEIGHT: f32 = 56.0;
-/// As wide as the open pill, so it only grows up or down.
-const CARD_SIZE: Vec2 = vec2(PILL_OPEN, 252.0);
-const CARD_RADIUS: f32 = 22.0;
-/// The card header's height: where its lyrics begin while the top bar shows, and how far
-/// the bar slides to leave the card.
-const HEADER_H: f32 = 46.0;
+const PILL_MIN_W: f32 = 136.0;
+const PILL_REST: f32 = 340.0;
+const PILL_OPEN: f32 = 444.0;
+const PILL_HEIGHT: f32 = 38.0;
+/// Same width as the expanded Dynamic Island (444.0) with room for the sunken Liquid Glass lyrics card.
+const CARD_SIZE: Vec2 = vec2(PILL_OPEN, 286.0);
+const CARD_RADIUS: f32 = 26.0;
+/// Delay before leaving the card auto-collapses it to the pill, and hover delay on the pill.
+const CARD_ENTER_GRACE: f64 = 0.55;
+const CARD_LEAVE_DELAY: f64 = 0.05;
+const PILL_HOVER_EXPAND_DELAY: f64 = 0.08;
+/// Lucide padlock SVG paths rendered via `vector::lucide`.
+const LOCK_PATH: &str = "M5 11H19A2 2 0 0 1 21 13V20A2 2 0 0 1 19 22H5A2 2 0 0 1 3 20V13A2 2 0 0 1 5 11ZM7 11V7A5 5 0 0 1 17 7V11";
+const LOCK_OPEN_PATH: &str = "M5 11H19A2 2 0 0 1 21 13V20A2 2 0 0 1 19 22H5A2 2 0 0 1 3 20V13A2 2 0 0 1 5 11ZM7 11V7A5 5 0 0 1 16.9 6";
 /// The pill's window: always big enough for the open pill, which is only painted as far
 /// as it has grown, so hovering never has to resize a window. Just the pill's, so what
 /// Windows snaps (and shows it snapping) is the pill.
@@ -249,11 +254,14 @@ fn pill_now() -> bool {
 
 static PILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-/// The experimental pill was asked for, instead of the strip. Saved beside the settings:
-/// it's needed before the window opens. Without a saved choice the strip is used, so the
-/// pill stays opt-in for existing and fresh profiles alike.
+/// Liquid Glass floating mini player by default on OpenGL Windows builds.
+/// Without a saved choice yet, defaults to `"pill"` (`true`) so Liquid Glass is active out of the box;
+/// explicit `"strip"` switches back to the classic strip.
 pub fn pill_saved(data_dir: &std::path::Path) -> bool {
-    std::fs::read_to_string(data_dir.join("mini_style")).is_ok_and(|s| s.trim() == "pill")
+    match std::fs::read_to_string(data_dir.join("mini_style")) {
+        Ok(s) => s.trim() != "strip",
+        Err(_) => true,
+    }
 }
 
 pub fn save_pill(data_dir: &std::path::Path, on: bool) -> std::io::Result<()> {
@@ -520,16 +528,13 @@ pub struct Mini {
     pub pill_opacity: f32,
     /// The blurred cover texture currently made for the card's background.
     cover_tex: Option<(String, egui::TextureHandle)>,
-    /// The collapsed pill's lyric view: Lucid's look, at the pill's small size.
-    pill_lyric_view: super::karaoke::View,
-    /// The frame key that pill view was laid out for.
+    /// Hash key and cached Latin-only lyrics used by the collapsed pill.
     pill_lyric_key: u64,
-    /// The full lyrics the pill shows, credits cleared, for that song and source.
     pill_lyric_lines: Option<crate::lyrics::Lyrics>,
-    /// The line being sung's block height, for the pill's one-line window.
-    pill_lyric_h: f32,
-    /// The pill has the line being sung to show right now.
-    pill_lyric_live: bool,
+    /// Previous/current normalized single-line text in the collapsed pill for in-place opacity crossfading.
+    pill_line_prev: String,
+    pill_line_cur: String,
+    pill_line_at: f64,
     /// The card's lyrics view, kept apart from Now playing's.
     lyric_view: super::karaoke::View,
     /// The frame key that view was laid out for, so another song starts afresh.
@@ -538,6 +543,27 @@ pub struct Mini {
     lyric_lines: Option<crate::lyrics::Lyrics>,
     /// The line being sung's block height, for the card's one-line window.
     lyric_h: f32,
+    /// The card is pinned open so moving the mouse outside won't collapse it to the pill.
+    pub card_locked: bool,
+    /// When the mini player entered (for initial grace period before auto-collapse).
+    entered_at: f64,
+    /// Whether the pointer has entered the card since mini player opened.
+    hovered_since_enter: bool,
+    /// Timestamp when the pointer left the expanded card (`None` while inside).
+    card_leave_at: Option<f64>,
+    /// Timestamp when the pointer started hovering the collapsed pill.
+    pill_hover_at: Option<f64>,
+    /// Spring state driving smooth morphing between dynamic pill and expanded card without OS window resizes.
+    spring_w: f32,
+    spring_h: f32,
+    spring_r: f32,
+    vel_w: f32,
+    vel_h: f32,
+    vel_r: f32,
+    spring_last: f64,
+    /// Hash & cached width of the current pill lyric/title text for dynamic capsule sizing.
+    pill_text_sig: u64,
+    pill_measured_w: f32,
     /// When the right-edge volume hint last showed (app time, s).
     volume_at: f64,
     /// When the card last had the pointer: its chrome shows while it does, and a moment
@@ -612,20 +638,34 @@ impl Mini {
             #[cfg(target_os = "macos")]
             all_spaces: get("mini_all_spaces").is_none_or(|v| v == "1"),
             pinned: get("mini_pinned").map_or(PINNED_BY_DEFAULT, |v| v == "1"),
-            lyrics: get("mini_lyrics").is_some_and(|v| v == "1"),
+            lyrics: get("mini_lyrics").is_none_or(|v| v == "1"),
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
             swipe_to_corner: get("mini_swipe_to_corner").is_some_and(|v| v == "1"),
             cover_bg: get("mini_cover_bg").is_none_or(|v| v == "1"),
             pill_extended: get("mini_pill_extended").is_some_and(|v| v == "1"),
-            cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(3.0).clamp(0.0, 10.0),
-            cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(69.0).clamp(0.0, 100.0),
-            pill_opacity: get("mini_pill_opacity").and_then(|v| v.parse::<f32>().ok()).filter(|v| !v.is_nan()).unwrap_or(100.0).clamp(10.0, 100.0),
+            cover_blur: get("mini_cover_blur").and_then(|v| v.parse::<f32>().ok()).unwrap_or(6.0).clamp(0.0, 10.0),
+            cover_opacity: get("mini_cover_opacity").and_then(|v| v.parse::<f32>().ok()).unwrap_or(55.0).clamp(0.0, 100.0),
+            pill_opacity: get("mini_pill_opacity").and_then(|v| v.parse::<f32>().ok()).filter(|v| !v.is_nan()).unwrap_or(82.0).clamp(10.0, 100.0),
+            card_locked: get("mini_card_locked").is_some_and(|v| v == "1"),
+            entered_at: f64::NEG_INFINITY,
+            hovered_since_enter: false,
+            card_leave_at: None,
+            pill_hover_at: None,
+            spring_w: PILL_REST,
+            spring_h: PILL_HEIGHT,
+            spring_r: PILL_HEIGHT * 0.5,
+            vel_w: 0.0,
+            vel_h: 0.0,
+            vel_r: 0.0,
+            spring_last: f64::NEG_INFINITY,
+            pill_text_sig: 0,
+            pill_measured_w: 0.0,
             cover_tex: None,
-            pill_lyric_view: Default::default(),
             pill_lyric_key: 0,
             pill_lyric_lines: None,
-            pill_lyric_h: 0.0,
-            pill_lyric_live: false,
+            pill_line_prev: String::new(),
+            pill_line_cur: String::new(),
+            pill_line_at: f64::NEG_INFINITY,
             lyric_view: Default::default(),
             lyric_key: 0,
             lyric_lines: None,
@@ -777,16 +817,6 @@ impl Mini {
         crate::fullscreen::move_window((outer.min.x * ppp).round() as i32, (outer.min.y * ppp + travel).round() as i32);
     }
 
-    /// Back to the pill's size, once the card has shrunk away.
-    fn shrink(&mut self, ctx: &egui::Context) {
-        if self.lifted {
-            self.lift(ctx, false);
-        }
-        (self.tall, self.grown) = (false, false);
-        self.limits(ctx, true);
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(PILL_WINDOW));
-    }
-
     /// Where the pill is, for its window at `p`: lower down while the card has lifted it.
     fn pill_place(&self, p: Place, ppp: f32) -> Place {
         let y = if self.lifted { p.y + travel(ppp) } else { p.y };
@@ -805,6 +835,7 @@ impl Mini {
         storage.set_string("mini_cover_blur", self.cover_blur.to_string());
         storage.set_string("mini_cover_opacity", self.cover_opacity.to_string());
         storage.set_string("mini_pill_opacity", self.pill_opacity.to_string());
+        storage.set_string("mini_card_locked", if self.card_locked { "1" } else { "0" }.into());
         let strip_key = if pill_active() { "mini_pill_window" } else { "mini_window" };
         for (key, place) in [(strip_key, &self.place), (VIDEO_KEY, &self.video_place)] {
             if let Some(p) = place {
@@ -1075,6 +1106,21 @@ impl Mini {
                     }
                     self.switch = None;
                     self.shown_at = now;
+                    if to_mini && pill_now() {
+                        self.entered_at = now;
+                        self.hovered_since_enter = false;
+                        self.card_leave_at = None;
+                        self.pill_hover_at = None;
+                        self.spring_w = PILL_OPEN;
+                        self.spring_h = CARD_SIZE.y;
+                        self.spring_r = CARD_RADIUS;
+                        self.vel_w = 0.0;
+                        self.vel_h = 0.0;
+                        self.vel_r = 0.0;
+                        self.spring_last = now;
+                        self.pill_text_sig = 0;
+                        self.set_card(ctx, true);
+                    }
                     // Shown again with the fade-in's first frame.
                     if self.cloaked {
                         self.cloaked = false;
@@ -1475,25 +1521,400 @@ fn play_glyph(app: &App, ui: &Ui, c: Pos2, k: f32, glyph: Color32, now: f64) {
     }
 }
 
-/// The pill: cover in a progress ring, title and artists; pointing at it slides out
-/// previous, play, next, the card's button and close. Drag to move, double-click for the
-/// full window. The card grows out of it with more of the song and its controls.
+fn should_auto_collapse(
+    locked: bool,
+    busy: bool,
+    hovered: bool,
+    hovered_since_enter: bool,
+    since_enter: f64,
+    left_for: f64,
+) -> bool {
+    if locked || busy || hovered {
+        return false;
+    }
+    if hovered_since_enter {
+        left_for >= CARD_LEAVE_DELAY
+    } else {
+        since_enter >= CARD_ENTER_GRACE
+    }
+}
+
+fn should_auto_expand(hovered: bool, hovered_for: f64, clicked: bool) -> bool {
+    clicked || (hovered && hovered_for >= PILL_HOVER_EXPAND_DELAY)
+}
+
+/// Collapses embedded line breaks and runs of whitespace so pill text always stays on 1 line.
+fn normalize_single_line_lyric(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn compute_pill_width(text_w: f32, show_eq: bool) -> f32 {
+    let left_chrome = 40.0;
+    let right_chrome = if show_eq { 32.0 } else { 16.0 };
+    let inner_pad = 12.0;
+    (text_w + left_chrome + right_chrome + inner_pad).clamp(PILL_MIN_W, PILL_OPEN)
+}
+
+/// Lays out `text` strictly on a single line inside `max_w`, slightly stepping down the font size
+/// before truncating with `…` so lyrics never wrap onto a second line inside the 38 px pill.
+fn fit_single_line_galley(ui: &Ui, text: &str, base_sz: f32, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+    let candidates = [base_sz, (base_sz - 1.0).max(11.2), (base_sz - 1.7).max(10.5)];
+    for &sz in &candidates {
+        let g = ui.painter().layout_no_wrap(text.to_owned(), theme::semibold(sz), color);
+        if g.size().x <= max_w {
+            return g;
+        }
+    }
+    widgets::galley(ui, text, theme::semibold(10.5), color, max_w)
+}
+
+fn step_spring(pos: &mut f32, vel: &mut f32, target: f32, stiffness: f32, damping: f32, dt: f32) -> bool {
+    let dt = dt.clamp(0.0, 0.05);
+    if dt <= 0.0 {
+        return (*pos - target).abs() > 0.15 || vel.abs() > 2.0;
+    }
+    let sub_dt = dt * 0.5;
+    for _ in 0..2 {
+        let force = (target - *pos) * stiffness - *vel * damping;
+        *vel += force * sub_dt;
+        *pos += *vel * sub_dt;
+    }
+    if (*pos - target).abs() < 0.15 && vel.abs() < 2.0 {
+        *pos = target;
+        *vel = 0.0;
+        false
+    } else {
+        true
+    }
+}
+
+fn snap_rect(rect: Rect, ppp: f32) -> Rect {
+    let ppp = ppp.max(0.5);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    Rect::from_min_max(pos2(snap(rect.left()), snap(rect.top())), pos2(snap(rect.right()), snap(rect.bottom())))
+}
+
+fn rgba_f32(r: f32, g: f32, b: f32, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn mix_c32(base: (f32, f32, f32), tint: Color32, k: f32, alpha: f32) -> Color32 {
+    let tr = tint.r() as f32 / 255.0;
+    let tg = tint.g() as f32 / 255.0;
+    let tb = tint.b() as f32 / 255.0;
+    let inv = 1.0 - k;
+    rgba_f32(base.0 * inv + tr * k, base.1 * inv + tg * k, base.2 * inv + tb * k, alpha)
+}
+
+fn track_tint(app: &App) -> Option<Color32> {
+    app.art_key
+        .as_deref()
+        .filter(|id| Some(*id) == app.current_id())
+        .and_then(|_| app.track_art.as_ref().map(|a| a.accent))
+}
+
+fn paint_liquid_optics(ui: &Ui, rect: Rect, radius: f32, tint: Option<Color32>, light: bool, alpha: f32) {
+    // Soft upper glass reflection strip strictly inset inside the anti-aliased boundary.
+    let sheen_h = (rect.height() * 0.36).clamp(11.0, 32.0);
+    let sheen = Rect::from_min_max(rect.min + vec2(2.0, 1.5), pos2(rect.right() - 2.0, rect.top() + sheen_h));
+    let sheen_col = rgba_f32(1.0, 1.0, 1.0, (if light { 0.34 } else { 0.065 }) * alpha);
+    ui.painter().rect_filled(sheen, (radius - 2.0).max(2.0), sheen_col);
+
+    // Subtle dark outer hairline for separation on bright wallpapers (pure sub-pixel anti-aliased stroke).
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(0.9, rgba_f32(0.02, 0.04, 0.08, 0.38 * alpha)),
+        egui::StrokeKind::Outside,
+    );
+
+    // Crisp outer specular rim & delicate inner bevel stroke.
+    let rim_col = match tint {
+        Some(w) => mix_c32((1.0, 1.0, 1.0), w, 0.24, (if light { 0.86 } else { 0.48 }) * alpha),
+        None => rgba_f32(1.0, 1.0, 1.0, (if light { 0.86 } else { 0.48 }) * alpha),
+    };
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.1, rim_col), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        rect.shrink(1.1),
+        (radius - 1.1).max(1.0),
+        egui::Stroke::new(0.8, rgba_f32(1.0, 1.0, 1.0, (if light { 0.35 } else { 0.14 }) * alpha)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn paint_liquid_pill_glass(app: &App, ui: &Ui, rect: Rect, radius: f32, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return;
+    }
+    let light = theme::light();
+    let user_op = (app.mini.pill_opacity / 100.0).clamp(0.10, 1.0);
+    let tint = track_tint(app);
+    let body_a = if light {
+        (0.84 + user_op * 0.14).clamp(0.75, 0.98) * alpha
+    } else {
+        (0.78 + user_op * 0.16).clamp(0.70, 0.96) * alpha
+    };
+    let base_col = match (light, tint) {
+        (true, Some(w)) => mix_c32((0.965, 0.973, 0.988), w, 0.08, body_a),
+        (true, None) => rgba_f32(0.965, 0.973, 0.988, body_a),
+        (false, Some(w)) => mix_c32((0.063, 0.075, 0.106), w, 0.10, body_a),
+        (false, None) => rgba_f32(0.063, 0.075, 0.106, body_a),
+    };
+    ui.painter().rect_filled(rect, radius, base_col);
+    paint_liquid_optics(ui, rect, radius, tint, light, alpha);
+}
+
+fn paint_liquid_card_glass(app: &mut App, ui: &mut Ui, rect: Rect, card: Rect, radius: f32, alpha: f32) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return;
+    }
+    let light = theme::light();
+    let user_op = (app.mini.pill_opacity / 100.0).clamp(0.10, 1.0);
+    let tint = track_tint(app);
+    let body_a = if light {
+        (0.86 + user_op * 0.12).clamp(0.78, 0.98) * alpha
+    } else {
+        (0.82 + user_op * 0.14).clamp(0.74, 0.97) * alpha
+    };
+    let base_col = match (light, tint) {
+        (true, Some(w)) => mix_c32((0.965, 0.973, 0.988), w, 0.08, body_a),
+        (true, None) => rgba_f32(0.965, 0.973, 0.988, body_a),
+        (false, Some(w)) => mix_c32((0.063, 0.075, 0.106), w, 0.10, body_a),
+        (false, None) => rgba_f32(0.063, 0.075, 0.106, body_a),
+    };
+    ui.painter().rect_filled(rect, radius, base_col);
+
+    // Subtle album-art ambient bleed inside the expanded Liquid Glass card only
+    if app.mini.cover_bg && app.mini.cover_opacity > 0.0 {
+        let covered = app
+            .art_key
+            .as_deref()
+            .filter(|id| Some(*id) == app.current_id())
+            .zip(app.track_art.as_ref());
+        match covered {
+            Some((id, art)) if app.mini.cover_tex.as_ref().is_none_or(|(key, _)| key != id) => {
+                let image = egui::ColorImage::from_rgba_unmultiplied([crate::art::SIZE as usize; 2], &art.rgba);
+                let tex = ui.ctx().load_texture("mini-cover-blur", image, egui::TextureOptions::LINEAR);
+                app.mini.cover_tex = Some((id.to_owned(), tex));
+            }
+            None => app.mini.cover_changed(),
+            _ => {}
+        }
+        if let Some(t) = app.current() {
+            let art_share = ((app.mini.cover_opacity / 100.0).clamp(0.0, 1.0) * 0.18) * alpha;
+            if art_share > 0.001 {
+                let mut art = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                art.set_clip_rect(rect.intersect(ui.clip_rect()));
+                if let Some((_, tex)) = &app.mini.cover_tex {
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    let size = if aspect >= 1.0 { vec2(1.0, 1.0 / aspect) } else { vec2(aspect, 1.0) };
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), size);
+                    egui::Image::from_texture(tex)
+                        .uv(uv)
+                        .corner_radius(radius)
+                        .tint(Color32::WHITE.gamma_multiply(art_share))
+                        .paint_at(&art, rect);
+                } else {
+                    let sharp = 1.0 - (app.mini.cover_blur / 10.0).clamp(0.0, 1.0);
+                    if sharp > 0.01 {
+                        let art_rect = rect.intersect(card);
+                        let c = if light { Color32::from_gray(224) } else { Color32::from_gray(135) };
+                        widgets::paint_cover_fill(&art, art_rect, &t.thumbs, c.gamma_multiply(sharp * art_share * 0.65));
+                    }
+                }
+            }
+        }
+    }
+
+    paint_liquid_optics(ui, rect, radius, tint, light, alpha);
+}
+
+fn paint_liquid_glass(app: &mut App, ui: &mut Ui, rect: Rect, card: Rect, radius: f32, grow: f32) {
+    if grow <= 0.01 {
+        paint_liquid_pill_glass(app, ui, rect, radius, 1.0);
+    } else if grow >= 0.99 {
+        paint_liquid_card_glass(app, ui, rect, card, radius, 1.0);
+    } else {
+        paint_liquid_pill_glass(app, ui, rect, radius, 1.0 - grow);
+        paint_liquid_card_glass(app, ui, rect, card, radius, grow);
+    }
+}
+
+/// Crisp anti-aliased inner sunken Liquid Glass panel for the expanded card's lyrics stage.
+fn paint_liquid_glass_panel(ui: &Ui, rect: Rect, radius: f32, tint: Color32) {
+    let light = theme::light();
+    let panel_bg = if light {
+        mix_c32((0.96, 0.97, 0.99), tint, 0.05, 0.55)
+    } else {
+        mix_c32((1.0, 1.0, 1.0), tint, 0.08, 0.055)
+    };
+    let panel_rim = rgba_f32(1.0, 1.0, 1.0, if light { 0.68 } else { 0.16 });
+    ui.painter().rect_filled(rect, radius, panel_bg);
+    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, panel_rim), egui::StrokeKind::Inside);
+}
+
+fn glass_circle_btn(
+    ui: &mut Ui,
+    center: Pos2,
+    diameter: f32,
+    active: bool,
+    prominent: bool,
+    accent: Color32,
+    id: egui::Id,
+    name: &str,
+) -> egui::Response {
+    let rect = Rect::from_center_size(center, Vec2::splat(diameter));
+    let resp = named(ui.interact(rect, id, Sense::click()), name).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), id.with("h"), resp.hovered(), 0.12);
+    let down = resp.is_pointer_button_down_on();
+    let r = (diameter * 0.5) * if down { 0.93 } else { 1.0 + 0.04 * h };
+    let light = theme::light();
+    let (fill, rim) = if active {
+        (
+            theme::with_alpha(accent, if light { 0.30 + 0.12 * h } else { 0.26 + 0.10 * h }),
+            rgba_f32(1.0, 1.0, 1.0, if light { 0.80 } else { 0.56 + 0.14 * h }),
+        )
+    } else if prominent {
+        (
+            rgba_f32(1.0, 1.0, 1.0, if light { 0.65 + 0.16 * h } else { 0.24 + 0.12 * h }),
+            rgba_f32(1.0, 1.0, 1.0, if light { 0.82 } else { 0.58 + 0.14 * h }),
+        )
+    } else {
+        (
+            rgba_f32(1.0, 1.0, 1.0, if light { 0.36 + 0.18 * h } else { 0.10 + 0.10 * h }),
+            rgba_f32(1.0, 1.0, 1.0, if light { 0.62 + 0.18 * h } else { 0.26 + 0.18 * h }),
+        )
+    };
+    ui.painter().circle_filled(center, r, fill);
+    ui.painter().circle_stroke(center, r, egui::Stroke::new(if prominent { 1.15 } else { 0.95 }, rim));
+    ui.painter().circle_stroke(center, (r - 1.0).max(1.0), egui::Stroke::new(0.6, rgba_f32(1.0, 1.0, 1.0, 0.10 + 0.08 * h)));
+    widgets::focus_ring(ui, &resp, rect, diameter * 0.5);
+    resp
+}
+
+fn draw_live_eq(ui: &Ui, rect: Rect, now: f64, playing: bool, accent: Color32) {
+    let bars = 4;
+    let bar_w = 2.4;
+    let gap = ((rect.width() - bars as f32 * bar_w) / (bars - 1) as f32).max(1.2);
+    for i in 0..bars {
+        let phase = now * (6.2 + i as f64 * 1.15) + i as f64 * 1.4;
+        let k = if playing {
+            0.28 + 0.72 * ((phase.sin() * 0.5 + 0.5) as f32)
+        } else {
+            0.22
+        };
+        let bh = (rect.height() * k).clamp(3.0, rect.height());
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let r = Rect::from_min_max(pos2(x, rect.bottom() - bh), pos2(x + bar_w, rect.bottom()));
+        let col = if playing { accent } else { theme::text_faint() };
+        ui.painter().rect_filled(r, bar_w * 0.5, col);
+    }
+    if playing {
+        super::pace::repaint_after(ui.ctx(), Duration::from_millis(33));
+    }
+}
+
+fn active_pill_lyric(app: &mut App, now: f64) -> (Option<String>, Option<u64>) {
+    let Some((id, set)) = app.lyrics.as_ref() else {
+        return (None, None);
+    };
+    let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else {
+        return (None, None);
+    };
+    if lyrics.sync == crate::lyrics::Sync::None {
+        return (None, None);
+    }
+    let playing = app.playing();
+    let speed = app.audio.status.speed().max(0.25) as f64;
+    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
+    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
+    let t_ms = (t * 1000.0) as i32;
+    let (roman, _) = super::nowplaying::decorations(true, false, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        id.hash(&mut h);
+        lyrics.provider.key().hash(&mut h);
+        "lucid-latin-v2".hash(&mut h);
+        12.5_f32.to_bits().hash(&mut h);
+        super::nowplaying::hash_roman(&roman, &mut h);
+        h.finish()
+    };
+    if app.mini.pill_lyric_key != key || app.mini.pill_lyric_lines.is_none() {
+        app.mini.pill_lyric_key = key;
+        app.mini.pill_lyric_lines = Some(latin_only_lyrics(lyrics, &roman));
+    }
+    let Some(full) = app.mini.pill_lyric_lines.as_ref() else {
+        return (None, None);
+    };
+
+    let active_text = if has_active_vocal_lyric(full, t_ms) {
+        full.lines.iter().rposition(|l| l.start <= t_ms).and_then(|idx| {
+            let line = normalize_single_line_lyric(&full.lines[idx].text);
+            (!line.is_empty()).then_some(line)
+        })
+    } else {
+        None
+    };
+
+    let next_ms = if playing {
+        let next_start = full.lines.iter().find(|l| l.start > t_ms).map(|l| l.start);
+        let cur_expiry = full.lines.iter().rposition(|l| l.start <= t_ms).and_then(|idx| {
+            let line = &full.lines[idx];
+            if line.instrumental || line.text.trim().is_empty() {
+                return None;
+            }
+            let part_end = line
+                .parts
+                .iter()
+                .map(|p| p.start.saturating_add(p.dur.max(0)))
+                .max()
+                .filter(|&end| end > line.start);
+            let end = if line.dur > 0 { Some(line.end()) } else { part_end };
+            match end {
+                Some(end) => Some(end.saturating_add(1_200)),
+                None if full.lines.get(idx + 1).is_none() => Some(line.start.saturating_add(8_000)),
+                None => None,
+            }
+        });
+        [next_start, cur_expiry.filter(|&e| e > t_ms)]
+            .into_iter()
+            .flatten()
+            .map(|target_ms| (target_ms - t_ms).max(1))
+            .min()
+            .map(|delta_ms| ((delta_ms as f64 / speed).round() as u64).clamp(16, 300))
+    } else {
+        None
+    };
+
+    (active_text, next_ms)
+}
+
+/// The pill: cover in a progress ring with live lyrics or song title; opens directly to the
+/// Liquid Glass card, collapses smoothly with spring physics when the pointer leaves, and re-expands on hover.
 pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
     let ctx = ui.ctx().clone();
     let r = ctx.content_rect();
+    if app.mini.entered_at == f64::NEG_INFINITY {
+        app.mini.entered_at = now;
+    }
     // Escape with the card's menu open closes just the menu.
     if app.mini.card && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(&ctx) {
         app.mini.set_card(&ctx, false);
     }
     let card_on = app.mini.card;
-    // A seek dragged in the card ends with it; the arrow keys' (`seek_wheel`) goes on.
     if !card_on && !app.seek_wheel.seeking() {
         app.seek_drag = None;
     }
-    // The card waits for its window: grown, and moved up when it opens upwards.
     let tall = r.height() >= CARD_WINDOW.y - 1.0;
-    // The card's size until the window has it, also after something else (Windows leaving
-    // a snap) sizes it back down: only closing the card shrinks it.
     if app.mini.tall && app.mini.switch.is_none() {
         if tall {
             app.mini.grown = true;
@@ -1507,273 +1928,333 @@ pub fn pill(app: &mut App, ui: &mut Ui, frame: &eframe::Frame, now: f64) {
         app.mini.lift(&ctx, true);
     }
     let ready = app.mini.grown && (app.mini.lifted || !app.mini.up);
-    // Back from the full window: no card half-shrunk from when it was left.
-    if app.mini.shape.is_none() {
-        ctx.animate_bool_with_time(egui::Id::unique("pill-card"), card_on && ready, 0.0);
-    }
-    let grow = theme::anim_bool(&ctx, "pill-card", card_on && ready, 0.3).clamp(0.0, 1.0);
-    // Shut: the window back to the pill's size.
-    if !card_on && app.mini.tall && grow <= 0.0 {
-        app.mini.shrink(&ctx);
-    }
-    let low = app.mini.lifted;
-    let alignment = swipe::pill_alignment(&ctx, frame);
-    let width_id = egui::Id::unique("pill-width");
-    let was = ctx.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(PILL_REST);
-    let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| pill_rect(r, was, low, alignment).contains(p));
-    // The keyboard opens it too, or Tab would land on buttons nobody can see.
-    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| ["prev", "play", "next", "lyrics", "card", "close"].iter().any(|k| pill_btn(k) == f));
-    let active = over || focused || card_on;
-    // A toast takes the text's place, with the pill opened for the room, until it's pointed at.
-    let toast = app.toast.as_ref().filter(|_| !active).map(|(msg, _)| msg.clone());
+    let target_open = card_on && ready;
+
+    let toast = app.toast.as_ref().filter(|_| !app.mini.card).map(|(msg, _)| msg.clone());
     if app.toast.is_some() {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
-    // Lyrics mode can keep the pill at its open width even while the pointer is away; the
-    // controls still only slide out on hover.
-    let extended = app.mini.lyrics && app.mini.pill_extended;
-    // Unison's credit opens it too, so the submitter's name fits.
-    let credit = app.mini.lyrics && pill_credit(app).is_some();
-    let open = theme::anim_bool(&ctx, "pill-open", active || toast.is_some() || extended || credit, 0.18);
-    let reveal = theme::anim_bool(&ctx, "pill-buttons", active, 0.18);
-    let width = egui::lerp(PILL_REST..=PILL_OPEN, open);
-    ctx.data_mut(|d| d.insert_temp(width_id, width));
-    let (small, card) = (pill_rect(r, width, low, alignment), card_rect(r));
-    let rect = Rect::from_min_max(small.min.lerp(card.min, grow), small.max.lerp(card.max, grow));
-    let radius = egui::lerp(PILL_HEIGHT / 2.0..=CARD_RADIUS, grow);
-    app.mini.shape_to(&ctx, rect, radius);
 
-    // Only once it has settled: a quick second click on More or Less mustn't land on what's
-    // fading in under the pointer, nor count as a double-click on the background. Opening
-    // upwards, the volume slider grows under where More was: it waits out a slow
-    // double-click (Windows allows half a second) too.
-    let wait = app.mini.card_at + 0.5 - ctx.input(|i| i.time);
+    // Single source of truth for collapsed pill display text, line-boundary scheduling, and capsule width.
+    let credit = pill_credit(app);
+    let (active_lyric, next_lyric_ms) = if toast.is_none() && credit.is_none() {
+        active_pill_lyric(app, now)
+    } else {
+        (None, None)
+    };
+    if !target_open && app.playing()
+        && let Some(ms) = next_lyric_ms
+    {
+        ctx.request_repaint_after(Duration::from_millis(ms));
+    }
+    let show_eq = app.current().is_some() && app.playing() && toast.is_none() && active_lyric.is_none() && credit.is_none();
+    let (raw_text, measure_sz) = if let Some(msg) = &toast {
+        (msg.clone(), 12.0_f32)
+    } else if let Some(c_credit) = &credit {
+        (
+            super::karaoke::unison_parts(c_credit)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<Vec<_>>()
+                .join(" · "),
+            12.0_f32,
+        )
+    } else if let Some(lyr) = &active_lyric {
+        (lyr.clone(), 12.5_f32)
+    } else {
+        let fallback = match app.current() {
+            Some(t) => format!("\u{266A}  {}", widgets::song_name(&t.title, t.explicit)),
+            None => crate::tr!("player-nothing-playing").to_owned(),
+        };
+        (fallback, 12.5_f32)
+    };
+    let pill_text = normalize_single_line_lyric(&raw_text);
+    if app.mini.pill_line_cur != pill_text {
+        if !app.mini.pill_line_cur.is_empty() {
+            app.mini.pill_line_prev = std::mem::take(&mut app.mini.pill_line_cur);
+        } else {
+            app.mini.pill_line_prev.clear();
+        }
+        app.mini.pill_line_cur = pill_text.clone();
+        app.mini.pill_line_at = now;
+    }
+    let text_sig = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pill_text.hash(&mut h);
+        measure_sz.to_bits().hash(&mut h);
+        h.finish()
+    };
+    if app.mini.pill_text_sig != text_sig {
+        app.mini.pill_text_sig = text_sig;
+        let measured = ui.painter().layout_no_wrap(pill_text, theme::semibold(measure_sz), theme::text()).size().x;
+        app.mini.pill_measured_w = measured;
+    }
+
+    let target_w = if target_open {
+        CARD_SIZE.x
+    } else {
+        compute_pill_width(app.mini.pill_measured_w, show_eq)
+    };
+    let target_h = if target_open { CARD_SIZE.y } else { PILL_HEIGHT };
+    let target_r = if target_open { CARD_RADIUS } else { PILL_HEIGHT * 0.5 };
+
+    let dt = if app.mini.spring_last == f64::NEG_INFINITY {
+        0.0
+    } else {
+        (now - app.mini.spring_last).clamp(0.0, 0.05) as f32
+    };
+    app.mini.spring_last = now;
+
+    let moving_spring = if !ready {
+        app.mini.spring_w = PILL_REST;
+        app.mini.spring_h = PILL_HEIGHT;
+        app.mini.spring_r = PILL_HEIGHT * 0.5;
+        app.mini.vel_w = 0.0;
+        app.mini.vel_h = 0.0;
+        app.mini.vel_r = 0.0;
+        false
+    } else if theme::anim_off() {
+        app.mini.spring_w = target_w;
+        app.mini.spring_h = target_h;
+        app.mini.spring_r = target_r;
+        app.mini.vel_w = 0.0;
+        app.mini.vel_h = 0.0;
+        app.mini.vel_r = 0.0;
+        false
+    } else {
+        let collapsing = !target_open && (app.mini.spring_h - PILL_HEIGHT).abs() > 1.0;
+        let (k_w, c_w) = if target_open {
+            (380.0, 30.0)
+        } else if collapsing {
+            (440.0, 36.0)
+        } else {
+            (340.0, 34.0)
+        };
+        let (k_h, c_h) = if target_open { (380.0, 30.0) } else { (440.0, 36.0) };
+        let mw = step_spring(&mut app.mini.spring_w, &mut app.mini.vel_w, target_w, k_w, c_w, dt);
+        let mh = step_spring(&mut app.mini.spring_h, &mut app.mini.vel_h, target_h, k_h, c_h, dt);
+        let mr = step_spring(&mut app.mini.spring_r, &mut app.mini.vel_r, target_r, k_h, c_h, dt);
+        app.mini.spring_w = app.mini.spring_w.clamp(PILL_MIN_W, PILL_OPEN);
+        app.mini.spring_h = app.mini.spring_h.clamp(PILL_HEIGHT, CARD_SIZE.y);
+        app.mini.spring_r = app.mini.spring_r.clamp(PILL_HEIGHT * 0.5, CARD_RADIUS);
+        let active = mw || mh || mr;
+        if active {
+            ctx.request_repaint();
+        }
+        active
+    };
+
+    let low = app.mini.lifted;
+    let alignment = swipe::pill_alignment(&ctx, frame);
+    let cur_w = app.mini.spring_w;
+    let cur_h = app.mini.spring_h;
+    let radius = app.mini.spring_r;
+    let grow = ((cur_h - PILL_HEIGHT) / (CARD_SIZE.y - PILL_HEIGHT)).clamp(0.0, 1.0);
+
+    let left = egui::lerp(r.left() + 1.0..=r.right() - 1.0 - cur_w, alignment);
+    let top = if low { r.bottom() - 1.0 - cur_h } else { r.top() + 1.0 };
+    let raw_rect = Rect::from_min_size(pos2(left, top), vec2(cur_w, cur_h));
+    let ppp = ctx.pixels_per_point();
+    let rect = if moving_spring && grow > 0.01 {
+        raw_rect
+    } else if moving_spring {
+        // Keep vertical edge snapped to physical pixels so collapsed width glides never jitter vertically.
+        let snapped_y = snap_rect(raw_rect, ppp);
+        Rect::from_min_max(pos2(raw_rect.left(), snapped_y.top()), pos2(raw_rect.right(), snapped_y.bottom()))
+    } else {
+        snap_rect(raw_rect, ppp)
+    };
+    let card_left = egui::lerp(r.left() + 1.0..=r.right() - 1.0 - CARD_SIZE.x, alignment);
+    let card_top = if low { r.bottom() - 1.0 - CARD_SIZE.y } else { r.top() + 1.0 };
+    let card = snap_rect(Rect::from_min_size(pos2(card_left, card_top), CARD_SIZE), ppp);
+
+    let card_morph = moving_spring && (target_open || cur_h > PILL_HEIGHT + 0.5);
+    if card_morph {
+        app.mini.shape_to(&ctx, r, 0.0);
+    } else if moving_spring {
+        let pill_band = pill_rect(r, cur_w.max(target_w), low, alignment).expand(2.0).intersect(r);
+        app.mini.shape_to(&ctx, pill_band, radius + 2.0);
+    } else {
+        app.mini.shape_to(&ctx, rect.expand(2.0).intersect(r), radius + 2.0);
+    }
+
+    let pointer_pos = crate::fullscreen::cursor_pos_in_window()
+        .map(|(x, y)| {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            pos2(x as f32 / ppp, y as f32 / ppp)
+        })
+        .or_else(|| ctx.input(|i| i.pointer.hover_pos()));
+    let pointer_over = pointer_pos.is_some_and(|p| rect.contains(p));
+    let pointer_down = ctx.input(|i| i.pointer.any_down());
+    let popup_open = menu_open(app, &ctx) || egui::Popup::is_any_open(&ctx);
+    let is_busy = moving() || pointer_down || app.seek_drag.is_some() || popup_open || app.mini.switch.is_some();
+
+    if card_on {
+        app.mini.pill_hover_at = None;
+        if pointer_over {
+            app.mini.hovered_since_enter = true;
+            app.mini.card_leave_at = None;
+        } else if app.mini.card_leave_at.is_none() {
+            app.mini.card_leave_at = Some(now);
+        }
+        let since_enter = (now - app.mini.entered_at).max(0.0);
+        let left_for = app.mini.card_leave_at.map_or(0.0, |t| (now - t).max(0.0));
+        if should_auto_collapse(
+            app.mini.card_locked,
+            is_busy,
+            pointer_over,
+            app.mini.hovered_since_enter,
+            since_enter,
+            left_for,
+        ) {
+            app.mini.set_card(&ctx, false);
+        } else if !app.mini.card_locked && !is_busy {
+            if pointer_over {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            } else {
+                let remaining = if app.mini.hovered_since_enter {
+                    CARD_LEAVE_DELAY - left_for
+                } else {
+                    CARD_ENTER_GRACE - since_enter
+                };
+                if remaining > 0.0 {
+                    ctx.request_repaint_after(Duration::from_secs_f64(remaining.min(0.06) + 0.005));
+                }
+            }
+        }
+    } else if !is_busy {
+        app.mini.card_leave_at = None;
+        if pointer_over {
+            let start = *app.mini.pill_hover_at.get_or_insert(now);
+            let hovered_for = (now - start).max(0.0);
+            if should_auto_expand(true, hovered_for, false) {
+                app.mini.entered_at = now;
+                app.mini.hovered_since_enter = true;
+                app.mini.card_leave_at = None;
+                app.mini.pill_hover_at = None;
+                app.mini.set_card(&ctx, true);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64((PILL_HOVER_EXPAND_DELAY - hovered_for).max(0.016)));
+            }
+        } else {
+            app.mini.pill_hover_at = None;
+        }
+    }
+
+    let wait = app.mini.card_at + 0.14 - ctx.input(|i| i.time);
     if app.mini.card && wait > 0.0 {
         ctx.request_repaint_after(Duration::from_secs_f64(wait));
     }
-    let settled = if grow < 0.5 { grow <= 0.0 } else { app.mini.card && grow >= 0.99 && wait <= 0.0 };
+    let settled = if grow < 0.5 { grow <= 0.01 && !target_open } else { app.mini.card && grow >= 0.99 && !moving_spring && wait <= 0.0 };
     let mut back = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     if !settled {
         back.disable();
     }
     let drag = titlebar::drag_strip(&back, rect, "mini");
     let name = app.current().map_or_else(|| crate::tr!("player-nothing-playing").to_owned(), |t| widgets::song_name(&t.title, t.explicit).into_owned());
-    if named(drag, &name).double_clicked() {
+    let drag_resp = named(drag, &name);
+    if drag_resp.double_clicked() {
         app.actions.push(Action::Mini(false));
+    } else if !app.mini.card && drag_resp.clicked() {
+        app.mini.entered_at = now;
+        app.mini.hovered_since_enter = true;
+        app.mini.card_leave_at = None;
+        app.mini.pill_hover_at = None;
+        app.mini.set_card(&ctx, true);
     }
-    // See-through as far as the pill's opacity has it; the text, covers and buttons stay
-    // solid. A card with its cover behind is solid, turning so in the first half of its
-    // opening, before the cover comes in: the cover's layers made see-through one by one
-    // would add up to more than that opacity, and while a new song's cover loads there's
-    // nothing in it.
-    let see_through = app.mini.pill_opacity / 100.0;
-    let solid = if app.mini.cover_bg && app.mini.cover_opacity > 0.0 && app.current().is_some() { egui::lerp(see_through..=1.0, (grow * 2.0).min(1.0)) } else { see_through };
-    ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(solid));
-    // The cover, full-bleed under everything the card draws: cropped to fill, dimmed the
-    // theme's way so the normal lyrics and controls keep their colours over it. The blur
-    // index blends the sharp cover with the app's blurred cover art.
-    if app.mini.cover_bg && grow > 0.5 {
-        // Use the still cover behind the card. The blur slider blends two layers at
-        // paint time, so all its positions share the same blurred texture.
-        let covered = app.art_key.as_deref().filter(|id| Some(*id) == app.current_id()).zip(app.track_art.as_ref());
-        match covered {
-            Some((id, art)) if app.mini.cover_tex.as_ref().is_none_or(|(key, _)| key != id) => {
-                let image = egui::ColorImage::from_rgba_unmultiplied([crate::art::SIZE as usize; 2], &art.rgba);
-                let tex = ui.ctx().load_texture("mini-cover-blur", image, egui::TextureOptions::LINEAR);
-                app.mini.cover_tex = Some((id.to_owned(), tex));
-            }
-            None => app.mini.cover_changed(),
-            _ => {}
-        };
-        if let Some(t) = app.current() {
-            let fade = ((grow - 0.5) * 2.0).clamp(0.0, 1.0);
-            let alpha = (app.mini.cover_opacity / 100.0).clamp(0.0, 1.0) * fade;
-            let blur = (app.mini.cover_blur / 10.0).clamp(0.0, 1.0);
-            if alpha > 0.001 {
-                let mut art = ui.new_child(egui::UiBuilder::new().max_rect(card));
-                art.set_clip_rect(rect.intersect(ui.clip_rect()));
-                if let Some((_, tex)) = &app.mini.cover_tex {
-                    // The 64×64 backdrop art, cropped to the card's shape like the cover.
-                    let aspect = card.width() / card.height().max(1.0);
-                    let size = if aspect >= 1.0 { vec2(1.0, 1.0 / aspect) } else { vec2(aspect, 1.0) };
-                    let uv = Rect::from_center_size(pos2(0.5, 0.5), size);
-                    egui::Image::from_texture(tex).uv(uv).tint(Color32::WHITE).paint_at(&art, card);
-                }
-                // The sharp cover over it: at blur 0 it covers the blurred layer whole;
-                // higher indices let more of the blur through.
-                let sharp = if app.mini.cover_tex.is_some() { 1.0 - blur } else { 1.0 };
-                if sharp > 0.001 {
-                    let tint = if theme::light() { Color32::from_gray(224) } else { Color32::from_gray(140) };
-                    widgets::paint_cover_fill(&art, card, &t.thumbs, tint.gamma_multiply(sharp));
-                }
-                let scrim = if theme::light() { theme::with_alpha(Color32::WHITE, 0.5) } else { theme::shade(0.3) };
-                ui.painter().rect_filled(rect, radius, scrim);
-                // Fade the whole backdrop (art and scrim) into the card's own colour, so
-                // the opacity is the share of the art in the final background.
-                ui.painter().rect_filled(rect, radius, super::shell::base_color(app).gamma_multiply(1.0 - alpha));
-            }
-        }
-    }
-    let px = 1.0 / ctx.pixels_per_point();
-    ui.painter().rect_stroke(rect, radius, egui::Stroke::new(px, theme::glass(0.18)), egui::StrokeKind::Inside);
 
-    // One fades out before the other fades in, inside the shape as it grows.
+    paint_liquid_glass(app, ui, rect, card, radius, grow);
+
     let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     inside.set_clip_rect(rect.intersect(ui.clip_rect()));
-    // Disabled without dimming: the fade is enough.
     if !settled {
         inside.visuals_mut().disabled_alpha = 1.0;
         inside.disable();
     }
     if grow < 0.5 {
-        inside.multiply_opacity(1.0 - grow * 2.0);
-        pill_row(app, &mut inside, small, reveal, toast, now, false, active);
+        inside.multiply_opacity((1.0 - grow * 2.0).clamp(0.0, 1.0));
+        liquid_pill_row(app, &mut inside, rect, measure_sz, show_eq, now);
     } else {
-        inside.multiply_opacity(grow * 2.0 - 1.0);
-        card_body(app, &mut inside, card, now);
+        inside.multiply_opacity((grow * 2.0 - 1.0).clamp(0.0, 1.0));
+        liquid_card_body(app, &mut inside, card, now);
         card_right_click(app, &inside, card);
     }
 }
 
-/// A pill button's id, the same wherever it's asked for (the pill's focus check, its row).
-fn pill_btn(key: &str) -> egui::Id {
-    egui::Id::unique(("pill-btn", key))
-}
-
-/// What's in the pill: the cover in a progress ring, title and artists or a toast, and the
-/// buttons that slide out. `in_card`: the same row sits at the bottom of the card's lyrics.
-#[allow(clippy::too_many_arguments)]
-fn pill_row(app: &mut App, ui: &mut Ui, rect: Rect, reveal: f32, toast: Option<String>, now: f64, in_card: bool, active: bool) {
+/// DynamicRust-proportioned compact pill (`38 px` tall, `r = 19`): 22×22 circular cover with
+/// thin progress ring and strictly 1-line in-place crossfading Latin-only lyrics (no vertical slide).
+fn liquid_pill_row(app: &mut App, ui: &mut Ui, rect: Rect, base_sz: f32, show_eq: bool, now: f64) {
     let ctx = ui.ctx().clone();
-    // The cover, with how far the song has got around it.
     let track = app.current().cloned();
-    let c = pos2(rect.left() + 27.0, rect.center().y);
+    let c = pos2(rect.left() + 9.0 + 11.0, rect.center().y);
+    let accent = track_tint(app).unwrap_or_else(|| app.accent_color());
     let status = app.audio.status.clone();
     let total = song_length(app, track.as_ref());
     let frac = if total > 0.0 { (status.position_smooth().as_secs_f32() / total).clamp(0.0, 1.0) } else { 0.0 };
-    ui.painter().circle_stroke(c, 18.5, egui::Stroke::new(2.0, theme::glass(0.2)));
+    ui.painter().circle_stroke(c, 12.8, egui::Stroke::new(1.2, theme::glass(0.22)));
     if frac > 0.0 {
-        let steps = ((frac * 64.0).ceil() as usize).max(2);
+        let steps = ((frac * 44.0).ceil() as usize).max(2);
         let pts = (0..=steps).map(|i| {
             let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac * i as f32 / steps as f32;
-            c + vec2(a.cos(), a.sin()) * 18.5
+            c + vec2(a.cos(), a.sin()) * 12.8
         });
-        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.collect(), egui::epaint::PathStroke::new(2.0, app.accent_color()))));
+        ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(pts.collect(), egui::epaint::PathStroke::new(1.5, accent))));
     }
-    let art = Rect::from_center_size(c, Vec2::splat(32.0));
+    let art = Rect::from_center_size(c, Vec2::splat(22.0));
     match &track {
-        Some(t) => paint_cover(ui, art, &t.thumbs, 16.0, 1.0),
+        Some(t) => paint_cover(ui, art, &t.thumbs, 11.0, 1.0),
         None => {
-            ui.painter().rect_filled(art, 16.0, theme::glass_panel(0.08));
-            icon_at(ui, c, icon::MUSIC, 15.0, theme::text_faint());
+            ui.painter().rect_filled(art, 11.0, theme::glass_panel(0.10));
+            icon_at(ui, c, icon::MUSIC, 11.0, theme::text_faint());
         }
     }
     app.volume_wheel.cover(ui, art, true);
-
-    // Title and artists, making room for the buttons as they slide out. The collapsed
-    // pill's mic takes one more button's room there (the card's capsule has its own).
-    let shift = if CARD { 26.0 } else { 0.0 };
-    let extra = if in_card { 0.0 } else { 26.0 };
-    let x0 = c.x + 30.0;
-    let text_w = (rect.right() - 14.0 - (126.0 + shift + extra) * reveal - x0).max(10.0);
-    let cy = rect.center().y;
-    let (title, artists) = match &track {
-        Some(t) => (t.title.clone(), t.artist_line()),
-        None => (crate::tr!("player-nothing-playing").to_owned(), String::new()),
-    };
-    let explicit = track.as_ref().is_some_and(|t| t.explicit);
-    // The pill's lyric line: Lucid's look whatever theme the app uses, opening when the
-    // lyrics are on and the pointer is away while the title and artists slide up out of it.
-    let lyrics_on = app.mini.lyrics && !in_card;
-    // Unison's credit takes the title's place once the lyrics are sung, pointer or not.
-    let credit = if lyrics_on { pill_credit(app) } else { None };
-    let lyrics_show = lyrics_on && !active && toast.is_none() && app.mini.pill_lyric_live && credit.is_none();
-    let lyrics_k = theme::anim_bool(&ctx, "pill-lyrics", lyrics_show, 0.22).clamp(0.0, 1.0);
-    // With the wide lyrics pill the line gets the extended text area even at rest.
-    let lyric_rest = if lyrics_on && app.mini.pill_extended { PILL_OPEN } else { PILL_REST };
-    let lyric_area = Rect::from_min_max(pos2(rect.right() - lyric_rest + 57.0, rect.top() + 1.0), pos2(rect.right() - 14.0, rect.bottom() - 1.0));
-    if lyrics_on && toast.is_none() && credit.is_none() && (lyrics_k > 0.001 || !active) {
-        let shifted = lyric_area.translate(vec2(0.0, (1.0 - lyrics_k) * 18.0));
-        let mut lyric_ui = ui.new_child(egui::UiBuilder::new().max_rect(lyric_area));
-        lyric_ui.set_clip_rect(lyric_area);
-        lyric_ui.multiply_opacity(lyrics_k);
-        pill_lyrics(app, &mut lyric_ui, shifted, lyric_area, now);
-    }
-    let details_k = 1.0 - lyrics_k;
-    if let Some(msg) = toast {
-        let g = ui.painter().layout(msg, theme::semibold(13.0), theme::text(), text_w);
-        ui.painter().galley(pos2(x0, cy - g.size().y / 2.0), g, theme::text());
-    } else if details_k > 0.001 {
-        let mut detail_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        detail_ui.multiply_opacity(details_k);
-        let dy = -lyrics_k * 18.0;
-        if let Some(c) = &credit {
-            let links = super::karaoke::unison_parts(c).into_iter().filter_map(|(text, url)| Some((text, url?)));
-            for ((text, url), (y, font, color)) in links.zip([(cy - 17.0, theme::semibold(13.0), theme::text()), (cy + 2.0, theme::regular(11.5), theme::text_dim())]) {
-                credit_link(&detail_ui, pos2(x0, y + dy), &text, &url, font, color, text_w);
-            }
+    if track.is_some() {
+        let open_tip = if crate::i18n::current().starts_with("vi") {
+            "Mở màn hình Đang phát"
         } else {
-            widgets::title_at(&detail_ui, pos2(x0, cy - 17.0 + dy), &title, explicit, theme::semibold(13.0), theme::text(), text_w);
-            text_at(&detail_ui, pos2(x0, cy + 2.0 + dy), &artists, theme::regular(11.5), theme::text_dim(), text_w);
+            "Open Now Playing"
+        };
+        let art_hit = named(ui.interact(art, ui.scope_id().with("lg-pill-art"), Sense::click()), open_tip)
+            .on_hover_text(open_tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if art_hit.clicked() {
+            app.actions.push(Action::Mini(false));
+            app.actions.push(Action::OpenNowPlaying(true));
         }
     }
 
-    // Clickable once most of the way out: a quick pass over the pill shouldn't press
-    // anything. Until then Tab can still get to them, which opens the pill. In the card's
-    // lyrics the row is already out and its buttons are live.
-    let live = reveal > 0.5 && (!app.mini.card || in_card);
-    let button = |ui: &mut Ui, center: Pos2, key: &str, name: &str| -> egui::Response {
-        let sense = if live { Sense::click() } else { Sense::focusable_noninteractive() };
-        // The collapsed pill's mic fits in the gap before the card button with a
-        // slightly smaller hit target; the card's capsule keeps the roomier one.
-        let hit = if in_card { 28.0 } else { 24.0 };
-        let resp = named(ui.interact(Rect::from_center_size(center, Vec2::splat(hit)), pill_btn(key), sense), name);
-        if resp.has_focus() {
-            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(1.5, theme::text()));
-        }
-        if live { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+    let x0 = c.x + 20.0;
+    let right_pad = if show_eq { 32.0 } else { 16.0 };
+    let lyric_area = Rect::from_min_max(pos2(x0, rect.top() + 2.0), pos2(rect.right() - right_pad, rect.bottom() - 2.0));
+    let max_w = (lyric_area.width() - 4.0).max(20.0);
+
+    let fade_t = if theme::anim_off() || app.mini.pill_line_at == f64::NEG_INFINITY {
+        1.0
+    } else {
+        ((now - app.mini.pill_line_at) / 0.16).clamp(0.0, 1.0) as f32
     };
-    let enabled = track.is_some();
-    let right = rect.right();
-    // Which way it'll open from here, while the window is the pill's.
-    let up = if app.mini.tall { app.mini.up } else { app.mini.opens_up(&ctx) };
-    let mut buttons = vec![(113.0 + shift + extra, icon::SKIP_BACK, "prev", crate::tr!("ui-previous")), (47.0 + shift + extra, icon::SKIP_FORWARD, "next", crate::tr!("ui-next")), (21.0, icon::X, "close", crate::tr!("ui-close"))];
-    if CARD {
-        let (glyph, name) = if in_card { (icon::CHEVRON_UP, crate::tr!("player-less")) } else if up { (icon::CHEVRON_UP, crate::tr!("player-more")) } else { (icon::CHEVRON_DOWN, crate::tr!("player-more")) };
-        buttons.push((47.0, glyph, "card", name));
+    if fade_t < 1.0 {
+        super::pace::repaint_after(&ctx, Duration::from_millis(16));
     }
-    if !in_card {
-        // Left of the expand chevron: prev, play, next, lyrics, more, close. The mic
-        // takes the card button's slot where there is no card button (Linux/macOS).
-        buttons.push((47.0 + shift, icon::MIC_VOCAL, "lyrics", crate::tr!("settings-lyrics")));
+
+    let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(lyric_area));
+    text_ui.set_clip_rect(lyric_area.intersect(ui.clip_rect()));
+    if !app.mini.pill_line_prev.is_empty() && fade_t < 0.999 {
+        let col = theme::text().gamma_multiply(1.0 - fade_t);
+        let g_prev = fit_single_line_galley(&text_ui, &app.mini.pill_line_prev, base_sz, col, max_w);
+        text_ui.painter().galley(lyric_area.center() - g_prev.size() * 0.5, g_prev, col);
     }
-    for (dx, glyph, key, name) in buttons {
-        let center = pos2(right - dx, cy);
-        let resp = button(ui, center, key, name);
-        let hot = live && resp.hovered();
-        if hot {
-            ui.painter().circle_filled(center, 13.0, theme::glass(0.12));
-        }
-        let active_lyrics = key == "lyrics" && app.mini.lyrics;
-        let color = if active_lyrics { app.accent_color() } else if hot { theme::text() } else { theme::text_dim() };
-        icon_at(ui, center, glyph, if key == "close" { 13.0 } else { 16.0 }, color.gamma_multiply(reveal));
-        if resp.clicked() {
-            match key {
-                "prev" if enabled => app.prev(),
-                "next" if enabled => app.next(),
-                "lyrics" => app.mini.lyrics = !app.mini.lyrics,
-                "card" => app.mini.set_card(&ctx, !in_card),
-                "close" => close_window(app, &ctx),
-                _ => {}
-            }
-        }
+    if !app.mini.pill_line_cur.is_empty() && fade_t > 0.001 {
+        let col = theme::text().gamma_multiply(fade_t);
+        let g_cur = fit_single_line_galley(&text_ui, &app.mini.pill_line_cur, base_sz, col, max_w);
+        text_ui.painter().galley(lyric_area.center() - g_cur.size() * 0.5, g_cur, col);
     }
-    let center = pos2(right - 80.0 - shift - extra, cy);
-    let resp = button(ui, center, "play", if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
-    ui.painter().circle_filled(center, 15.0, if theme::light() { theme::text() } else { Color32::WHITE }.gamma_multiply(reveal));
-    play_glyph(app, ui, center, 0.82, theme::on_text().gamma_multiply(reveal), now);
-    if resp.clicked() && enabled {
-        app.toggle();
+
+    if show_eq {
+        let eq_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(13.0, 12.0));
+        draw_live_eq(ui, eq_rect, now, app.playing(), accent);
     }
 }
 
@@ -1826,99 +2307,103 @@ fn credit_link(ui: &Ui, pos: Pos2, text: &str, url: &str, font: egui::FontId, co
     widgets::tip_if_elided(ui, r, &g, text);
 }
 
-/// The pill's lyric line: Lucid's look and word sweep, always, whatever theme the rest of
-/// the app uses. It gets the whole lyrics set so its normal scroll rolls the next line in.
-fn pill_lyrics(app: &mut App, ui: &mut Ui, area: Rect, clip: Rect, now: f64) {
-    let Some((id, set)) = app.lyrics.as_ref() else {
-        app.mini.pill_lyric_live = false;
-        return;
+/// Characters allowed in Latin-only Liquid Glass mini player lyrics (ASCII, Latin Extended,
+/// Vietnamese precomposed/combining diacritics, punctuation, whitespace, and note markers).
+fn is_latin_char(c: char) -> bool {
+    c.is_whitespace()
+        || c <= '\u{024F}'
+        || matches!(
+            c as u32,
+            0x0300..=0x036F
+                | 0x1E00..=0x1EFF
+                | 0x2000..=0x206F
+                | 0x2C60..=0x2C7F
+                | 0xA720..=0xA7FF
+                | 0xAB30..=0xAB6F
+                | 0x266A
+                | 0x266B
+        )
+}
+
+fn has_non_latin(s: &str) -> bool {
+    s.chars().any(|c| !is_latin_char(c))
+}
+
+/// Converts lyrics to Latin-only text for the Liquid Glass mini player: keeps Latin/Vietnamese
+/// lines, substitutes timed/untimed romanization or offline Korean/Chinese transliteration for
+/// non-Latin lines, and hides lines that have no Latin form so non-Latin scripts never appear.
+fn latin_only_lyrics(lyrics: &crate::lyrics::Lyrics, roman: &[Option<super::karaoke::Roman<'_>>]) -> crate::lyrics::Lyrics {
+    let mut out = lyrics.clone();
+    let non_empty: Vec<&str> = out
+        .lines
+        .iter()
+        .filter(|l| !l.instrumental && !l.text.trim().is_empty())
+        .map(|l| l.text.as_str())
+        .collect();
+    let is_cantonese = lyrics.language.as_deref().is_some_and(yourust_translit::is_cantonese_tag)
+        || yourust_translit::looks_like_cantonese_lyrics(&non_empty);
+
+    for (i, line) in out.lines.iter_mut().enumerate() {
+        let r = roman.get(i).and_then(|x| x.as_ref());
+        if line.instrumental || line.text.trim().is_empty() {
+            line.romanization = None;
+            line.timed_roman.clear();
+            continue;
+        }
+        if has_non_latin(&line.text) {
+            let replaced = match r {
+                Some(super::karaoke::Roman::Timed(parts, text)) if !text.trim().is_empty() && !has_non_latin(text) => {
+                    line.text = (*text).to_owned();
+                    line.parts = parts.to_vec();
+                    true
+                }
+                Some(super::karaoke::Roman::Text(text)) if !text.trim().is_empty() && !has_non_latin(text) => {
+                    line.parts = if line.parts.is_empty() { Vec::new() } else { spread(text, line.start, line.dur) };
+                    line.text = (*text).to_owned();
+                    true
+                }
+                _ => match yourust_translit::transliterate_line(&line.text, is_cantonese) {
+                    Some(rom) if !rom.trim().is_empty() && !has_non_latin(&rom) => {
+                        line.parts = if line.parts.is_empty() { Vec::new() } else { spread(&rom, line.start, line.dur) };
+                        line.text = rom;
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            if !replaced {
+                line.instrumental = true;
+                line.text.clear();
+                line.parts.clear();
+            }
+        }
+        line.romanization = None;
+        line.timed_roman.clear();
+    }
+    out
+}
+
+/// True when `t_ms` falls inside an active vocal line (false during intro, instrumental breaks,
+/// unromanized non-Latin placeholders, or outro > 1.2s after a line ends).
+fn has_active_vocal_lyric(lyrics: &crate::lyrics::Lyrics, t_ms: i32) -> bool {
+    let Some(idx) = lyrics.lines.iter().rposition(|l| l.start <= t_ms) else {
+        return false;
     };
-    let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else {
-        app.mini.pill_lyric_live = false;
-        return;
-    };
-    if lyrics.sync == crate::lyrics::Sync::None {
-        app.mini.pill_lyric_live = false;
-        return;
+    let line = &lyrics.lines[idx];
+    if line.instrumental || line.text.trim().is_empty() {
+        return false;
     }
-    let playing = app.playing();
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
-    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
-    let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
-    let t_ms = (t * 1000.0) as i32;
-    let has_line = lyrics.lines.iter().any(|l| !l.instrumental && !l.text.trim().is_empty() && l.start <= t_ms);
-    if !has_line {
-        app.mini.pill_lyric_live = false;
-        return;
+    let part_end = line
+        .parts
+        .iter()
+        .map(|p| p.start.saturating_add(p.dur.max(0)))
+        .max()
+        .filter(|&end| end > line.start);
+    let end = if line.dur > 0 { Some(line.end()) } else { part_end };
+    match end {
+        Some(end) => t_ms <= end.saturating_add(1_200),
+        None => lyrics.lines.get(idx + 1).is_some() || t_ms <= line.start.saturating_add(8_000),
     }
-    // The pill has room for one row: with romanization on, it is sung in place of the
-    // line (#769).
-    let (roman, _) = super::nowplaying::decorations(app.show_roman, false, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        id.hash(&mut h);
-        lyrics.provider.key().hash(&mut h);
-        "lucid".hash(&mut h);
-        13.0_f32.to_bits().hash(&mut h);
-        super::nowplaying::hash_roman(&roman, &mut h);
-        h.finish()
-    };
-    if app.mini.pill_lyric_key != key || app.mini.pill_lyric_lines.is_none() {
-        app.mini.pill_lyric_key = key;
-        app.mini.pill_lyric_view.reset();
-        app.mini.pill_lyric_h = 0.0;
-        // Keep the songwriters and Unison credit: the renderer appends them after the
-        // last line, and the lyrics must carry their attribution here too.
-        app.mini.pill_lyric_lines = Some(romanized(lyrics, &roman));
-    }
-    let full = app.mini.pill_lyric_lines.as_ref().expect("the pill's lyrics were cached above");
-    let target_h = if app.mini.pill_lyric_h > 0.0 { (app.mini.pill_lyric_h + 12.0).min(area.height()) } else { area.height() };
-    let band_h = ui.ctx().animate_value_with_time(egui::Id::unique(("pill-lyric-band", key)), target_h, 0.2);
-    let band = Rect::from_center_size(area.center(), vec2(area.width(), band_h));
-    let mut line_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    line_ui.set_clip_rect(band.intersect(area).intersect(clip));
-    let lucid = crate::preset::get("lucid");
-    let frame = super::karaoke::Frame {
-        lyrics: full,
-        key,
-        roman: Vec::new(),
-        trans: Vec::new(),
-        t,
-        playing,
-        now,
-        rect: area,
-        style: &lucid.lyrics,
-        accent: crate::preset::hex(&lucid.accent).unwrap_or(Color32::WHITE),
-        centered: false,
-        own: super::karaoke::Own {
-            scale: 1.0,
-            weight: None,
-            deco_scale: 1.0,
-            size: Some(13.0),
-            anchor: Some(0.5),
-            padding: Some(0.0),
-            // Light mode gets black ink instead of a dark backdrop behind Lucid's white.
-            ink: theme::light().then_some(Color32::BLACK),
-            follow: true,
-            active_row: true,
-        },
-        fullscreen: false,
-        glass_chip: None,
-        quick_scroll: false,
-        soft: false,
-        copy_menu: false,
-    };
-    let mut view = std::mem::take(&mut app.mini.pill_lyric_view);
-    let out = view.show(&mut line_ui, frame);
-    app.mini.pill_lyric_view = view;
-    if out.active_h > 0.0 {
-        app.mini.pill_lyric_h = out.active_h;
-    }
-    if out.animating {
-        super::pace::repaint_after(ui.ctx(), Duration::from_millis(16));
-    }
-    app.mini.pill_lyric_live = true;
 }
 
 /// The lyrics with each line's romanization sung in its place: its own timing when it
@@ -1966,45 +2451,38 @@ fn spread(text: &str, start: i32, dur: i32) -> Vec<crate::lyrics::Part> {
         .collect()
 }
 
-/// The card's lyrics: the line being sung (and, with the chrome hidden, the lines around
-/// it), drawn by the same renderer Now playing uses so its word-by-word sweep is kept.
-fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
-    let message = |ui: &Ui, msg: &str| {
-        let g = widgets::galley(ui, msg, theme::regular(13.0), theme::text_dim(), area.width() - 24.0);
-        ui.painter().galley(area.center() - g.size() / 2.0, g, theme::text_dim());
-    };
+/// The card's lyrics: Latin-only active vocal lines drawn inside the sunken glass panel; returns
+/// `false` during intro, instrumental breaks, outro, or when synced lyrics are unavailable.
+fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) -> bool {
     let Some((id, set)) = app.lyrics.as_ref() else {
         app.mini.lyric_h = 0.0;
-        return message(ui, crate::tr!("player-loading-lyrics"));
+        return false;
     };
     let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else {
         app.mini.lyric_h = 0.0;
-        return message(ui, crate::tr!("player-no-lyrics"));
+        return false;
     };
     if lyrics.sync == crate::lyrics::Sync::None {
         app.mini.lyric_h = 0.0;
-        return message(ui, crate::tr!("player-lyrics-unsynced"));
+        return false;
     }
-    // The card shows romanization under the line, as Now playing does (#769).
-    let (roman, _) = super::nowplaying::decorations(app.show_roman, false, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
+    let (roman, _) = super::nowplaying::decorations(true, false, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         id.hash(&mut h);
         lyrics.provider.key().hash(&mut h);
-        // A download's submitter arrives after its lyrics.
         lyrics.unison.hash(&mut h);
         app.theme_id.hash(&mut h);
         app.lyric_prefs.look.hash(&mut h);
+        "card-latin-v2".hash(&mut h);
         super::nowplaying::hash_roman(&roman, &mut h);
         h.finish()
     };
     if app.mini.lyric_key != key || app.mini.lyric_lines.is_none() {
         app.mini.lyric_key = key;
         app.mini.lyric_view.reset();
-        // Keep the songwriters and Unison credit: the renderer appends them after the
-        // last line, and the lyrics must carry their attribution here too.
-        app.mini.lyric_lines = Some(lyrics.clone());
+        app.mini.lyric_lines = Some(latin_only_lyrics(lyrics, &roman));
     }
     let full = app.mini.lyric_lines.as_ref().expect("the lyrics were cached above");
     let playing = app.playing();
@@ -2012,13 +2490,11 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
     let off = app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == crate::lyrics::Sync::Word);
     let t = pos - off;
-    // Unison's credit gets its turn before a crossfade can take the song away.
+    let t_ms = (t * 1000.0) as i32;
+    if !has_active_vocal_lyric(full, t_ms) {
+        return false;
+    }
     let t = credit_due(app, lyrics, t, off).map_or(t, |end| t.max(end + 0.05));
-    // The whole lyrics are fed to the renderer, so its normal scroll runs between lines.
-    // With the chrome showing, the band is only the line being sung: the next line rolls
-    // through during the transition, but at rest only the active line is in the card. With
-    // the chrome hidden, the band opens to the whole card and the neighbours show, fading
-    // toward its edges like the normal player.
     let target_h = if app.mini.lyric_h > 0.0 { (app.mini.lyric_h + 12.0).min(area.height()) } else { 96.0_f32.min(area.height()) };
     let one_h = ui.ctx().animate_value_with_time(egui::Id::unique(("mini-lyric-band", key)), target_h, 0.2);
     let band_h = egui::lerp(one_h..=area.height(), open.clamp(0.0, 1.0));
@@ -2028,7 +2504,7 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     let frame = super::karaoke::Frame {
         lyrics: full,
         key,
-        roman,
+        roman: Vec::new(),
         trans: Vec::new(),
         t,
         playing,
@@ -2038,22 +2514,20 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         accent: app.accent_color(),
         centered: true,
         own: super::karaoke::Own {
-            scale: app.lyric_prefs.text_scale,
-            weight: app.lyric_prefs.weight,
-            deco_scale: app.lyric_prefs.deco_scale,
-            size: None,
-            anchor: None,
-            padding: None,
-            // The card goes light in light mode: its lyrics go black to stay readable.
-            ink: theme::light().then_some(Color32::BLACK),
-            follow: false,
+            scale: 1.0,
+            weight: Some(crate::preset::Weight::Semibold),
+            deco_scale: 1.0,
+            size: Some(13.5),
+            anchor: Some(0.5),
+            padding: Some(6.0),
+            ink: Some(if theme::light() { Color32::BLACK } else { Color32::WHITE }),
+            follow: true,
             active_row: false,
         },
         fullscreen: false,
         glass_chip: app.look().app.glass.instrumental,
         quick_scroll: app.quick_lyric_scroll,
         soft: true,
-        // A right-click on the card opens its own menu.
         copy_menu: false,
     };
     let mut view = std::mem::take(&mut app.mini.lyric_view);
@@ -2063,8 +2537,6 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
         app.mini.lyric_h = out.active_h;
     }
     if let Some(s) = out.seek {
-        // A line clicked in the card seeks like one in Now playing: leave any reader
-        // scrolling behind, and put the line's time on the player's clock.
         let at = s + app.lyric_prefs.offset(id, full.provider, full.sync == crate::lyrics::Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
         app.mini.lyric_view.resume();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
@@ -2072,289 +2544,376 @@ fn card_lyrics(app: &mut App, ui: &mut Ui, area: Rect, open: f32, now: f64) {
     if out.animating {
         super::pace::repaint_after(ui.ctx(), Duration::from_millis(16));
     }
+    true
 }
 
-/// The pill's card: where it's playing from, the cover, song details and rating controls,
-/// a seek bar with the times, shuffle / previous / play / next / repeat, and volume.
-fn card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
+/// DynamicRust-inspired Liquid Glass card body (`444 × 286 px`, radius `26`) with balanced
+/// controls: 60×60 cover + Title/Artist/Album + 4 glass top buttons, sunken glass lyrics
+/// stage (`114 px`), wavy seek bar, and centered transport flanked by Like/EQ and Volume/%.
+fn liquid_card_body(app: &mut App, ui: &mut Ui, cr: Rect, now: f64) {
     let ctx = ui.ctx().clone();
-    let (l, rt, top) = (cr.left() + 18.0, cr.right() - 18.0, cr.top());
+    let (l, rt, top) = (cr.left() + 16.0, cr.right() - 16.0, cr.top());
     let track = app.current().cloned();
     let enabled = track.is_some();
-    let button = |ui: &mut Ui, c: Pos2, glyph: char, size: f32, name: &str, active: bool| -> bool {
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(c, Vec2::splat(size + 16.0))));
-        widgets::icon_button(&mut child, glyph, size, name, active).clicked()
+    let accent = track_tint(app).unwrap_or_else(|| app.accent_color());
+
+    // Top-right 5 glass circular buttons (`26×26 px`, `step = 29.0`): Pin, Lock, Full window, Settings/Menu, Close (X).
+    let btn_y = top + 25.0;
+    let btn_d = 26.0;
+    let step = 29.0;
+    let close_c = pos2(rt - 13.0, btn_y);
+    let menu_c = pos2(close_c.x - step, btn_y);
+    let full_c = pos2(menu_c.x - step, btn_y);
+    let lock_c = pos2(full_c.x - step, btn_y);
+    let pin_c = pos2(lock_c.x - step, btn_y);
+
+    let pinned = app.mini.pinned;
+    let pin_resp = glass_circle_btn(
+        ui,
+        pin_c,
+        btn_d,
+        pinned,
+        false,
+        accent,
+        ui.scope_id().with("lg-pin"),
+        if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") },
+    );
+    icon_at(ui, pin_c, if pinned { icon::PIN } else { icon::PIN_OFF }, 12.5, if pinned { Color32::WHITE } else { theme::text() });
+    if pin_resp.clicked() {
+        app.mini.set_pinned(&ctx, !pinned);
+    }
+
+    let locked = app.mini.card_locked;
+    let lock_tip = if crate::i18n::current().starts_with("vi") {
+        if locked { "Bỏ khóa thẻ (rời chuột tự thu gọn)" } else { "Khóa thẻ (không tự thu gọn khi rời chuột)" }
+    } else if locked {
+        "Unlock card (collapse when mouse leaves)"
+    } else {
+        "Lock card open (keep expanded)"
     };
-
-    // In lyrics mode the card can be just the lyrics: its top bar and player controls
-    // slide away until the pointer comes back, and a moment after it leaves.
-    let lyrics_mode = app.mini.lyrics && enabled;
-    let wants_autohide = lyrics_mode && app.mini.lyrics_autohide && !ctx.input(|i| i.has_touch_screen());
-    // Only while a line is there to keep the card's company: messages and the lead-in
-    // before the first line keep the bars. A song change keeps the old answer for its
-    // first frame, so the chrome doesn't flash back in.
-    let autohide = wants_autohide && app.mini.lyric_h > 0.0;
-    let hovered = ctx.pointer_hover_pos().is_some_and(|p| cr.contains(p));
-    if hovered {
-        app.mini.chrome_at = now;
-    }
-    let lingering = now - app.mini.chrome_at < 0.35;
-    // The menu stays with the ⋮ it opened from, pointer or not.
-    let menu_open = menu_open(app, &ctx);
-    let target = !autohide || hovered || lingering || app.toast.is_some() || menu_open;
-    // One value drives both bars and the lyric area, so they leave and the line recentres
-    // as a single motion. Not auto-hiding, it's held fully out.
-    let chrome = theme::anim_bool(&ctx, "mini-chrome", target, if wants_autohide { 0.32 } else { 0.0 }).clamp(0.0, 1.0);
-    // With the chrome out of the way, the lyrics open from the active line to the whole
-    // card; hovering closes them again as the bars come back.
-    let open = if wants_autohide { 1.0 - chrome } else { 0.0 };
-    if autohide && !hovered && lingering {
-        ctx.request_repaint_after(Duration::from_secs_f64(0.35 - (now - app.mini.chrome_at)));
+    let lock_resp = glass_circle_btn(
+        ui,
+        lock_c,
+        btn_d,
+        locked,
+        false,
+        accent,
+        ui.scope_id().with("lg-lock"),
+        lock_tip,
+    )
+    .on_hover_text(lock_tip);
+    super::vector::lucide(ui, if locked { LOCK_PATH } else { LOCK_OPEN_PATH }, lock_c, 12.5, if locked { Color32::WHITE } else { theme::text() });
+    if lock_resp.clicked() {
+        app.mini.card_locked = !locked;
     }
 
-    if chrome > 0.001 {
-        let mut header_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
-        header_ui.set_clip_rect(cr.intersect(ui.clip_rect()));
-        header_ui.multiply_opacity(chrome);
-        // Faded out, its buttons mustn't take clicks meant for the lyrics.
-        if chrome < 0.5 {
-            header_ui.visuals_mut().disabled_alpha = 1.0;
-            header_ui.disable();
-        }
-        let ui = &mut header_ui;
-        // Where it's playing from (its name opens it in the full window); keep on top, the full
-        // window and back to the pill beside it.
-        let head = top + 30.0 - (1.0 - chrome) * HEADER_H;
-        if button(ui, pos2(rt - 8.0, head), if app.mini.up { icon::CHEVRON_DOWN } else { icon::CHEVRON_UP }, 16.0, crate::tr!("player-less"), false) {
-            app.mini.set_card(&ctx, false);
-        }
-        if button(ui, pos2(rt - 42.0, head), icon::MAXIMIZE_2, 14.0, &crate::tr!("player-with-shortcut", action = crate::tr!("player-full-window"), key = "Ctrl+M"), false) {
-            app.actions.push(Action::Mini(false));
-        }
-        let pinned = app.mini.pinned;
-        if button(ui, pos2(rt - 76.0, head), if pinned { icon::PIN } else { icon::PIN_OFF }, 14.0, if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") }, pinned) {
-            app.mini.set_pinned(&ctx, !pinned);
-        }
-        let lyrics = app.mini.lyrics;
-        let mic = pos2(rt - 110.0, head);
-        if button(ui, mic, icon::MIC_VOCAL, 14.0, crate::tr!("settings-lyrics"), lyrics) && enabled {
-            app.mini.lyrics = !lyrics;
-        }
-        match &track {
-            Some(t) => card_menu(app, ui, pos2(rt - 144.0, head), t, hovered || menu_open),
-            None => app.mini.menu_button = None,
-        }
-        let head_w = rt - 168.0 - l;
-        // A toast ("Only the host can shuffle the jam", "Sign in to like songs") takes the header's place while
-        // it lasts, kept through its fade-out.
-        let toast_id = egui::Id::unique("card-toast");
-        if let Some((msg, _)) = &app.toast {
-            ctx.data_mut(|d| d.insert_temp(toast_id, msg.clone()));
-        }
-        // Still opening: whatever the toast is now, without fading out an old one.
-        if !ui.is_enabled() {
-            ctx.animate_bool_with_time(egui::Id::unique(toast_id), app.toast.is_some(), 0.0);
-        }
-        let tt = theme::anim_bool(&ctx, toast_id, app.toast.is_some(), 0.2).clamp(0.0, 1.0);
-        if let Some(msg) = ctx.data(|d| d.get_temp::<String>(toast_id)).filter(|_| tt > 0.0) {
-            let g = ui.painter().layout(msg, theme::semibold(13.0), theme::text().gamma_multiply(tt), head_w);
-            ui.painter().galley(pos2(l, head - g.size().y / 2.0 + 4.0 * (1.0 - tt)), g, theme::text());
-        }
-        // Faded under the toast, and not clickable once it has mostly taken over.
-        let live = tt < 0.5;
-        {
-            let mut from_ui = ui.new_child(egui::UiBuilder::new().max_rect(cr));
-            from_ui.multiply_opacity(1.0 - tt);
-            let ui = &mut from_ui;
-            match app.playing_from() {
-                Some((label, name, target)) => {
-                    text_at(ui, pos2(l, head - 16.0), label, theme::regular(11.0), theme::text_faint(), head_w);
-                    let (nr, elided) = widgets::text_at_elided(ui, pos2(l, head - 1.0), &name, theme::semibold(13.0), theme::text(), head_w);
-                    let sense = if live { Sense::click() } else { Sense::hover() };
-                    let resp = named(ui.interact(nr, ui.scope_id().with("card-from"), sense), &name);
-                    let resp = if live { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-                    let resp = if elided { resp.on_hover_text(&name) } else { resp };
-                    if resp.hovered() && live {
-                        ui.painter().hline(nr.x_range(), nr.bottom(), egui::Stroke::new(1.0, theme::text()));
-                    }
-                    if resp.clicked() {
-                        // Liked Music is Library › Songs, where it was played from.
-                        let liked = matches!(&target, crate::model::Target::Playlist(id) if id == super::lists::LIKED_MUSIC);
-                        app.actions.push(Action::Mini(false));
-                        app.actions.push(if liked { Action::Go(super::Page::Library(super::LibTab::Songs)) } else { Action::Open(target) });
-                    }
-                }
-                None => {
-                    text_at(ui, pos2(l, head - 8.0), crate::tr!("ui-now-playing"), theme::semibold(13.0), theme::text_dim(), head_w);
-                }
-            }
-        }
+    let full_name = crate::tr!("player-with-shortcut", action = crate::tr!("player-full-window"), key = "Ctrl+M");
+    let full_resp = glass_circle_btn(
+        ui,
+        full_c,
+        btn_d,
+        false,
+        false,
+        accent,
+        ui.scope_id().with("lg-full"),
+        &full_name,
+    )
+    .on_hover_text(&full_name);
+    icon_at(ui, full_c, icon::MAXIMIZE_2, 12.0, theme::text());
+    if full_resp.clicked() {
+        app.actions.push(Action::Mini(false));
     }
 
-    if lyrics_mode {
-        let bar = Rect::from_min_max(pos2(cr.left() + 7.0, cr.bottom() - 12.0 - 56.0), pos2(cr.right() - 7.0, cr.bottom() - 12.0));
-        // The lyrics take the room the chrome leaves. With it out, equal insets top and
-        // bottom put the line being sung at the card's own centre.
-        let area_top = egui::lerp(top + HEADER_H..=top + 12.0, 1.0 - chrome);
-        let area_bottom = egui::lerp(bar.top() - 8.0..=cr.bottom() - 12.0, 1.0 - chrome);
-        let area = Rect::from_min_max(pos2(l, area_top), pos2(cr.right() - 38.0, area_bottom));
-        card_lyrics(app, ui, area, open, now);
-        // The same capsule as the collapsed pill, sliding out the bottom of the card.
-        if chrome > 0.001 {
-            let bar = bar.translate(vec2(0.0, (1.0 - chrome) * (bar.height() + 16.0)));
-            ui.painter().rect_filled(bar, bar.height() / 2.0, theme::panel(0.4).gamma_multiply(chrome));
-            ui.painter().rect_stroke(bar, bar.height() / 2.0, egui::Stroke::new(1.0, theme::glass(0.16).gamma_multiply(chrome)), egui::StrokeKind::Inside);
-            let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
-            bar_ui.set_clip_rect(bar.intersect(ui.clip_rect()));
-            bar_ui.multiply_opacity(chrome);
-            // Faded out, its buttons mustn't take clicks meant for the lyrics.
-            if chrome < 0.5 {
-                bar_ui.visuals_mut().disabled_alpha = 1.0;
-                bar_ui.disable();
-            }
-            pill_row(app, &mut bar_ui, bar, 1.0, None, now, true, true);
-        }
-        // The right edge sets the volume: no slider in the card's lyrics.
-        let zone = Rect::from_min_max(pos2(cr.right() - 36.0, area_top), pos2(cr.right() - 6.0, area_bottom));
-        let zresp = ui.interact(zone, ui.scope_id().with("card-vol"), Sense::hover());
-        let scroll = if zresp.hovered() { super::autoscroll::wheel_y(ui) } else { 0.0 };
-        if scroll != 0.0 {
-            let vol = (app.audio.volume() + scroll * app.volume_per_px()).clamp(0.0, 1.0);
-            app.audio.set_volume(vol);
-            app.mini.volume_at = now + theme::secs(1.2);
-        }
-        let show = zresp.hovered() || now < app.mini.volume_at;
-        if show {
-            let vol = app.audio.volume();
-            let alpha = if zresp.hovered() { 1.0 } else { ((app.mini.volume_at - now) / theme::secs(1.2)).clamp(0.0, 1.0) as f32 };
-            // A small percentage at the top of the strip, then the level itself.
-            let pct = format!("{}%", (vol * 100.0).round() as u32);
-            let g = widgets::galley(ui, &pct, theme::regular(10.0), theme::text().gamma_multiply(alpha), zone.width());
-            let tag = Rect::from_center_size(pos2(zone.center().x, zone.top() + g.size().y / 2.0 + 3.0), g.size() + vec2(6.0, 3.0));
-            ui.painter().rect_filled(tag, 3.0, theme::shade(0.75).gamma_multiply(alpha));
-            ui.painter().galley(pos2(tag.center().x - g.size().x / 2.0, tag.center().y - g.size().y / 2.0), g, theme::text().gamma_multiply(alpha));
-            let track = Rect::from_min_max(pos2(zone.center().x - 1.5, tag.bottom() + 6.0), pos2(zone.center().x + 1.5, zone.bottom() - 8.0));
-            ui.painter().rect_filled(track, 1.5, theme::glass(0.25 * alpha));
-            let fill = Rect::from_min_max(pos2(track.left(), track.bottom() - track.height() * vol), track.max);
-            ui.painter().rect_filled(fill, 1.5, theme::with_alpha(app.accent_color(), alpha));
-            if !zresp.hovered() {
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            }
-        }
-        return;
-    }
-
-    // The cover, title, artists, album and rating controls.
-    let art = Rect::from_min_size(pos2(l, top + 60.0), Vec2::splat(68.0));
     match &track {
-        Some(t) => paint_cover(ui, art, &t.thumbs, theme::thumb_radius() + 4.0, 1.0),
+        Some(t) => card_menu(app, ui, menu_c, t, true),
         None => {
-            ui.painter().rect_filled(art, theme::thumb_radius() + 4.0, theme::glass_panel(0.08));
-            icon_at(ui, art.center(), icon::MUSIC, 26.0, theme::text_faint());
+            app.mini.menu_button = None;
+            let opt_resp = glass_circle_btn(
+                ui,
+                menu_c,
+                btn_d,
+                false,
+                false,
+                accent,
+                ui.scope_id().with("lg-settings"),
+                crate::tr!("settings-title"),
+            );
+            icon_at(ui, menu_c, icon::SETTINGS, 12.5, theme::text());
+            if opt_resp.clicked() {
+                app.actions.push(Action::Mini(false));
+                app.actions.push(Action::Go(super::Page::Settings));
+            }
+        }
+    }
+
+    let close_red = Color32::from_rgb(248, 113, 113);
+    let close_resp = glass_circle_btn(
+        ui,
+        close_c,
+        btn_d,
+        false,
+        false,
+        close_red,
+        ui.scope_id().with("lg-close"),
+        crate::tr!("ui-close"),
+    )
+    .on_hover_text(crate::tr!("ui-close"));
+    if close_resp.hovered() {
+        ui.painter().circle_filled(close_c, btn_d * 0.5, theme::with_alpha(close_red, 0.28));
+    }
+    icon_at(ui, close_c, icon::X, 12.5, if close_resp.hovered() { Color32::WHITE } else { theme::text() });
+    if close_resp.clicked() {
+        close_window(app, &ctx);
+    }
+
+    // Cover art (`60×60`, `r = 14`), clickable to open Now Playing, wheel for volume.
+    let art = Rect::from_min_size(pos2(l, top + 14.0), Vec2::splat(60.0));
+    match &track {
+        Some(t) => paint_cover(ui, art, &t.thumbs, 14.0, 1.0),
+        None => {
+            ui.painter().rect_filled(art, 14.0, theme::glass_panel(0.10));
+            icon_at(ui, art.center(), icon::MUSIC, 24.0, theme::text_faint());
         }
     }
     app.volume_wheel.cover(ui, art, false);
-    // The cover is the card's play/pause: a click there, and again to carry on.
-    let art_hit = ui.interact(art, ui.scope_id().with("card-art"), Sense::click());
-    let art_hit = named(art_hit, if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
-    let art_hit = if enabled { art_hit.on_hover_cursor(egui::CursorIcon::PointingHand) } else { art_hit };
-    if art_hit.clicked() && enabled {
-        app.toggle();
-    }
-    let x0 = art.right() + 14.0;
-    let show_dislike = app.rating_settings.player_button;
-    let text_w = (rt - if show_dislike { 68.0 } else { 34.0 } - x0).max(20.0);
+    let art_border = if enabled {
+        let open_tip = if crate::i18n::current().starts_with("vi") {
+            "Mở màn hình Đang phát"
+        } else {
+            "Open Now Playing"
+        };
+        let art_hit = named(ui.interact(art, ui.scope_id().with("lg-art"), Sense::click()), open_tip)
+            .on_hover_text(open_tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hovered = art_hit.hovered();
+        if art_hit.clicked() {
+            app.actions.push(Action::Mini(false));
+            app.actions.push(Action::OpenNowPlaying(true));
+        }
+        hovered
+    } else {
+        false
+    };
+    ui.painter().rect_stroke(
+        art,
+        14.0,
+        egui::Stroke::new(if art_border { 1.5 } else { 1.0 }, if art_border { accent.gamma_multiply(0.85) } else { rgba_f32(1.0, 1.0, 1.0, 0.28) }),
+        egui::StrokeKind::Inside,
+    );
+
+    // Song Title + Artist + Album (no "YouRust" badge or "Bài hát" prefix).
+    let info_x = art.right() + 13.0;
+    let info_w = (pin_c.x - btn_d * 0.5 - 10.0 - info_x).max(40.0);
+    let full_w = (rt - info_x).max(40.0);
     match &track {
         Some(t) => {
-            let tr = widgets::title_at(ui, pos2(x0, art.top() + 6.0), &t.title, t.explicit, theme::semibold(15.0), theme::text(), text_w);
-            named(ui.interact(tr, ui.scope_id().with("card-title"), Sense::hover()), &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
-            text_at(ui, pos2(x0, art.top() + 27.0), &t.artist_line(), theme::regular(12.5), theme::text_dim(), text_w);
-            if let Some(album) = &t.album {
-                text_at(ui, pos2(x0, art.top() + 45.0), &album.name, theme::regular(12.0), theme::text_faint(), text_w);
+            let artist_str = t.artist_line();
+            let album_str = t.album.as_ref().map(|a| a.name.trim()).filter(|s| !s.is_empty());
+            let title_y = match (!artist_str.is_empty(), album_str.is_some()) {
+                (true, true) => top + 16.0,
+                (true, false) | (false, true) => top + 22.0,
+                (false, false) => top + 34.0,
+            };
+            let tr = widgets::title_at(ui, pos2(info_x, title_y), &t.title, t.explicit, theme::semibold(15.0), theme::text(), info_w);
+            named(ui.interact(tr, ui.scope_id().with("lg-title"), Sense::hover()), &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
+            if !artist_str.is_empty() {
+                let artist_y = if album_str.is_some() { top + 36.0 } else { top + 44.0 };
+                text_at(ui, pos2(info_x, artist_y), &artist_str, theme::regular(12.5), theme::text_dim(), info_w);
+            }
+            if let Some(alb) = album_str {
+                let (album_y, album_w) = if !artist_str.is_empty() {
+                    (top + 54.0, full_w)
+                } else {
+                    (top + 44.0, info_w)
+                };
+                text_at(ui, pos2(info_x, album_y), alb, theme::regular(11.5), theme::text_faint(), album_w);
             }
         }
         None => {
-            text_at(ui, pos2(x0, art.center().y - 9.0), crate::tr!("player-nothing-playing"), theme::semibold(15.0), theme::text_dim(), text_w);
+            text_at(ui, pos2(info_x, top + 34.0), crate::tr!("player-nothing-playing"), theme::semibold(15.0), theme::text_dim(), info_w);
         }
     }
+
+    // Sunken Liquid Glass lyrics stage (`y = 82..196`, `h = 114`, `r = 15`).
+    let panel = Rect::from_min_max(pos2(l, top + 82.0), pos2(rt, top + 196.0));
+    paint_liquid_glass_panel(ui, panel, 15.0, accent);
+
+    let lyrics_area = panel.shrink2(vec2(14.0, 8.0));
+    let lyrics_shown = enabled && card_lyrics(app, ui, lyrics_area, 1.0, now);
+    if !lyrics_shown {
+        let label = match &track {
+            Some(t) => format!("\u{266A}  {}", widgets::song_name(&t.title, t.explicit)),
+            None => crate::tr!("player-nothing-playing").to_owned(),
+        };
+        let g = widgets::galley(ui, &label, theme::semibold(13.5), theme::text(), lyrics_area.width());
+        ui.painter().galley(lyrics_area.center() - g.size() / 2.0, g, theme::text());
+    }
+
+    // Straight crisp seek bar (`y = 205..225`).
+    liquid_seek(app, ui, Rect::from_min_max(pos2(l, top + 205.0), pos2(rt, top + 225.0)), track.as_ref(), accent);
+
+    // Balanced bottom controls row (`ctrl_y = top + 252.0`):
+    // Left: Like/Heart glass button + 4-bar live EQ
+    // Center: Prev · Prominent Play/Pause · Next
+    // Right: Mute glass button + Volume slider + % readout
+    let ctrl_y = top + 252.0;
+    let playing = app.playing();
+
     if let Some(t) = &track {
-        // What's heard, like Now playing's menu: a song version standing in for the music video.
-        let t = &app.playing_track().cloned().unwrap_or_else(|| t.clone());
+        let heard = app.playing_track().cloned().unwrap_or_else(|| t.clone());
         let liked = app.heard_liked();
-        let lpos = pos2(rt - if show_dislike { 44.0 } else { 8.0 }, art.center().y);
-        let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), ui.scope_id().with(("card-like", &t.id, app.generation)), Sense::click());
+        let like_c = pos2(l + 14.0, ctrl_y);
         let name = if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") };
-        let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let lresp = glass_circle_btn(ui, like_c, 28.0, liked, false, theme::RED, ui.scope_id().with(("lg-like", &heard.id, app.generation)), name);
         let gesture = super::ratings::like_gesture(ui, &lresp, (), liked, None);
-        let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
-        let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
-        ui.painter().circle_filled(lpos, 16.0, theme::glass(0.1 * lh));
-        let size = RATING_ICON_SIZE * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
-        let outline = theme::lerp_color(theme::lerp_color(theme::text_dim(), theme::text(), lh), theme::RED, pop);
-        super::ratings::unlike_heart(ui, lpos, size, pop, outline, theme::RED, gesture.progress);
+        let pop = theme::anim_bool(&ctx, ("lg-liked", &heard.id), liked, 0.3);
+        let outline = theme::lerp_color(theme::text(), theme::RED, pop);
+        super::ratings::unlike_heart(ui, like_c, 13.5 * (1.0 + 0.2 * (pop * std::f32::consts::PI).sin()), pop, outline, theme::RED, gesture.progress);
         if gesture.hint {
             super::ratings::unlike_hint(ui, &lresp);
         }
         if gesture.activate && let Some(action) = app.heard_like_action(!liked) {
             app.actions.push(action);
         }
-        if show_dislike {
-            let rect = Rect::from_center_size(pos2(rt - 8.0, art.center().y), Vec2::splat(34.0));
-            super::ratings::player_button(app, ui, rect, t, RATING_ICON_SIZE, true);
-        }
+        let eq_rect = Rect::from_center_size(pos2(l + 44.0, ctrl_y), vec2(15.0, 14.0));
+        draw_live_eq(ui, eq_rect, now, playing, accent);
+    } else {
+        let eq_rect = Rect::from_center_size(pos2(l + 12.0, ctrl_y), vec2(15.0, 14.0));
+        draw_live_eq(ui, eq_rect, now, false, accent);
     }
 
-    card_seek(app, ui, Rect::from_min_max(pos2(l, top + 146.0), pos2(rt, top + 146.0)), track.as_ref());
-
-    // Shuffle, previous, play, next, repeat.
-    let cy = top + 192.0;
+    // Center transport cluster.
     let cx = cr.center().x;
-    let spos = pos2(cx - 104.0, cy);
-    if button(ui, spos, icon::SHUFFLE, 16.0, crate::tr!("ui-shuffle"), app.queue.shuffled()) {
-        app.toggle_shuffle();
-    }
-    if app.queue.shuffled() {
-        ui.painter().circle_filled(spos + vec2(0.0, 15.0), 2.0, app.accent_color());
-    }
-    if button(ui, pos2(cx - 54.0, cy), icon::SKIP_BACK, 20.0, crate::tr!("ui-previous"), false) && enabled {
+    let prev_c = pos2(cx - 38.0, ctrl_y);
+    let play_c = pos2(cx, ctrl_y);
+    let next_c = pos2(cx + 38.0, ctrl_y);
+
+    if glass_circle_btn(ui, prev_c, 30.0, false, false, accent, ui.scope_id().with("lg-prev"), crate::tr!("ui-previous")).clicked() && enabled {
         app.prev();
     }
-    if button(ui, pos2(cx + 54.0, cy), icon::SKIP_FORWARD, 20.0, crate::tr!("ui-next"), false) && enabled {
-        app.next();
-    }
-    use super::Repeat;
-    let (rep_icon, rep_on) = match app.queue.repeat {
-        Repeat::Off => (icon::REPEAT, false),
-        Repeat::All => (icon::REPEAT, true),
-        Repeat::One => (icon::REPEAT_1, true),
-    };
-    let rpos = pos2(cx + 104.0, cy);
-    if button(ui, rpos, rep_icon, 16.0, crate::tr!("ui-repeat"), rep_on) {
-        app.queue.repeat = app.queue.repeat.next();
-    }
-    if rep_on {
-        ui.painter().circle_filled(rpos + vec2(0.0, 15.0), 2.0, app.accent_color());
-    }
-    let playing = app.playing();
-    let pr = Rect::from_center_size(pos2(cx, cy), Vec2::splat(44.0));
-    let presp = named(ui.interact(pr, ui.scope_id().with("card-play"), Sense::click()), if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") }).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let ph = theme::anim_bool(&ctx, presp.id.with("h"), presp.hovered(), 0.15);
-    let scale = if presp.is_pointer_button_down_on() { 0.92 } else { 1.0 + 0.05 * ph };
-    ui.painter().circle_filled(pr.center(), 22.0 * scale, if theme::light() { theme::text() } else { Color32::WHITE });
-    play_glyph(app, ui, pr.center(), 1.15, theme::on_text(), now);
-    widgets::focus_ring(ui, &presp, pr, 22.0);
-    if presp.clicked() && enabled {
+    icon_at(ui, prev_c, icon::SKIP_BACK, 15.0, theme::text());
+
+    let play_resp = glass_circle_btn(
+        ui,
+        play_c,
+        36.0,
+        false,
+        true,
+        accent,
+        ui.scope_id().with("lg-play"),
+        if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") },
+    );
+    play_glyph(app, ui, play_c, 1.0, theme::text(), now);
+    if play_resp.clicked() && enabled {
         app.toggle();
     }
 
-    // Volume: the speaker mutes, the slider sets it.
-    let vy = top + 232.0;
-    let vol = app.audio.volume();
+    if glass_circle_btn(ui, next_c, 30.0, false, false, accent, ui.scope_id().with("lg-next"), crate::tr!("ui-next")).clicked() && enabled {
+        app.next();
+    }
+    icon_at(ui, next_c, icon::SKIP_FORWARD, 15.0, theme::text());
+
+    // Right side: Mute glass button + Volume slider + %.
+    let vol = app.audio.volume().clamp(0.0, 1.0);
     let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
-    if button(ui, pos2(l + 6.0, vy), vglyph, 16.0, if vol == 0.0 { crate::tr!("ui-unmute") } else { crate::tr!("ui-mute") }, false) {
+    let mute_c = pos2(rt - 110.0, ctrl_y);
+    let mute_resp = glass_circle_btn(
+        ui,
+        mute_c,
+        28.0,
+        vol == 0.0,
+        false,
+        Color32::from_rgb(248, 113, 113),
+        ui.scope_id().with("lg-mute"),
+        if vol == 0.0 { crate::tr!("ui-unmute") } else { crate::tr!("ui-mute") },
+    );
+    icon_at(ui, mute_c, vglyph, 14.0, theme::text());
+    if mute_resp.clicked() {
         toggle_mute(app, ui);
     }
-    super::shell::volume_slider(app, ui, Rect::from_min_max(pos2(l + 30.0, vy - 10.0), pos2(rt, vy + 10.0)), "card-vol");
+
+    liquid_volume(app, ui, Rect::from_min_max(pos2(rt - 92.0, ctrl_y - 10.0), pos2(rt - 32.0, ctrl_y + 10.0)), accent);
+    let pct_lbl = format!("{}%", (vol * 100.0).round() as u32);
+    widgets::time_at(ui, pos2(rt, ctrl_y), egui::Align2::RIGHT_CENTER, &pct_lbl, theme::regular(10.0), theme::text_dim());
+}
+
+fn liquid_seek(app: &mut App, ui: &mut Ui, row: Rect, track: Option<&crate::model::Track>, accent: Color32) {
+    let total = song_length(app, track);
+    let pos = app.seek_drag.unwrap_or(app.audio.status.position_smooth().as_secs_f32()).min(total.max(0.0));
+    let font = theme::regular(11.0);
+    widgets::time_at(ui, pos2(row.left(), row.center().y), egui::Align2::LEFT_CENTER, &fmt_time(pos as u32), font.clone(), theme::text_dim());
+    let right_g = widgets::time_galley(ui, &super::fmt_end(pos, total, app.time_left), font.clone(), theme::text_dim());
+    let right_pos = pos2(row.right() - right_g.size().x, row.center().y - right_g.size().y / 2.0);
+    let right_rect = Rect::from_min_size(right_pos, right_g.size());
+    if total > 0.0 {
+        let max_w = widgets::time_galley(ui, &super::fmt_end(0.0, total, true), font, theme::text_dim()).size().x;
+        let hit = Rect::from_min_max(pos2(row.right() - max_w, row.top()), pos2(row.right(), row.bottom()));
+        widgets::time_toggle(ui, hit, right_rect.min, right_g, [theme::text_dim(), theme::text()], &mut app.time_left);
+    } else {
+        ui.painter().galley(right_rect.min, right_g, theme::text_dim());
+    }
+
+    let line = Rect::from_min_max(pos2(row.left() + 38.0, row.top()), pos2(row.right() - 40.0, row.bottom()));
+    let resp = ui.interact(line, ui.scope_id().with("lg-seek"), Sense::click_and_drag());
+    let resp = if total > 0.0 { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    resp.widget_info(|| egui::WidgetInfo::slider(total > 0.0, pos as f64, crate::tr!("ui-seek")));
+    app.seek_wheel.hover(&resp);
+    let h = theme::anim_bool(ui.ctx(), "lg-seek-h", total > 0.0 && (resp.hovered() || resp.dragged()), 0.14);
+    let thick = 3.5 + 1.2 * h;
+    let bar = Rect::from_center_size(line.center(), vec2(line.width(), thick));
+    ui.painter().rect_filled(bar, thick * 0.5, theme::glass(0.24));
+    let frac = if total > 0.0 { (pos / total).clamp(0.0, 1.0) } else { 0.0 };
+    let split_x = bar.left() + bar.width() * frac;
+    let cy = bar.center().y;
+    if split_x > bar.left() + 0.5 {
+        let fill = Rect::from_min_size(bar.min, vec2(split_x - bar.left(), thick));
+        ui.painter().rect_filled(fill, thick * 0.5, accent);
+    }
+
+    super::ab_loop::paint_loop(app, ui, bar, total, pos, thick * 0.5, theme::text());
+    super::ab_loop::loop_menu(app, ui, &resp, bar, total, pos);
+    let knob_r = 5.0 + 1.2 * h;
+    ui.painter().circle_filled(pos2(split_x, cy), knob_r + 2.0, theme::with_alpha(accent, 0.28));
+    ui.painter().circle_filled(pos2(split_x, cy), knob_r, Color32::WHITE);
+
+    let at = |p: Pos2| ((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0) * total;
+    if total > 0.0
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            app.seek_drag = Some(at(p));
+        }
+        if resp.drag_stopped_by(egui::PointerButton::Primary) || resp.clicked() {
+            app.seek_drag = None;
+            app.actions.push(Action::Seek(at(p)));
+        }
+    }
+}
+
+fn liquid_volume(app: &mut App, ui: &mut Ui, area: Rect, accent: Color32) {
+    let resp = ui
+        .interact(area, ui.scope_id().with("lg-vol"), Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), "lg-vol-h", resp.hovered() || resp.dragged(), 0.14);
+    let thick = 4.0 + 1.2 * h;
+    let bar = Rect::from_center_size(area.center(), vec2(area.width(), thick));
+    let mut vol = app.audio.volume().clamp(0.0, 1.0);
+    if let Some(p) = resp.interact_pointer_pos()
+        && (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked())
+    {
+        vol = ((p.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        app.audio.set_volume(vol);
+    }
+    let scroll = if resp.hovered() { super::autoscroll::wheel_y(ui) } else { 0.0 };
+    if scroll != 0.0 {
+        vol = (vol + scroll * app.volume_per_px()).clamp(0.0, 1.0);
+        app.audio.set_volume(vol);
+    }
+    ui.painter().rect_filled(bar, thick / 2.0, theme::glass(0.24));
+    let fill = Rect::from_min_size(bar.min, vec2(bar.width() * vol, thick));
+    ui.painter().rect_filled(fill, thick / 2.0, accent);
+    ui.painter().circle_filled(pos2(fill.right(), bar.center().y), 5.5 + 1.2 * h, Color32::WHITE);
+    resp.widget_info(|| egui::WidgetInfo::slider(true, vol as f64 * 100.0, crate::tr!("ui-volume")));
 }
 
 /// The card's menu, narrow enough to sit inside the card with room on both sides.
@@ -2368,21 +2927,26 @@ fn menu_open(app: &App, ctx: &egui::Context) -> bool {
 /// like the lyrics' bars, or while it has the keyboard's focus. Its menu is what's heard,
 /// kept short for the small window: the first actions as icons, then the album and
 /// artist, which open in the full window. Add to playlist lists the playlists in it.
-fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown: bool) {
+fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, _shown: bool) {
     let ctx = ui.ctx().clone();
-    let focused = app.mini.menu_button.is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
-    let k = theme::anim_bool(&ctx, "card-menu-shown", shown || focused, 0.15);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(c, Vec2::splat(30.0))));
-    child.multiply_opacity(k);
-    let resp = widgets::icon_button(&mut child, icon::ELLIPSIS_VERTICAL, 14.0, crate::tr!("ui-options"), false);
+    let cyan = track_tint(app).unwrap_or_else(|| app.accent_color());
+    let resp = glass_circle_btn(
+        ui,
+        c,
+        26.0,
+        menu_open(app, &ctx),
+        false,
+        cyan,
+        ui.scope_id().with("lg-menu"),
+        crate::tr!("ui-options"),
+    );
+    icon_at(ui, c, icon::SETTINGS, 12.5, theme::text());
     app.mini.menu_button = Some(resp.id);
     if !menu_open(app, &ctx) {
         app.mini.picking = None;
     }
-    // What's heard, as the card's like button has it: a song version standing in for the video.
     let t = app.playing_track().cloned().unwrap_or_else(|| t.clone());
     let mut pick = None;
-    // Centered under the ⋮, the one place the whole menu fits inside the card.
     widgets::menu_popup(&resp).align(egui::RectAlign::BOTTOM).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         widgets::menu_body(ui, MENU_W);
         if let Some((song, query)) = app.mini.picking.take() {
@@ -2391,19 +2955,22 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
         }
         let asked = app.actions.len();
         super::nowplaying::heard_action_icons(app, ui, &t);
-        // The full window's dialog doesn't show here: the menu lists the playlists instead.
-        // Signed out, the action stays to say why it can't.
         if app.logged_in
             && let Some(i) = app.actions[asked..].iter().position(|a| matches!(a, Action::AddToPlaylist(_)))
         {
             app.actions.remove(asked + i);
             pick = Some(t.clone());
         }
+        widgets::menu_divider(ui);
+        if widgets::menu_action(ui, Some(icon::MIC_VOCAL), crate::tr!("settings-lyrics")) {
+            app.mini.lyrics = !app.mini.lyrics;
+        }
+        if widgets::menu_action(ui, Some(icon::SETTINGS), crate::tr!("settings-title")) {
+            app.actions.push(Action::Mini(false));
+            app.actions.push(Action::Go(super::Page::Settings));
+        }
         let album = t.album.as_ref().and_then(|a| a.id.clone());
         let artist = t.first_artist_id().map(str::to_owned);
-        if album.is_some() || artist.is_some() {
-            widgets::menu_divider(ui);
-        }
         if let Some(id) = album
             && widgets::menu_action(ui, Some(icon::DISC_3), crate::tr!("player-go-to-album"))
         {
@@ -2417,7 +2984,6 @@ fn card_menu(app: &mut App, ui: &mut Ui, c: Pos2, t: &crate::model::Track, shown
             app.actions.push(Action::Open(crate::model::Target::Artist(id)));
         }
     });
-    // Its icons close the menu as they're clicked: open again, as the list.
     if let Some(song) = pick {
         app.mini.picking = Some((song, String::new()));
         egui::Popup::open_id(&ctx, resp.id.with("popup"));
@@ -2815,7 +3381,7 @@ mod tests {
             assert_eq!(right.2, open.2);
             assert!(right.0 > open.0);
         }
-        assert_eq!(open, (0, 0, (PILL_WINDOW.x * ppp).ceil() as i32, (PILL_WINDOW.y * ppp).ceil() as i32, 87));
+        assert_eq!(open, (0, 0, (PILL_WINDOW.x * ppp).ceil() as i32, (PILL_WINDOW.y * ppp).ceil() as i32, 60));
         // The card fills its window; the pill sits at either end of it.
         let tall = Rect::from_min_size(Pos2::ZERO, CARD_WINDOW);
         let c = region(card_rect(tall), CARD_RADIUS, ppp);
@@ -2919,11 +3485,13 @@ mod tests {
         // Two-finger scrolling over it changes the volume unless swiping is turned on.
         assert!(!m.swipe_to_corner);
         assert!(Mini::load(|k| (k == "mini_swipe_to_corner").then(|| "1".to_owned())).swipe_to_corner);
-        assert_eq!((m.cover_blur, m.cover_opacity), (3.0, 69.0));
-        // The pill is solid unless made see-through, and never so far that it's gone.
-        assert_eq!(m.pill_opacity, 100.0);
+        assert_eq!((m.cover_blur, m.cover_opacity), (6.0, 55.0));
+        assert!(!m.card_locked);
+        assert!(Mini::load(|k| (k == "mini_card_locked").then(|| "1".to_owned())).card_locked);
+        // The pill defaults to translucent Liquid Glass unless adjusted, and stays >= 10%.
+        assert_eq!(m.pill_opacity, 82.0);
         assert_eq!(Mini::load(|k| (k == "mini_pill_opacity").then(|| "2".to_owned())).pill_opacity, 10.0);
-        assert_eq!(Mini::load(|k| (k == "mini_pill_opacity").then(|| "NaN".to_owned())).pill_opacity, 100.0);
+        assert_eq!(Mini::load(|k| (k == "mini_pill_opacity").then(|| "NaN".to_owned())).pill_opacity, 82.0);
         let m = Mini::load(|k| {
             (k == "mini_lyrics_autohide" || k == "mini_cover_bg" || k == "mini_pill_extended").then(|| "1".to_owned()).or_else(|| match k {
                 "mini_cover_blur" => Some("6".to_owned()),
@@ -2937,15 +3505,124 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_without_a_saved_style_uses_the_strip() {
+    fn a_profile_without_a_saved_style_uses_the_pill() {
         let dir = std::env::temp_dir().join(format!("ytm-rs-pill-default-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(!pill_saved(&dir));
-        save_pill(&dir, true).unwrap();
         assert!(pill_saved(&dir));
         save_pill(&dir, false).unwrap();
         assert!(!pill_saved(&dir));
+        save_pill(&dir, true).unwrap();
+        assert!(pill_saved(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn liquid_card_auto_collapse_respects_lock_busy_and_grace() {
+        assert!(!should_auto_collapse(true, false, false, true, 10.0, 10.0));
+        assert!(!should_auto_collapse(false, true, false, true, 10.0, 10.0));
+        assert!(!should_auto_collapse(false, false, true, true, 10.0, 10.0));
+        assert!(!should_auto_collapse(false, false, false, false, CARD_ENTER_GRACE - 0.1, 0.0));
+        assert!(should_auto_collapse(false, false, false, false, CARD_ENTER_GRACE, 0.0));
+        assert!(!should_auto_collapse(false, false, false, true, 5.0, CARD_LEAVE_DELAY - 0.02));
+        assert!(should_auto_collapse(false, false, false, true, 5.0, CARD_LEAVE_DELAY));
+    }
+
+    #[test]
+    fn liquid_pill_auto_expand_triggers_on_hover_delay_or_click() {
+        assert!(should_auto_expand(false, 0.0, true));
+        assert!(!should_auto_expand(true, PILL_HOVER_EXPAND_DELAY - 0.02, false));
+        assert!(should_auto_expand(true, PILL_HOVER_EXPAND_DELAY, false));
+        assert!(!should_auto_expand(false, 2.0, false));
+    }
+
+    #[test]
+    fn latin_filter_accepts_vietnamese_and_rejects_non_latin_scripts() {
+        assert!(!has_non_latin("Là em bối rối, sợ mình nóng vội ♪"));
+        assert!(!has_non_latin("Waiting for love (Acoustic)"));
+        assert!(has_non_latin("사랑해"));
+        assert!(has_non_latin("你好世界"));
+        assert!(has_non_latin("こんにちは"));
+    }
+
+    #[test]
+    fn latin_only_lyrics_transliterates_korean_chinese_and_hides_unromanized_japanese() {
+        use crate::lyrics::{Line, Lyrics, Part, Provider, Sync};
+        let part = |start, dur, text: &str| Part { start, dur, text: text.to_owned(), bg: false };
+        let lines = vec![
+            Line { start: 0, dur: 1500, text: "Là em bối rối".into(), parts: vec![part(0, 1500, "Là em bối rối")], ..Default::default() },
+            Line { start: 2000, dur: 1500, text: "사랑해".into(), ..Default::default() },
+            Line { start: 4000, dur: 1500, text: "你好世界".into(), ..Default::default() },
+            Line { start: 6000, dur: 1500, text: "こんにちは".into(), ..Default::default() },
+            Line { start: 8000, dur: 1500, text: "ありがとう".into(), ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Word, provider: Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
+        let roman = vec![None, None, None, Some(super::super::karaoke::Roman::Text("konnichiwa")), None];
+        let out = latin_only_lyrics(&lyrics, &roman);
+        assert_eq!(out.lines[0].text, "Là em bối rối");
+        assert!(!out.lines[0].instrumental);
+        assert!(!has_non_latin(&out.lines[1].text) && !out.lines[1].text.is_empty());
+        assert!(!out.lines[1].instrumental);
+        assert!(!has_non_latin(&out.lines[2].text) && !out.lines[2].text.is_empty());
+        assert!(!out.lines[2].instrumental);
+        assert_eq!(out.lines[3].text, "konnichiwa");
+        assert!(!out.lines[3].instrumental);
+        assert!(out.lines[4].instrumental && out.lines[4].text.is_empty());
+    }
+
+    #[test]
+    fn active_vocal_lyric_falls_back_to_title_during_intro_instrumental_and_outro() {
+        use crate::lyrics::{Line, Lyrics, Provider, Sync};
+        let lines = vec![
+            Line { start: 0, dur: 5000, text: String::new(), instrumental: true, ..Default::default() },
+            Line { start: 5000, dur: 3000, text: "First line".into(), ..Default::default() },
+            Line { start: 10000, dur: 4000, text: String::new(), instrumental: true, ..Default::default() },
+            Line { start: 14000, dur: 2500, text: "Second line".into(), ..Default::default() },
+        ];
+        let lyrics = Lyrics { lines, sync: Sync::Line, provider: Provider::LrclibSynced, language: None, songwriters: vec![], unison: None };
+        assert!(!has_active_vocal_lyric(&lyrics, 2000));
+        assert!(has_active_vocal_lyric(&lyrics, 6000));
+        assert!(has_active_vocal_lyric(&lyrics, 8500));
+        assert!(!has_active_vocal_lyric(&lyrics, 9500));
+        assert!(!has_active_vocal_lyric(&lyrics, 11000));
+        assert!(has_active_vocal_lyric(&lyrics, 15000));
+        assert!(!has_active_vocal_lyric(&lyrics, 18000));
+    }
+
+    #[test]
+    fn spring_converges_smoothly_to_target() {
+        let mut pos = 180.0;
+        let mut vel = 0.0;
+        let mut moving = true;
+        for _ in 0..120 {
+            moving = step_spring(&mut pos, &mut vel, 360.0, 380.0, 30.0, 1.0 / 120.0);
+            if !moving {
+                break;
+            }
+        }
+        assert!(!moving);
+        assert_eq!(pos, 360.0);
+        assert_eq!(vel, 0.0);
+    }
+
+    #[test]
+    fn dynamic_pill_width_adapts_between_min_and_max() {
+        assert_eq!(compute_pill_width(20.0, false), PILL_MIN_W);
+        let short_w = compute_pill_width(140.0, false);
+        let eq_w = compute_pill_width(140.0, true);
+        assert!(short_w > PILL_MIN_W && short_w < PILL_OPEN);
+        assert!(eq_w > short_w);
+        assert_eq!(compute_pill_width(500.0, false), PILL_OPEN);
+    }
+
+    #[test]
+    fn single_line_lyric_normalization_strips_newlines_and_extra_spaces() {
+        assert_eq!(
+            normalize_single_line_lyric("  Là em   bối rối\r\nsợ mình\n  nóng vội  "),
+            "Là em bối rối sợ mình nóng vội"
+        );
+        assert_eq!(normalize_single_line_lyric("\n\t  \r\n"), "");
+        assert_eq!(compute_pill_width(50.0, false), PILL_MIN_W);
+        assert!(compute_pill_width(240.0, false) > compute_pill_width(120.0, false));
     }
 }

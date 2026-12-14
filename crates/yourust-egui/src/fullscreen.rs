@@ -119,6 +119,15 @@ pub fn on_a_monitor(rect: egui::Rect) -> bool {
     }
 }
 
+/// Cursor position in physical pixels relative to the window's top-left corner, queried
+/// directly from the OS so pointer-leave works immediately even over transparent/shaped regions.
+pub fn cursor_pos_in_window() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    return imp::cursor_pos_in_window();
+    #[cfg(not(windows))]
+    None
+}
+
 #[cfg(windows)]
 mod imp {
     use std::sync::{Mutex, OnceLock};
@@ -168,25 +177,33 @@ mod imp {
     }
 
     pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use windows::Win32::Graphics::Dwm::{
             DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
             DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
         };
         use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+        static SHAPED: AtomicBool = AtomicBool::new(false);
         let Some(&h) = WINDOW.get() else { return false };
         let hwnd = HWND(h as *mut _);
-        let (policy, border, corners): (DWMNCRENDERINGPOLICY, u32, DWM_WINDOW_CORNER_PREFERENCE) = match shape {
-            Some(_) => (DWMNCRP_DISABLED, DWMWA_COLOR_NONE, DWMWCP_DONOTROUND),
-            None => (DWMNCRP_USEWINDOWSTYLE, DWMWA_COLOR_DEFAULT, DWMWCP_DEFAULT),
-        };
-        // SAFETY: the app's own window; once set, the system owns the region. The border color
-        // and corners are Windows 11's: older Windows says no, which is fine.
+        let is_shaped = shape.is_some();
+        let mode_changed = SHAPED.swap(is_shaped, Ordering::Relaxed) != is_shaped;
+        // SAFETY: the app's own window; once set, the system owns the region.
         unsafe {
             let region = shape.map(|(left, top, right, bottom, d)| CreateRoundRectRgn(left, top, right + 1, bottom + 1, d, d));
-            SetWindowRgn(hwnd, region, true);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy as *const _ as *const _, size_of_val(&policy) as u32);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, size_of_val(&border) as u32);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as *const _, size_of_val(&corners) as u32);
+            SetWindowRgn(hwnd, region, false);
+            if mode_changed || is_shaped {
+                let (policy, border, corners): (DWMNCRENDERINGPOLICY, u32, DWM_WINDOW_CORNER_PREFERENCE) = if is_shaped {
+                    (DWMNCRP_DISABLED, DWMWA_COLOR_NONE, DWMWCP_DONOTROUND)
+                } else {
+                    (DWMNCRP_USEWINDOWSTYLE, DWMWA_COLOR_DEFAULT, DWMWCP_DEFAULT)
+                };
+                if mode_changed {
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy as *const _ as *const _, size_of_val(&policy) as u32);
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, size_of_val(&border) as u32);
+                    let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners as *const _ as *const _, size_of_val(&corners) as u32);
+                }
+            }
         }
         true
     }
@@ -215,6 +232,21 @@ mod imp {
         unsafe {
             let _ = SetWindowPos(HWND(h as *mut _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
+    }
+
+    pub fn cursor_pos_in_window() -> Option<(i32, i32)> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        let &h = WINDOW.get()?;
+        let mut cursor = POINT::default();
+        let mut r = RECT::default();
+        // SAFETY: `WINDOW` holds the app's own window handle; `cursor` and `r` are local stack structs.
+        unsafe {
+            if GetCursorPos(&mut cursor).is_err() || GetWindowRect(HWND(h as *mut _), &mut r).is_err() {
+                return None;
+            }
+        }
+        Some((cursor.x - r.left, cursor.y - r.top))
     }
 
     static DRAG: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
