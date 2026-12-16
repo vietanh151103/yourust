@@ -22,6 +22,8 @@
 
 [![YouRust home screen with mood filters, song recommendations, and playlists](docs/screenshots/home.png)](docs/screenshots/home.png)
 
+*UI/UX and performance reference / Tham khảo UI/UX và tối ưu hiệu năng · [grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)*
+
 ---
 
 <a id="english"></a>
@@ -55,7 +57,7 @@
 
 ### Credits & Licenses
 
-- **UI/UX Layer (`crates/yourust-egui`):** Layouts, 30+ themes, karaoke lyrics renderer, shaders, icons, and localizations are adapted from **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** under `GPL-3.0-only` (see [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)).
+- **UI/UX and performance (`crates/yourust-egui`)**. Layouts, 30+ themes, karaoke lyrics renderer, shaders, icons, and localizations are adapted from **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** under `GPL-3.0-only` (see [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)). YouRust also uses the project as a reference for performance optimizations, including reducing memory usage.
 - **Liquid Glass Mini Player Inspiration:** Capsule proportions and spring morphing behavior in `mini.rs` were inspired by **[AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust)** (`GPL-3.0`).
 - **Fonts, Shaders & Media Tools:** Inter, DM Sans, Google Sans Flex, Figtree, Instrument Sans (`SIL OFL 1.1`), Lucide icons (`ISC`), Kawarp background shader port (`MIT`, Better Lyrics), `libmpv`, and `yt-dlp`.
 
@@ -124,7 +126,7 @@ cargo build --release --workspace --offline
 
 ### Ghi công & Nguồn giao diện UI/UX
 
-- **Giao diện người dùng (`crates/yourust-egui`):** Bố cục cửa sổ, 30+ theme, trình hiển thị karaoke lyrics, shader nền, biểu tượng và bản địa hóa được chuyển thể từ dự án mã nguồn mở **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (giấy phép `GPL-3.0-only`, xem [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)).
+- **UI/UX và hiệu năng (`crates/yourust-egui`)**. Bố cục cửa sổ, 30+ theme, trình hiển thị karaoke lyrics, shader nền, biểu tượng và bản địa hóa được chuyển thể từ dự án mã nguồn mở **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (giấy phép `GPL-3.0-only`, xem [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)). YouRust cũng tham khảo dự án này khi tối ưu hiệu năng, bao gồm giảm mức sử dụng RAM.
 - **Cảm hứng Mini Player Liquid Glass:** Kích thước con nhộng và chuyển động lò xo trong `mini.rs` tham khảo từ **[AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust)** (`GPL-3.0`).
 - Các crate backend (`yourust-source`, `yourust-player`, `yourust-lyrics`, `yourust-translit`, `yourust-platform`) do YouRust phát triển và nối vào UI qua [`crates/yourust-egui/src/backend.rs`](crates/yourust-egui/src/backend.rs).
 
