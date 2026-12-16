@@ -2,6 +2,11 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.2] - 2026-12-16
+
+### Fixed
+- **Volume Curve:** Fixed double cubic volume scaling in `mpv_volume` (`crates/yourust-egui/src/audio.rs`) so audio no longer drops to near-silence at or below 50% volume, while keeping perceptual vs linear loudness smooth when toggling logarithmic volume.
+
 ## [0.2.1] - 2026-12-14
 
 ### Fixed & Improved

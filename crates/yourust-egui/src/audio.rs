@@ -501,13 +501,20 @@ impl AudioHandle {
     }
 }
 
+/// Maps the UI volume slider (`0.0..=1.0`) to `libmpv`'s `0..=100` `volume` property.
+///
+/// `libmpv` already applies a perceptual cubic curve (`gain = (vol / 100)^3`) internally, so:
+/// - When `log_volume` is enabled (default), send `slider * 100` directly instead of cubing twice.
+/// - When `log_volume` is disabled (linear amplitude), send `slider.cbrt() * 100` so `libmpv`'s
+///   cubic curve cancels out to linear amplitude `slider` and toggling `log_volume` stays continuous.
 fn mpv_volume(status: &AudioStatus, slider: f32) -> u8 {
-    let linear = if status.log_volume.load(Ordering::Relaxed) {
-        slider.clamp(0.0, 1.0).powi(3)
+    let clamped = slider.clamp(0.0, 1.0);
+    let mpv_norm = if status.log_volume.load(Ordering::Relaxed) {
+        clamped
     } else {
-        slider.clamp(0.0, 1.0)
+        clamped.cbrt()
     };
-    (linear * 100.0).round().clamp(0.0, 100.0) as u8
+    (mpv_norm * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
 fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> {
@@ -909,5 +916,27 @@ mod dsp_tests {
         assert!(af.contains("stereotools=balance_out=-0.500"));
         assert!(af.contains("aecho=0.8:0.88:55:0.30"));
         assert!(af.contains("dynaudnorm=f=150:g=15"));
+    }
+
+    #[test]
+    fn mpv_volume_avoids_double_cubic_curve_and_preserves_loudness_on_toggle() {
+        let status = AudioStatus::default();
+        status.log_volume.store(true, Ordering::Relaxed);
+        assert_eq!(mpv_volume(&status, 0.0), 0);
+        assert_eq!(mpv_volume(&status, 0.25), 25);
+        assert_eq!(mpv_volume(&status, 0.50), 50);
+        assert_eq!(mpv_volume(&status, 1.0), 100);
+
+        status.log_volume.store(false, Ordering::Relaxed);
+        assert_eq!(mpv_volume(&status, 0.0), 0);
+        assert_eq!(mpv_volume(&status, 0.125), 50);
+        assert_eq!(mpv_volume(&status, 0.50), 79);
+        assert_eq!(mpv_volume(&status, 1.0), 100);
+
+        // Toggling log_volume transforms slider (`powi(3)` / `cbrt`) and keeps identical mpv loudness.
+        let linear_slider = 0.50_f32.powi(3);
+        assert_eq!(mpv_volume(&status, linear_slider), 50);
+        status.log_volume.store(true, Ordering::Relaxed);
+        assert_eq!(mpv_volume(&status, linear_slider.cbrt()), 50);
     }
 }
