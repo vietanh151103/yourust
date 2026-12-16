@@ -1,6 +1,24 @@
 # YouRust
 
-**English** ([read below](#english)) · **Tiếng Việt** ([đọc bên dưới](#tiếng-việt))
+**English** ([read below](#english)) · **Tiếng Việt** ([đọc bên dưới](#tiếng-việt)) · [Screenshots / Ảnh chụp](#screenshots)
+
+<a id="screenshots"></a>
+
+## YouRust on Windows / YouRust trên Windows
+
+[![Now Playing with synchronized karaoke lyrics, Pinyin, and Vietnamese translation](docs/screenshots/now-playing.png)](docs/screenshots/now-playing.png)
+
+*Now Playing with synced lyrics, Pinyin and Vietnamese translation / Màn hình Đang phát với lời đồng bộ, phiên âm Pinyin và bản dịch tiếng Việt.*
+
+### Liquid Glass Mini Player
+
+| Expanded controls / Bảng điều khiển | Compact lyrics / Lời bài hát thu gọn |
+| :---: | :---: |
+| [![Expanded Liquid Glass mini player with lyrics and playback controls](docs/screenshots/mini-player-expanded.png)](docs/screenshots/mini-player-expanded.png) | [![Compact Liquid Glass mini player showing one line of lyrics](docs/screenshots/mini-player-compact.png)](docs/screenshots/mini-player-compact.png) |
+
+### Home / Trang chủ
+
+[![YouRust home screen with mood filters, song recommendations, and playlists](docs/screenshots/home.png)](docs/screenshots/home.png)
 
 ---
 
