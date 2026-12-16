@@ -16,6 +16,8 @@
 | :---: | :---: |
 | [![Expanded Liquid Glass mini player with lyrics and playback controls](docs/screenshots/mini-player-expanded.png)](docs/screenshots/mini-player-expanded.png) | [![Compact Liquid Glass mini player showing one line of lyrics](docs/screenshots/mini-player-compact.png)](docs/screenshots/mini-player-compact.png) |
 
+*Design reference / Tham khảo thiết kế · [AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust)*
+
 ### Home / Trang chủ
 
 [![YouRust home screen with mood filters, song recommendations, and playlists](docs/screenshots/home.png)](docs/screenshots/home.png)
