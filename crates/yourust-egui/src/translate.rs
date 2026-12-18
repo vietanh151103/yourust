@@ -44,7 +44,12 @@ fn safe_component(raw: &str) -> String {
     }
 }
 
-fn cache_file_path(cache_dir: &Path, video_id: &str, source: &str, target: &str) -> std::path::PathBuf {
+fn cache_file_path(
+    cache_dir: &Path,
+    video_id: &str,
+    source: &str,
+    target: &str,
+) -> std::path::PathBuf {
     cache_dir.join(format!(
         "{}_{}_{}.json",
         safe_component(video_id),
@@ -231,7 +236,10 @@ pub fn fetch_extras_with<T: HttpTransport>(
                             extras.trans[*orig_idx] = Some(tr_line);
                         }
                     }
-                    if let Some(rm_parts) = rm_text.as_deref().and_then(|r| split_lines_exact(r, chunk.len())) {
+                    if let Some(rm_parts) = rm_text
+                        .as_deref()
+                        .and_then(|r| split_lines_exact(r, chunk.len()))
+                    {
                         for ((orig_idx, orig_line), rm_line) in chunk.iter().zip(rm_parts) {
                             if extras.roman[*orig_idx].is_none()
                                 && non_latin(orig_line)
@@ -263,7 +271,8 @@ pub fn fetch_extras_with<T: HttpTransport>(
                                 if extras.roman[*orig_idx].is_none() && non_latin(orig_line) {
                                     if let Some(rm) = single_rm {
                                         let clean_rm = normalize_single_line(&rm);
-                                        if !clean_rm.is_empty() && !same_text(&clean_rm, orig_line) {
+                                        if !clean_rm.is_empty() && !same_text(&clean_rm, orig_line)
+                                        {
                                             extras.roman[*orig_idx] = Some(clean_rm);
                                         }
                                     }
@@ -293,11 +302,7 @@ pub fn fetch_extras(
     lang: Option<&str>,
     target: &str,
 ) -> Extras {
-    let key = (
-        video_id.to_owned(),
-        source.to_owned(),
-        target.to_owned(),
-    );
+    let key = (video_id.to_owned(), source.to_owned(), target.to_owned());
     if let Ok(guard) = mem_cache().lock()
         && let Some(hit) = guard.get(&key)
         && hit.roman.len() == lines.len()
@@ -484,7 +489,12 @@ mod tests {
         ]);
         let extras = fetch_extras_with(&mock, &lines, None, "vi");
         assert_eq!(mock.urls.lock().unwrap().len(), 1);
-        assert!(extras.roman.iter().all(|r| r.as_deref() == Some("saranghaeyo")));
+        assert!(
+            extras
+                .roman
+                .iter()
+                .all(|r| r.as_deref() == Some("saranghaeyo"))
+        );
         assert!(extras.trans.iter().all(Option::is_none));
     }
 }

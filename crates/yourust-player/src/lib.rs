@@ -11,10 +11,10 @@ pub use engine::{
 };
 pub use queue::{PlayQueue, QueueEdit, QueueItem, RepeatMode};
 pub use resolver::{
-    extract_youtube_video_id, needs_stream_resolution, parse_stream_ttl, parse_yt_dlp_print_line,
-    resolve_video_only_via_yt_dlp, stream_activation_delay, url_has_epbp_delay,
-    ChainedResolveBackend, MediaMode, ResolveBackend, ResolveOutcome, ResolvedStream,
-    StreamResolver, YtDlpBackend, EPBP_ACTIVATION_DELAY,
+    extract_stream_itag, extract_youtube_video_id, needs_stream_resolution, parse_stream_ttl,
+    parse_yt_dlp_print_line, resolve_video_only_via_yt_dlp, stream_activation_delay,
+    url_has_epbp_delay, ChainedResolveBackend, MediaMode, ResolveBackend, ResolveOutcome,
+    ResolvedStream, StreamResolver, YtDlpBackend, EPBP_ACTIVATION_DELAY,
 };
 pub use video_decoder::{DecodedVideoFrame, VideoFrameDecoder, VideoSyncState};
 
@@ -199,6 +199,7 @@ mod tests {
                         expires_at: Instant::now() + Duration::from_secs(3600),
                         ready_at: None,
                         source: Some("mock".to_string()),
+                        itag: None,
                     },
                 );
             }
@@ -695,6 +696,7 @@ mod tests {
                                 expires_at: Instant::now() + Duration::from_secs(600),
                                 ready_at: None,
                                 source: Some("mock-bad".to_string()),
+                                itag: None,
                             },
                         );
                     } else {
@@ -708,6 +710,7 @@ mod tests {
                                 expires_at: Instant::now() + Duration::from_secs(600),
                                 ready_at: None,
                                 source: Some("mock-hls-retry".to_string()),
+                                itag: None,
                             },
                         );
                     }
@@ -805,6 +808,7 @@ mod tests {
                             expires_at: now + Duration::from_secs(600),
                             ready_at: Some(now + self.delay),
                             source: Some("mock-epbp".to_string()),
+                            itag: None,
                         },
                     );
                 }

@@ -51,7 +51,17 @@ pub(super) struct SeekWheel {
 
 impl Default for SeekWheel {
     fn default() -> Self {
-        Self { over: None, drawn: Vec::new(), secs: 0.0, target: None, song: None, sent: None, last: f64::NEG_INFINITY, notched: f64::NEG_INFINITY, now: 0.0 }
+        Self {
+            over: None,
+            drawn: Vec::new(),
+            secs: 0.0,
+            target: None,
+            song: None,
+            sent: None,
+            last: f64::NEG_INFINITY,
+            notched: f64::NEG_INFINITY,
+            now: 0.0,
+        }
     }
 }
 
@@ -60,7 +70,10 @@ impl SeekWheel {
     pub(super) fn hover(&mut self, resp: &egui::Response) {
         self.drawn.push(resp.interact_rect);
         if resp.hovered() {
-            self.over = Some(self.over.map_or(resp.interact_rect, |r| r.union(resp.interact_rect)));
+            self.over = Some(
+                self.over
+                    .map_or(resp.interact_rect, |r| r.union(resp.interact_rect)),
+            );
         }
     }
 
@@ -83,8 +96,17 @@ impl SeekWheel {
     /// Takes the wheel events over the seek bar pointed at last frame out of one frame's
     /// `events`, at `time`, the pointer starting at `pointer`, and moves the target from `pos`
     /// within `0..=total`, short of its end (seconds). Ctrl+wheel zoom stays. Returns whether it took any.
-    fn take(&mut self, events: &mut Vec<Event>, time: f64, mut pointer: Option<Pos2>, pos: f32, total: f32) -> bool {
-        let Some(over) = self.over.take().filter(|_| total > 0.0) else { return false };
+    fn take(
+        &mut self,
+        events: &mut Vec<Event>,
+        time: f64,
+        mut pointer: Option<Pos2>,
+        pos: f32,
+        total: f32,
+    ) -> bool {
+        let Some(over) = self.over.take().filter(|_| total > 0.0) else {
+            return false;
+        };
         // A notch anywhere in the frame makes it the wheel's, whatever order its events are in.
         if events.iter().any(|e| matches!(e, Event::MouseWheel { unit: MouseWheelUnit::Line | MouseWheelUnit::Page, modifiers, .. } if !(modifiers.command || modifiers.ctrl))) {
             self.notched = time;
@@ -100,7 +122,16 @@ impl SeekWheel {
                 Event::PointerGone => pointer = None,
                 _ => {}
             }
-            let Event::MouseWheel { unit, delta, modifiers, source, .. } = e else { return true };
+            let Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                source,
+                ..
+            } = e
+            else {
+                return true;
+            };
             if modifiers.command || modifiers.ctrl || !pointer.is_some_and(|p| over.contains(p)) {
                 return true;
             }
@@ -177,7 +208,9 @@ impl SeekWheel {
 
     /// Whether the seek sent has landed, playback being at `pos` at `time`, or given up on.
     fn landed(&self, time: f64, pos: f32) -> bool {
-        self.sent.is_some_and(|sent| self.target.is_some_and(|t| (pos - t).abs() < NEAR) || time - sent >= HOLD)
+        self.sent.is_some_and(|sent| {
+            self.target.is_some_and(|t| (pos - t).abs() < NEAR) || time - sent >= HOLD
+        })
     }
 
     /// How long until the wheel counts as rested, or the seek as landed, seconds.
@@ -193,7 +226,8 @@ impl SeekWheel {
     /// Whether something else moved the position shown (`shown`: a drag, a click) or the
     /// song changed under the target.
     fn stale(&self, shown: Option<f32>, song: Option<&str>) -> bool {
-        self.target.is_some_and(|t| shown != Some(t) || self.song.as_deref() != song)
+        self.target
+            .is_some_and(|t| shown != Some(t) || self.song.as_deref() != song)
     }
 
     fn reset(&mut self) {
@@ -204,7 +238,11 @@ impl SeekWheel {
 impl App {
     fn seek_length(&self) -> f32 {
         let status = &self.audio.status;
-        status.duration().map(|d| d.as_secs_f32()).or(self.current().and_then(|t| t.duration).map(|d| d as f32)).unwrap_or(0.0)
+        status
+            .duration()
+            .map(|d| d.as_secs_f32())
+            .or(self.current().and_then(|t| t.duration).map(|d| d as f32))
+            .unwrap_or(0.0)
     }
 
     /// The target dropped; the position shown, if still its, back to playback's.
@@ -227,7 +265,11 @@ impl App {
     /// A seek to `at`, seconds: one elsewhere than the wheel's (Previous back to the start,
     /// a jam guest's) ends the wheel's.
     pub(super) fn seek_wheel_seeked(&mut self, at: f32) {
-        if self.seek_wheel.target.is_some_and(|t| (t - at).abs() > 0.01) {
+        if self
+            .seek_wheel
+            .target
+            .is_some_and(|t| (t - at).abs() > 0.01)
+        {
             self.seek_wheel_drop();
         }
         // A click or the end of a drag: the line stays at `at` until playback is there,
@@ -240,10 +282,18 @@ impl App {
 
     /// Before the frame: the wheel over a seek bar moves the position shown. While a button
     /// is held (a drag) the wheel does nothing there.
-    pub(super) fn seek_by_wheel(&mut self, ctx: &egui::Context, events: &mut Vec<Event>, time: f64) {
+    pub(super) fn seek_by_wheel(
+        &mut self,
+        ctx: &egui::Context,
+        events: &mut Vec<Event>,
+        time: f64,
+    ) {
         self.seek_wheel_keep();
         let total = self.seek_length();
-        let pos = self.seek_drag.unwrap_or(self.audio.status.position_smooth().as_secs_f32()).min(total.max(0.0));
+        let pos = self
+            .seek_drag
+            .unwrap_or(self.audio.status.position_smooth().as_secs_f32())
+            .min(total.max(0.0));
         let (down, pointer) = ctx.input(|i| (i.pointer.any_down(), i.pointer.latest_pos()));
         // Nor for a jam guest the host hasn't given control: the bar would move, then go
         // back once the host said no.
@@ -270,7 +320,10 @@ impl App {
             return;
         }
         let total = self.seek_length();
-        let pos = self.seek_drag.unwrap_or(self.audio.status.position_smooth().as_secs_f32()).min(total.max(0.0));
+        let pos = self
+            .seek_drag
+            .unwrap_or(self.audio.status.position_smooth().as_secs_f32())
+            .min(total.max(0.0));
         let now = self.seek_wheel.key(back, repeat, time, pos, total);
         if self.seek_wheel.target.is_some() {
             self.seek_drag = self.seek_wheel.target;
@@ -291,7 +344,10 @@ impl App {
         if let Some(t) = self.seek_wheel.settled(now) {
             self.apply(Action::Seek(t));
         }
-        if self.seek_wheel.landed(now, self.audio.status.position_smooth().as_secs_f32()) {
+        if self
+            .seek_wheel
+            .landed(now, self.audio.status.position_smooth().as_secs_f32())
+        {
             self.seek_wheel_drop();
         }
         if let Some(wait) = self.seek_wheel.wait(now) {
@@ -305,11 +361,20 @@ mod tests {
     use super::*;
     use egui::{Modifiers, TouchPhase, pos2, vec2};
 
-    const BAR: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(100.0, 10.0) };
+    const BAR: Rect = Rect {
+        min: pos2(0.0, 0.0),
+        max: pos2(100.0, 10.0),
+    };
     const IN: Option<Pos2> = Some(pos2(50.0, 5.0));
 
     fn wheel(unit: MouseWheelUnit, y: f32) -> Event {
-        Event::MouseWheel { unit, delta: vec2(0.0, y), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: MouseWheelSource::Unknown }
+        Event::MouseWheel {
+            unit,
+            delta: vec2(0.0, y),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+            source: MouseWheelSource::Unknown,
+        }
     }
 
     fn notch(n: f32) -> Event {
@@ -329,7 +394,10 @@ mod tests {
         let mut w = SeekWheel::default();
         assert_eq!(turn(&mut w, vec![notch(1.0)], 1.0, 60.0), Some(65.0));
         // The position shown is the target now; another notch goes on from it.
-        assert_eq!(turn(&mut w, vec![notch(1.0), notch(1.0)], 1.1, 65.0), Some(75.0));
+        assert_eq!(
+            turn(&mut w, vec![notch(1.0), notch(1.0)], 1.1, 65.0),
+            Some(75.0)
+        );
         assert_eq!(turn(&mut w, vec![notch(-1.0)], 1.2, 75.0), Some(70.0));
         assert_eq!(w.settled(1.2 + SETTLE - 0.01), None);
         assert_eq!(w.wait(1.3), Some((SETTLE - 0.1) as f32));
@@ -339,7 +407,10 @@ mod tests {
 
     #[test]
     fn a_click_or_drag_end_is_shown_until_playback_gets_there() {
-        let mut w = SeekWheel { now: 10.0, ..SeekWheel::default() };
+        let mut w = SeekWheel {
+            now: 10.0,
+            ..SeekWheel::default()
+        };
         assert!(w.hold(90.0, None));
         // The wheel's own seek, already held, isn't taken again.
         assert!(!w.hold(90.0, None));
@@ -376,7 +447,13 @@ mod tests {
         assert_eq!(turn(&mut w, vec![notch(0.1)], 1.04, 61.0), Some(61.5));
         // Points elsewhere, a notch's worth scrolled being a step's.
         let mut w = SeekWheel::default();
-        let t = turn(&mut w, vec![wheel(MouseWheelUnit::Point, -2.0 * NOTCH_PT)], 1.0, 60.0).unwrap();
+        let t = turn(
+            &mut w,
+            vec![wheel(MouseWheelUnit::Point, -2.0 * NOTCH_PT)],
+            1.0,
+            60.0,
+        )
+        .unwrap();
         assert!((t - 50.0).abs() < 1e-3, "{t}");
     }
 
@@ -393,7 +470,13 @@ mod tests {
     #[test]
     fn a_macos_coast_seeks_nothing_and_scrolls_nothing() {
         let mut w = SeekWheel::default();
-        let coast = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, 40.0), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: MouseWheelSource::Momentum };
+        let coast = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, 40.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+            source: MouseWheelSource::Momentum,
+        };
         assert_eq!(turn(&mut w, vec![coast], 1.0, 60.0), None);
         assert_eq!(w.wait(1.0), None);
     }
@@ -422,8 +505,19 @@ mod tests {
     fn a_high_res_wheels_part_notches_dont_count_twice() {
         let mut w = SeekWheel::default();
         // A part notch ahead of the notch in its frame, then one later in the spin.
-        assert_eq!(turn(&mut w, vec![wheel(MouseWheelUnit::Point, 1.25), notch(1.0)], 1.0, 60.0), Some(65.0));
-        assert_eq!(turn(&mut w, vec![wheel(MouseWheelUnit::Point, 1.25)], 1.1, 65.0), Some(65.0));
+        assert_eq!(
+            turn(
+                &mut w,
+                vec![wheel(MouseWheelUnit::Point, 1.25), notch(1.0)],
+                1.0,
+                60.0
+            ),
+            Some(65.0)
+        );
+        assert_eq!(
+            turn(&mut w, vec![wheel(MouseWheelUnit::Point, 1.25)], 1.1, 65.0),
+            Some(65.0)
+        );
     }
 
     #[test]
@@ -442,21 +536,42 @@ mod tests {
 
     #[test]
     fn the_pointer_moving_off_the_bar_takes_the_wheel_with_it() {
-        let mut w = SeekWheel { over: Some(BAR), ..SeekWheel::default() };
-        let mut events = vec![notch(1.0), Event::PointerMoved(pos2(50.0, 40.0)), notch(1.0), Event::PointerGone, notch(1.0)];
+        let mut w = SeekWheel {
+            over: Some(BAR),
+            ..SeekWheel::default()
+        };
+        let mut events = vec![
+            notch(1.0),
+            Event::PointerMoved(pos2(50.0, 40.0)),
+            notch(1.0),
+            Event::PointerGone,
+            notch(1.0),
+        ];
         assert!(w.take(&mut events, 1.0, IN, 60.0, 200.0));
         assert_eq!(events.len(), 4);
         assert_eq!(w.target, Some(65.0));
         // Already off it.
-        let mut w = SeekWheel { over: Some(BAR), ..SeekWheel::default() };
+        let mut w = SeekWheel {
+            over: Some(BAR),
+            ..SeekWheel::default()
+        };
         let mut events = vec![notch(1.0)];
         assert!(!w.take(&mut events, 1.0, Some(pos2(50.0, 40.0)), 60.0, 200.0));
     }
 
     #[test]
     fn zooming_passes_through() {
-        let mut w = SeekWheel { over: Some(BAR), ..SeekWheel::default() };
-        let zoom = Event::MouseWheel { unit: MouseWheelUnit::Line, delta: vec2(0.0, 1.0), phase: TouchPhase::Move, modifiers: Modifiers::CTRL, source: MouseWheelSource::Wheel };
+        let mut w = SeekWheel {
+            over: Some(BAR),
+            ..SeekWheel::default()
+        };
+        let zoom = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::CTRL,
+            source: MouseWheelSource::Wheel,
+        };
         let mut events = vec![zoom.clone()];
         assert!(!w.take(&mut events, 1.0, IN, 60.0, 200.0));
         assert_eq!(events, vec![zoom]);
@@ -465,7 +580,10 @@ mod tests {
 
     #[test]
     fn something_else_moving_the_bar_or_a_new_song_makes_it_stale() {
-        let mut w = SeekWheel { song: Some("a".into()), ..SeekWheel::default() };
+        let mut w = SeekWheel {
+            song: Some("a".into()),
+            ..SeekWheel::default()
+        };
         assert!(!w.stale(None, Some("b")));
         turn(&mut w, vec![notch(1.0)], 1.0, 60.0);
         assert!(!w.stale(Some(65.0), Some("a")));
@@ -481,7 +599,13 @@ mod tests {
         turn(&mut w, vec![notch(1.0)], 1.0, 60.0);
         assert_eq!(w.settled(2.0), Some(65.0));
         // A sideways swipe, then a touchpad's drift, while the seek lands.
-        let sideways = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(30.0, 0.0), phase: TouchPhase::Move, modifiers: Modifiers::NONE, source: MouseWheelSource::Unknown };
+        let sideways = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(30.0, 0.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+            source: MouseWheelSource::Unknown,
+        };
         assert_eq!(turn(&mut w, vec![sideways], 2.1, 65.0), Some(65.0));
         assert_eq!(turn(&mut w, vec![notch(0.1)], 2.2, 65.0), Some(65.0));
         assert_eq!(w.settled(3.0), None);

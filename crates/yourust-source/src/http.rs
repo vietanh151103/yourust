@@ -47,10 +47,14 @@ mod winhttp_impl {
     use windows::Win32::Networking::WinHttp::{
         WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
         WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CONTENT_LENGTH,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+        WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+        WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+        WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+        WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
     struct HandleGuard(*mut c_void);
@@ -69,7 +73,9 @@ mod winhttp_impl {
     unsafe impl Send for SendHandle {}
     unsafe impl Sync for SendHandle {}
 
+    type ConnectKey = (String, String, u16);
     static SESSION_POOL: OnceLock<Mutex<HashMap<String, SendHandle>>> = OnceLock::new();
+    static CONNECT_POOL: OnceLock<Mutex<HashMap<ConnectKey, SendHandle>>> = OnceLock::new();
 
     fn open_session_handle(ua: &str) -> Result<*mut c_void, SourceError> {
         let agent = HSTRING::from(ua);
@@ -88,6 +94,25 @@ mod winhttp_impl {
                 std::io::Error::last_os_error()
             )));
         }
+        unsafe {
+            let http2 = WINHTTP_PROTOCOL_FLAG_HTTP2.to_ne_bytes();
+            let _ = WinHttpSetOption(
+                Some(session_raw.cast_const()),
+                WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                Some(&http2),
+            );
+            let max_conns = 16u32.to_ne_bytes();
+            let _ = WinHttpSetOption(
+                Some(session_raw.cast_const()),
+                WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+                Some(&max_conns),
+            );
+            let _ = WinHttpSetOption(
+                Some(session_raw.cast_const()),
+                WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER,
+                Some(&max_conns),
+            );
+        }
         Ok(session_raw)
     }
 
@@ -104,6 +129,49 @@ mod winhttp_impl {
         }
         let raw = open_session_handle(ua)?;
         guard.insert(ua.to_string(), SendHandle(raw));
+        Ok((raw, None))
+    }
+
+    fn open_connect_handle(
+        session_raw: *mut c_void,
+        host: &str,
+        port: u16,
+    ) -> Result<*mut c_void, SourceError> {
+        let host_wide = HSTRING::from(host);
+        let connect_raw = unsafe { WinHttpConnect(session_raw, &host_wide, port, 0) };
+        if connect_raw.is_null() {
+            return Err(SourceError::Http(format!(
+                "WinHttpConnect failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(connect_raw)
+    }
+
+    fn get_or_open_connect(
+        ua: &str,
+        session_raw: *mut c_void,
+        session_is_pooled: bool,
+        host: &str,
+        port: u16,
+    ) -> Result<(*mut c_void, Option<HandleGuard>), SourceError> {
+        if !session_is_pooled {
+            let raw = open_connect_handle(session_raw, host, port)?;
+            return Ok((raw, Some(HandleGuard(raw))));
+        }
+        let key = (ua.to_string(), host.to_string(), port);
+        let pool = CONNECT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return Ok((existing.0, None));
+        }
+        if guard.len() >= 64 {
+            drop(guard);
+            let raw = open_connect_handle(session_raw, host, port)?;
+            return Ok((raw, Some(HandleGuard(raw))));
+        }
+        let raw = open_connect_handle(session_raw, host, port)?;
+        guard.insert(key, SendHandle(raw));
         Ok((raw, None))
     }
 
@@ -181,24 +249,23 @@ mod winhttp_impl {
             headers: &[(&str, &str)],
             body: Option<&[u8]>,
             read_timeout_ms: i32,
-        ) -> Result<(HandleGuard, HandleGuard, u16), SourceError> {
+            decompress: bool,
+        ) -> Result<(Option<HandleGuard>, Option<HandleGuard>, HandleGuard, u16), SourceError>
+        {
             let parsed = crack_url(url)?;
             let ua = headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
                 .map(|(_, v)| *v)
                 .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) YouRust/0.1");
-            let (session_raw, _transient_session) = get_or_open_session(ua)?;
-
-            let host_wide = HSTRING::from(parsed.host.as_str());
-            let connect_raw = unsafe { WinHttpConnect(session_raw, &host_wide, parsed.port, 0) };
-            if connect_raw.is_null() {
-                return Err(SourceError::Http(format!(
-                    "WinHttpConnect failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            let connect = HandleGuard(connect_raw);
+            let (session_raw, transient_session) = get_or_open_session(ua)?;
+            let (connect_raw, transient_connect) = get_or_open_connect(
+                ua,
+                session_raw,
+                transient_session.is_none(),
+                parsed.host.as_str(),
+                parsed.port,
+            )?;
 
             let method_wide = HSTRING::from(method);
             let path_wide = HSTRING::from(parsed.path_and_query.as_str());
@@ -229,6 +296,16 @@ mod winhttp_impl {
 
             unsafe {
                 let _ = WinHttpSetTimeouts(req_raw, 15_000, 15_000, 30_000, read_timeout_ms);
+                if decompress {
+                    let flags = (WINHTTP_DECOMPRESSION_FLAG_GZIP
+                        | WINHTTP_DECOMPRESSION_FLAG_DEFLATE)
+                        .to_ne_bytes();
+                    let _ = WinHttpSetOption(
+                        Some(req_raw.cast_const()),
+                        WINHTTP_OPTION_DECOMPRESSION,
+                        Some(&flags),
+                    );
+                }
             }
 
             if !headers.is_empty() {
@@ -287,7 +364,12 @@ mod winhttp_impl {
                 .map_err(|e| SourceError::Http(format!("WinHttpQueryHeaders failed: {e}")))?;
             }
 
-            Ok((connect, request, status_code as u16))
+            Ok((
+                transient_session,
+                transient_connect,
+                request,
+                status_code as u16,
+            ))
         }
 
         fn execute(
@@ -296,11 +378,28 @@ mod winhttp_impl {
             url: &str,
             headers: &[(&str, &str)],
             body: Option<&[u8]>,
+            decompress: bool,
         ) -> Result<(u16, Vec<u8>), SourceError> {
-            let (_connect, request, status_code) =
-                self.open_and_send(method, url, headers, body, 15_000)?;
+            let (_session, _connect, request, status_code) =
+                self.open_and_send(method, url, headers, body, 15_000, decompress)?;
 
-            let mut response_bytes = Vec::new();
+            let mut cl: u32 = 0;
+            let mut cl_len: u32 = size_of::<u32>() as u32;
+            let prealloc = unsafe {
+                WinHttpQueryHeaders(
+                    request.0,
+                    WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some((&mut cl as *mut u32).cast::<c_void>()),
+                    &mut cl_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .ok()
+            .map_or(0, |()| (cl as usize).min(4 * 1024 * 1024));
+
+            let mut response_bytes = Vec::with_capacity(prealloc);
+            let mut scratch = vec![0u8; 32 * 1024];
             loop {
                 let mut available: u32 = 0;
                 unsafe {
@@ -311,13 +410,13 @@ mod winhttp_impl {
                 if available == 0 {
                     break;
                 }
-                let mut chunk = vec![0u8; available as usize];
+                let to_read = (available as usize).min(scratch.len()) as u32;
                 let mut read: u32 = 0;
                 unsafe {
                     WinHttpReadData(
                         request.0,
-                        chunk.as_mut_ptr().cast::<c_void>(),
-                        available,
+                        scratch.as_mut_ptr().cast::<c_void>(),
+                        to_read,
                         &mut read,
                     )
                     .map_err(|e| SourceError::Http(format!("WinHttpReadData failed: {e}")))?;
@@ -325,7 +424,7 @@ mod winhttp_impl {
                 if read == 0 {
                     break;
                 }
-                response_bytes.extend_from_slice(&chunk[..read as usize]);
+                response_bytes.extend_from_slice(&scratch[..read as usize]);
             }
 
             Ok((status_code, response_bytes))
@@ -341,8 +440,8 @@ mod winhttp_impl {
         ) -> Result<u16, SourceError> {
             use std::io::{BufWriter, Write};
 
-            let (_connect, request, status_code) =
-                self.open_and_send("GET", url, headers, None, 60_000)?;
+            let (_session, _connect, request, status_code) =
+                self.open_and_send("GET", url, headers, None, 60_000, false)?;
             if !(200..300).contains(&status_code) {
                 return Ok(status_code);
             }
@@ -416,6 +515,56 @@ mod winhttp_impl {
 
             Ok(status_code)
         }
+
+        /// Streams an HTTP GET response in chunks, invoking `on_chunk` for each received slice.
+        /// Returning `false` from `on_chunk` aborts the transfer cleanly.
+        pub fn stream_bytes<F>(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            mut on_chunk: F,
+        ) -> Result<u16, SourceError>
+        where
+            F: FnMut(&[u8]) -> bool,
+        {
+            let (_session, _connect, request, status_code) =
+                self.open_and_send("GET", url, headers, None, 20_000, false)?;
+            if !(200..300).contains(&status_code) {
+                return Ok(status_code);
+            }
+
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let mut available: u32 = 0;
+                unsafe {
+                    WinHttpQueryDataAvailable(request.0, &mut available).map_err(|e| {
+                        SourceError::Http(format!("WinHttpQueryDataAvailable failed: {e}"))
+                    })?;
+                }
+                if available == 0 {
+                    break;
+                }
+                let to_read = (available as usize).min(buf.len()) as u32;
+                let mut read: u32 = 0;
+                unsafe {
+                    WinHttpReadData(
+                        request.0,
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        to_read,
+                        &mut read,
+                    )
+                    .map_err(|e| SourceError::Http(format!("WinHttpReadData failed: {e}")))?;
+                }
+                if read == 0 {
+                    break;
+                }
+                if !on_chunk(&buf[..read as usize]) {
+                    break;
+                }
+            }
+
+            Ok(status_code)
+        }
     }
 
     impl HttpTransport for WinHttpTransport {
@@ -434,7 +583,7 @@ mod winhttp_impl {
                 merged.push(("Content-Type", "application/json; charset=utf-8"));
             }
             merged.extend_from_slice(headers);
-            let (status, raw) = self.execute("POST", url, &merged, Some(body.as_bytes()))?;
+            let (status, raw) = self.execute("POST", url, &merged, Some(body.as_bytes()), true)?;
             let text = String::from_utf8(raw)
                 .map_err(|e| SourceError::Http(format!("response body is not valid UTF-8: {e}")))?;
             Ok(HttpResponse { status, body: text })
@@ -445,8 +594,33 @@ mod winhttp_impl {
             url: &str,
             headers: &[(&str, &str)],
         ) -> Result<HttpBytesResponse, SourceError> {
-            let (status, bytes) = self.execute("GET", url, headers, None)?;
+            let (status, bytes) = self.execute("GET", url, headers, None, false)?;
             Ok(HttpBytesResponse { status, bytes })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn session_and_connect_pools_reuse_handles_without_leaking() {
+            let ua = "YouRust-PoolTest/1.0";
+            let (s1, g_s1) = get_or_open_session(ua).expect("first session handle");
+            let (s2, g_s2) = get_or_open_session(ua).expect("second session handle");
+            assert!(!s1.is_null());
+            assert_eq!(s1, s2);
+            assert!(g_s1.is_none());
+            assert!(g_s2.is_none());
+
+            let (c1, g_c1) =
+                get_or_open_connect(ua, s1, true, "music.youtube.com", 443).expect("first connect");
+            let (c2, g_c2) = get_or_open_connect(ua, s2, true, "music.youtube.com", 443)
+                .expect("second connect");
+            assert!(!c1.is_null());
+            assert_eq!(c1, c2);
+            assert!(g_c1.is_none());
+            assert!(g_c2.is_none());
         }
     }
 }

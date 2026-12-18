@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-const LOGIN_URL: &str = "https://music.youtube.com/";
+const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
 const POLL_TIMER_ID: usize = 1;
 const POLL_INTERVAL_MS: u32 = 1500;
 const CONFIRM_POLLS_REQUIRED: u32 = 2;
@@ -134,6 +134,14 @@ fn read_cookie_list(list: &ICoreWebView2CookieList) -> windows::core::Result<Vec
     Ok(cookies)
 }
 
+fn is_signed_in_ytm_url(url: &str) -> bool {
+    url.starts_with("https://music.youtube.com")
+        && !url.contains("accounts.google.com")
+        && !url.contains("/signin")
+        && !url.contains("ServiceLogin")
+        && !url.contains("channel_switcher")
+}
+
 fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done: bool) {
     let (webview, hwnd) = {
         let mut st = state_rc.borrow_mut();
@@ -163,7 +171,7 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
             String::new()
         }
     };
-    let on_ytm = current_url.starts_with("https://music.youtube.com");
+    let on_ytm = is_signed_in_ytm_url(&current_url);
 
     let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
         let mut st = state_rc.borrow_mut();
@@ -535,4 +543,32 @@ fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>,
         st.latest_cookies.len()
     );
     Ok(st.latest_cookies.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_url_opens_google_signin_redirecting_to_youtube_music() {
+        assert!(LOGIN_URL.starts_with("https://accounts.google.com/ServiceLogin"));
+        assert!(LOGIN_URL.contains("service=youtube"));
+        assert!(LOGIN_URL.contains("music.youtube.com"));
+    }
+
+    #[test]
+    fn signed_in_ytm_url_rejects_google_signin_and_channel_switcher_pages() {
+        assert!(!is_signed_in_ytm_url(LOGIN_URL));
+        assert!(!is_signed_in_ytm_url(
+            "https://accounts.google.com/v3/signin/identifier"
+        ));
+        assert!(!is_signed_in_ytm_url(
+            "https://www.youtube.com/signin?action_handle_signin=true"
+        ));
+        assert!(!is_signed_in_ytm_url(
+            "https://music.youtube.com/channel_switcher"
+        ));
+        assert!(is_signed_in_ytm_url("https://music.youtube.com/"));
+        assert!(is_signed_in_ytm_url("https://music.youtube.com/library"));
+    }
 }

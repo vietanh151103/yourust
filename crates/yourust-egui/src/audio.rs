@@ -1,4 +1,4 @@
-//! Audio engine adapter wrapping `yourust_player::PlayerHandle` (`libmpv2`).
+//! Native Windows Media Foundation AAC + WASAPI audio engine with lazy `libmpv2` fallback.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -6,22 +6,31 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Sender, unbounded};
+use log::warn;
 use yourust_player::{
     ChainedResolveBackend, EndReason, MediaMode, PlaybackState, PlayerConfig, PlayerEvent,
-    PlayerHandle, QueueItem, ResolveBackend, ResolvedStream, YtDlpBackend,
+    PlayerHandle, QueueItem, ResolveBackend, ResolvedStream, YtDlpBackend, extract_stream_itag,
     extract_youtube_video_id, parse_stream_ttl, stream_activation_delay,
 };
-use yourust_source::{InnerTubeStreamClient, SourceError, StreamMediaKind, WinHttpTransport};
+use yourust_source::{
+    AuthCookies, InnerTubeStreamClient, SourceError, StreamMediaKind, WinHttpTransport,
+};
 
 use crate::destination::Destination;
 use crate::stream::DownloadFailure;
 
 pub mod eq;
 pub mod limiter;
+#[cfg(windows)]
+mod mf_audio;
+#[cfg(windows)]
+mod native;
 pub mod reverb;
 pub mod spectrum;
 pub mod stereo;
 pub mod tempo;
+#[cfg(windows)]
+mod wasapi;
 
 pub enum AudioCmd {
     PlayTrack {
@@ -32,6 +41,7 @@ pub enum AudioCmd {
     },
     Prefetch(Vec<String>),
     SetCookieFile(Option<PathBuf>),
+    SetHighQuality(bool),
     ClearNext,
     Pause,
     Resume,
@@ -517,9 +527,36 @@ fn mpv_volume(status: &AudioStatus, slider: f32) -> u8 {
     (mpv_norm * 100.0).round().clamp(0.0, 100.0) as u8
 }
 
+pub fn shared_stream_client() -> Arc<InnerTubeStreamClient<WinHttpTransport>> {
+    static CLIENT: OnceLock<Arc<InnerTubeStreamClient<WinHttpTransport>>> = OnceLock::new();
+    Arc::clone(CLIENT.get_or_init(|| Arc::new(InnerTubeStreamClient::new())))
+}
+
 fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> {
+    type CookieFileSig = (PathBuf, Option<SystemTime>, u64);
+
     struct InnerTubeResolveBackend {
-        client: InnerTubeStreamClient<WinHttpTransport>,
+        client: Arc<InnerTubeStreamClient<WinHttpTransport>>,
+        cookie_sig: Mutex<Option<CookieFileSig>>,
+    }
+
+    impl InnerTubeResolveBackend {
+        fn sync_cookies(&self, cookie_file: Option<&Path>) {
+            let next_sig: Option<CookieFileSig> = cookie_file.and_then(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                Some((p.to_path_buf(), meta.modified().ok(), meta.len()))
+            });
+            let mut guard = self.cookie_sig.lock().unwrap_or_else(|p| p.into_inner());
+            if *guard == next_sig {
+                return;
+            }
+            let auth = cookie_file.and_then(|p| {
+                let text = std::fs::read_to_string(p).ok()?;
+                AuthCookies::from_netscape_text(&text)
+            });
+            self.client.set_auth_cookies(auth);
+            *guard = next_sig;
+        }
     }
 
     impl ResolveBackend for InnerTubeResolveBackend {
@@ -528,9 +565,10 @@ fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> 
             urls: &[String],
             mode: MediaMode,
             _prefer_hls: bool,
-            _cookie_file: Option<&Path>,
+            cookie_file: Option<&Path>,
             on_resolved: &mut dyn FnMut(String, ResolvedStream),
         ) -> Result<(), String> {
+            self.sync_cookies(cookie_file);
             let kind = match mode {
                 MediaMode::Audio => StreamMediaKind::Audio,
                 MediaMode::Video => StreamMediaKind::Video,
@@ -560,6 +598,11 @@ fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> 
                             direct.audio_url.as_deref(),
                         )
                         .map(|d| now + d);
+                        let itag = direct.itag.or_else(|| {
+                            extract_stream_itag(
+                                direct.audio_url.as_deref().unwrap_or(&direct.stream_url),
+                            )
+                        });
                         on_resolved(
                             video_id,
                             ResolvedStream {
@@ -570,6 +613,7 @@ fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> 
                                 expires_at: now + ttl,
                                 ready_at,
                                 source: Some(format!("innertube:{}", direct.client_name)),
+                                itag,
                             },
                         );
                     }
@@ -586,10 +630,17 @@ fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> 
             }
             Ok(())
         }
+
+        fn set_high_quality(&self, high_quality: bool) {
+            self.client.set_high_quality(high_quality);
+        }
     }
 
+    let client = shared_stream_client();
+    client.set_high_quality(config.high_quality);
     let primary: Arc<dyn ResolveBackend> = Arc::new(InnerTubeResolveBackend {
-        client: InnerTubeStreamClient::new(),
+        client,
+        cookie_sig: Mutex::new(None),
     });
     let fallback: Arc<dyn ResolveBackend> = Arc::new(YtDlpBackend::new(
         config.yt_dlp_path.clone(),
@@ -599,12 +650,74 @@ fn build_fast_resolve_backend(config: &PlayerConfig) -> Arc<dyn ResolveBackend> 
     Arc::new(ChainedResolveBackend::new(primary, fallback))
 }
 
+fn should_accept_position(pos_s: f64, guard: Option<(Duration, Duration)>) -> bool {
+    match guard {
+        Some((target, elapsed)) => {
+            let reached = (pos_s - target.as_secs_f64()).abs() <= 1.5;
+            let expired = elapsed >= Duration::from_millis(2000);
+            reached || expired
+        }
+        None => true,
+    }
+}
+
+fn sync_stream_client_cookies(cookie_file: Option<&Path>) {
+    let auth = cookie_file.and_then(|p| {
+        let text = std::fs::read_to_string(p).ok()?;
+        AuthCookies::from_netscape_text(&text)
+    });
+    shared_stream_client().set_auth_cookies(auth);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_mpv_fallback<'a>(
+    slot: &'a mut Option<(PlayerHandle, std::sync::mpsc::Receiver<PlayerEvent>)>,
+    config: &PlayerConfig,
+    st: &AudioStatus,
+    events: &Sender<AudioEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    high_quality: bool,
+) -> Option<&'a mut (PlayerHandle, std::sync::mpsc::Receiver<PlayerEvent>)> {
+    if slot.is_none() {
+        let mut cfg = config.clone();
+        cfg.initial_volume = mpv_volume(st, f32::from_bits(st.volume.load(Ordering::Relaxed)));
+        let resolve_backend = build_fast_resolve_backend(&cfg);
+        match PlayerHandle::spawn_with_backend(cfg, resolve_backend) {
+            Ok((player, rx)) => {
+                let _ = player.set_high_quality(high_quality);
+                if let Ok(d) = st.dsp.lock() {
+                    let af = build_mpv_af(
+                        d.eq_on,
+                        &d.eq_gains,
+                        d.eq_no_clip,
+                        d.stereo,
+                        d.reverb_amount,
+                        d.reverb_room,
+                        d.normalize,
+                    );
+                    if !af.is_empty() {
+                        let _ = player.set_audio_filter(af);
+                    }
+                    let _ = player.set_playback_speed(f64::from(d.speed), d.keep_pitch);
+                }
+                *slot = Some((player, rx));
+            }
+            Err(e) => {
+                let _ = events.send(AudioEvent::Error(format!("mpv fallback init failed: {e}")));
+                wake();
+                return None;
+            }
+        }
+    }
+    slot.as_mut()
+}
+
 pub fn spawn(
     volume: f32,
     log_volume: bool,
     device: Destination,
     events: Sender<AudioEvent>,
-    wake: impl Fn() + Send + 'static,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> AudioHandle {
     let (tx, rx) = unbounded();
     if let Ok(mut slot) = ACTIVE_AUDIO_TX.get_or_init(|| Mutex::new(None)).lock() {
@@ -615,6 +728,7 @@ pub fn spawn(
     status.norm_db.store(f32::NAN.to_bits(), Ordering::Relaxed);
     status.log_volume.store(log_volume, Ordering::Relaxed);
     let st = status.clone();
+    let wake_arc: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
 
     std::thread::Builder::new()
         .name("yourust-audio".into())
@@ -631,7 +745,7 @@ pub fn spawn(
                 initial_volume: mpv_volume(&st, volume),
                 yt_dlp_path: bundled_yt_dlp,
                 audio_only: true,
-                initial_audio_device,
+                initial_audio_device: initial_audio_device.clone(),
                 cache_dir: Some(crate::data_dir().join("ytdlp-cache")),
                 enable_prefetch: true,
                 ..Default::default()
@@ -646,24 +760,46 @@ pub fn spawn(
                 }
             });
             config.cookie_file = temp_cookie_guard.as_ref().map(|c| c.path().to_path_buf());
+            sync_stream_client_cookies(config.cookie_file.as_deref());
 
-            let resolve_backend = build_fast_resolve_backend(&config);
-            let (player, player_rx) =
-                match PlayerHandle::spawn_with_backend(config, resolve_backend) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        let _ = events.send(AudioEvent::Error(format!("mpv init failed: {e}")));
-                        wake();
-                        return;
+            // Dedicated single-thread background prefetcher warming fMP4 audio+video caches.
+            let (prefetch_tx, prefetch_rx) = unbounded::<Vec<String>>();
+            let _prefetch_thread = std::thread::Builder::new()
+                .name("yourust-audio-prefetch".into())
+                .spawn(move || {
+                    let client = shared_stream_client();
+                    while let Ok(urls) = prefetch_rx.recv() {
+                        for url in urls.into_iter().take(2) {
+                            let id = extract_youtube_video_id(&url).unwrap_or(url);
+                            if !id.trim().is_empty() {
+                                let _ = client.resolve_audio_fmp4(&id);
+                            }
+                        }
                     }
-                };
+                });
+
+            #[cfg(windows)]
+            let native = match native::NativeAudioEngine::spawn(
+                Arc::clone(&st),
+                events.clone(),
+                Arc::clone(&wake_arc),
+                initial_audio_device,
+            ) {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    warn!("Native WASAPI/MF engine failed to init ({err}); will use libmpv2");
+                    None
+                }
+            };
+
+            let mut mpv: Option<(PlayerHandle, std::sync::mpsc::Receiver<PlayerEvent>)> = None;
+            let mut using_mpv_for_track = native.as_ref().is_none_or(|e| !e.is_healthy());
+            let mut high_quality = shared_stream_client().high_quality();
 
             let mut active_gen: u64 = 0;
             let mut started_emitted = false;
             let mut seek_guard: Option<(Duration, Instant)> = None;
-            let mut playing_since: Option<Instant> = None;
             let mut sleep_at: Option<Instant> = None;
-
             let mut pending_cmd: Option<AudioCmd> = None;
 
             loop {
@@ -677,63 +813,147 @@ pub fn spawn(
                         } => {
                             active_gen = generation;
                             started_emitted = false;
-                            playing_since = None;
                             seek_guard = (!at.is_zero()).then(|| (at, Instant::now()));
                             st.wanted_gen.store(generation, Ordering::Release);
                             st.set_position(at.as_millis() as u64);
                             st.playing.store(false, Ordering::Relaxed);
-                            let url = format!("https://music.youtube.com/watch?v={video_id}");
-                            let item = QueueItem::from_url(url).with_id(video_id).with_title(title);
-                            let start_secs = (!at.is_zero()).then(|| at.as_secs_f64());
-                            if let Err(e) = player.play_track_at(item, start_secs) {
-                                let _ = events.send(AudioEvent::Error(e.to_string()));
-                                wake();
+
+                            #[cfg(windows)]
+                            if let Some(ref engine) = native
+                                && engine.is_healthy()
+                            {
+                                using_mpv_for_track = false;
+                                if let Some((player, _)) = mpv.as_ref() {
+                                    let _ = player.stop();
+                                }
+                                engine.play(generation, video_id, title, at);
+                                continue;
+                            }
+
+                            using_mpv_for_track = true;
+                            if let Some((player, _)) = ensure_mpv_fallback(
+                                &mut mpv,
+                                &config,
+                                &st,
+                                &events,
+                                &wake_arc,
+                                high_quality,
+                            ) {
+                                let url = format!("https://music.youtube.com/watch?v={video_id}");
+                                let item =
+                                    QueueItem::from_url(url).with_id(video_id).with_title(title);
+                                let start_secs = (!at.is_zero()).then(|| at.as_secs_f64());
+                                if let Err(e) = player.play_track_at(item, start_secs) {
+                                    let _ = events.send(AudioEvent::Error(e.to_string()));
+                                    wake_arc();
+                                }
                             }
                         }
                         AudioCmd::Prefetch(urls) => {
-                            let _ = player.prefetch_urls(urls);
+                            let _ = prefetch_tx.send(urls.clone());
+                            if let Some((player, _)) = mpv.as_ref() {
+                                let _ = player.prefetch_urls(urls);
+                            }
                         }
                         AudioCmd::SetCookieFile(path) => {
-                            let _ = player.set_cookie_file(path);
+                            config.cookie_file = path.clone();
+                            sync_stream_client_cookies(config.cookie_file.as_deref());
+                            if let Some((player, _)) = mpv.as_ref() {
+                                let _ = player.set_cookie_file(path);
+                            }
+                        }
+                        AudioCmd::SetHighQuality(on) => {
+                            high_quality = on;
+                            shared_stream_client().set_high_quality(on);
+                            if let Some((player, _)) = mpv.as_ref() {
+                                let _ = player.set_high_quality(on);
+                            }
                         }
                         AudioCmd::Pause => {
                             st.playing.store(false, Ordering::Relaxed);
-                            let _ = player.pause();
-                            wake();
+                            if using_mpv_for_track {
+                                if let Some((player, _)) = mpv.as_ref() {
+                                    let _ = player.pause();
+                                }
+                            } else {
+                                #[cfg(windows)]
+                                if let Some(ref engine) = native {
+                                    engine.pause();
+                                }
+                            }
+                            wake_arc();
                         }
                         AudioCmd::Resume => {
-                            let _ = player.resume();
-                            wake();
+                            st.set_position(st.position_ms.load(Ordering::Relaxed));
+                            if using_mpv_for_track {
+                                if let Some((player, _)) = mpv.as_ref() {
+                                    let _ = player.resume();
+                                }
+                            } else {
+                                st.playing.store(true, Ordering::Relaxed);
+                                #[cfg(windows)]
+                                if let Some(ref engine) = native {
+                                    engine.resume();
+                                }
+                            }
+                            wake_arc();
                         }
                         AudioCmd::Stop | AudioCmd::Handoff => {
                             active_gen = 0;
                             seek_guard = None;
-                            playing_since = None;
                             st.playing.store(false, Ordering::Relaxed);
-                            let _ = player.stop();
-                            wake();
+                            #[cfg(windows)]
+                            if let Some(ref engine) = native {
+                                engine.stop();
+                            }
+                            if let Some((player, _)) = mpv.as_ref() {
+                                let _ = player.stop();
+                            }
+                            wake_arc();
                         }
                         AudioCmd::Seek(at) => {
-                            seek_guard = None;
+                            seek_guard = Some((at, Instant::now()));
                             st.set_position(at.as_millis() as u64);
-                            let _ = player.seek_absolute(at.as_secs_f64());
-                            wake();
+                            if using_mpv_for_track {
+                                if let Some((player, _)) = mpv.as_ref() {
+                                    let _ = player.seek_absolute(at.as_secs_f64());
+                                }
+                            } else {
+                                #[cfg(windows)]
+                                if let Some(ref engine) = native {
+                                    engine.seek(active_gen, at);
+                                }
+                            }
+                            wake_arc();
                         }
                         AudioCmd::SeekLive { pos, at } => {
-                            seek_guard = None;
                             let target = pos + at.elapsed();
+                            seek_guard = Some((target, Instant::now()));
                             st.set_position(target.as_millis() as u64);
-                            let _ = player.seek_absolute(target.as_secs_f64());
-                            wake();
+                            if using_mpv_for_track {
+                                if let Some((player, _)) = mpv.as_ref() {
+                                    let _ = player.seek_absolute(target.as_secs_f64());
+                                }
+                            } else {
+                                #[cfg(windows)]
+                                if let Some(ref engine) = native {
+                                    engine.seek(active_gen, target);
+                                }
+                            }
+                            wake_arc();
                         }
                         AudioCmd::Volume(v) => {
-                            let _ = player.set_volume(mpv_volume(&st, v));
+                            if let Some((player, _)) = mpv.as_ref() {
+                                let _ = player.set_volume(mpv_volume(&st, v));
+                            }
                         }
                         AudioCmd::SleepAt(at) => {
                             sleep_at = at;
                         }
                         AudioCmd::SyncDsp => {
-                            if let Ok(d) = st.dsp.lock() {
+                            if let Some((player, _)) = mpv.as_ref()
+                                && let Ok(d) = st.dsp.lock()
+                            {
                                 let af = build_mpv_af(
                                     d.eq_on,
                                     &d.eq_gains,
@@ -748,103 +968,165 @@ pub fn spawn(
                             }
                         }
                         AudioCmd::SetDestination(dest) => match dest {
-                            Destination::Local(None) => {
-                                let _ = player.set_audio_device(None);
-                            }
-                            Destination::Local(Some(id)) => {
-                                let _ = player.set_audio_device(Some(id));
+                            Destination::Local(dev) => {
+                                let cleaned = dev.filter(|s| !s.trim().is_empty());
+                                config.initial_audio_device = cleaned.clone();
+                                #[cfg(windows)]
+                                if let Some(ref engine) = native {
+                                    engine.set_device(cleaned.clone());
+                                }
+                                if let Some((player, _)) = mpv.as_ref() {
+                                    let _ = player.set_audio_device(cleaned);
+                                }
                             }
                             Destination::Remote { .. } => {}
                         },
                         AudioCmd::ListDevices(reply) => {
-                            let devices = player
-                                .list_audio_devices()
-                                .into_iter()
-                                .map(|d| OutputDevice {
-                                    id: d.id,
-                                    name: d.name,
-                                })
-                                .collect();
-                            let _ = reply.send(devices);
+                            #[cfg(windows)]
+                            {
+                                let _ = reply.send(wasapi::list_wasapi_devices());
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let devices = mpv
+                                    .as_ref()
+                                    .map(|(player, _)| {
+                                        player
+                                            .list_audio_devices()
+                                            .into_iter()
+                                            .map(|d| OutputDevice {
+                                                id: d.id,
+                                                name: d.name,
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let _ = reply.send(devices);
+                            }
                         }
                         AudioCmd::ClearNext | AudioCmd::Warm => {}
                     }
                 }
 
-                while let Ok(ev) = player_rx.try_recv() {
-                    match ev {
-                        PlayerEvent::StateChanged(PlaybackState::Playing) => {
-                            st.playing.store(true, Ordering::Relaxed);
-                            if active_gen != 0 {
-                                st.started_gen.store(active_gen, Ordering::Release);
-                                if !started_emitted {
-                                    started_emitted = true;
-                                    playing_since = Some(Instant::now());
-                                    let _ = events.send(AudioEvent::Started {
-                                        generation: active_gen,
-                                    });
+                #[cfg(windows)]
+                if let Some(ref engine) = native {
+                    while let Ok(ev) = engine.fallback_rx.try_recv() {
+                        match ev {
+                            native::NativeEngineEvent::FallbackToMpv {
+                                generation,
+                                video_id,
+                                title,
+                                at,
+                                reason,
+                            } => {
+                                if generation == active_gen && generation != 0 {
+                                    warn!(
+                                        "native audio fallback -> libmpv2 for {video_id}: {reason}"
+                                    );
+                                    using_mpv_for_track = true;
+                                    if let Some((player, _)) = ensure_mpv_fallback(
+                                        &mut mpv,
+                                        &config,
+                                        &st,
+                                        &events,
+                                        &wake_arc,
+                                        high_quality,
+                                    ) {
+                                        let url =
+                                            format!("https://music.youtube.com/watch?v={video_id}");
+                                        let item = QueueItem::from_url(url)
+                                            .with_id(video_id)
+                                            .with_title(title);
+                                        let start_secs = (!at.is_zero()).then(|| at.as_secs_f64());
+                                        if let Err(e) = player.play_track_at(item, start_secs) {
+                                            let _ = events.send(AudioEvent::Error(e.to_string()));
+                                            wake_arc();
+                                        }
+                                    }
                                 }
                             }
-                            wake();
                         }
-                        PlayerEvent::StateChanged(
-                            PlaybackState::Paused | PlaybackState::Stopped,
-                        ) => {
-                            st.playing.store(false, Ordering::Relaxed);
-                            wake();
+                    }
+                }
+
+                if let Some((_, ref player_rx)) = mpv {
+                    while let Ok(ev) = player_rx.try_recv() {
+                        if !using_mpv_for_track {
+                            continue;
                         }
-                        PlayerEvent::StateChanged(PlaybackState::Buffering) => {}
-                        PlayerEvent::TrackStarted { duration_secs, .. } => {
-                            if let Some(d) = duration_secs.filter(|d| *d > 0.0) {
-                                let ms = (d * 1000.0) as u64;
-                                st.stream_ms.store(ms, Ordering::Relaxed);
-                                st.duration_ms.store(ms, Ordering::Relaxed);
+                        match ev {
+                            PlayerEvent::StateChanged(PlaybackState::Playing) => {
+                                st.playing.store(true, Ordering::Relaxed);
+                                if active_gen != 0 {
+                                    st.started_gen.store(active_gen, Ordering::Release);
+                                    if !started_emitted {
+                                        started_emitted = true;
+                                        let _ = events.send(AudioEvent::Started {
+                                            generation: active_gen,
+                                        });
+                                    }
+                                }
+                                wake_arc();
                             }
-                            wake();
-                        }
-                        PlayerEvent::Position {
-                            position_secs,
-                            duration_secs,
-                        } => {
-                            let pos_s = position_secs.max(0.0);
-                            if let Some((target, _)) = seek_guard {
-                                let reached = (pos_s - target.as_secs_f64()).abs() <= 2.0;
-                                let expired = playing_since
-                                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500));
-                                if reached || expired {
-                                    seek_guard = None;
+                            PlayerEvent::StateChanged(
+                                PlaybackState::Paused | PlaybackState::Stopped,
+                            ) => {
+                                st.playing.store(false, Ordering::Relaxed);
+                                wake_arc();
+                            }
+                            PlayerEvent::StateChanged(PlaybackState::Buffering) => {}
+                            PlayerEvent::TrackStarted { duration_secs, .. } => {
+                                if let Some(d) = duration_secs.filter(|d| *d > 0.0) {
+                                    let ms = (d * 1000.0) as u64;
+                                    st.stream_ms.store(ms, Ordering::Relaxed);
+                                    st.duration_ms.store(ms, Ordering::Relaxed);
+                                }
+                                wake_arc();
+                            }
+                            PlayerEvent::Position {
+                                position_secs,
+                                duration_secs,
+                            } => {
+                                let pos_s = position_secs.max(0.0);
+                                if let Some((target, guard_at)) = seek_guard {
+                                    if should_accept_position(
+                                        pos_s,
+                                        Some((target, guard_at.elapsed())),
+                                    ) {
+                                        seek_guard = None;
+                                        st.set_position((pos_s * 1000.0) as u64);
+                                    }
+                                } else {
                                     st.set_position((pos_s * 1000.0) as u64);
                                 }
-                            } else {
-                                st.set_position((pos_s * 1000.0) as u64);
+                                if let Some(d) = duration_secs.filter(|d| *d > 0.0) {
+                                    let ms = (d * 1000.0) as u64;
+                                    st.stream_ms.store(ms, Ordering::Relaxed);
+                                    st.duration_ms.store(ms, Ordering::Relaxed);
+                                }
+                                wake_arc();
                             }
-                            if let Some(d) = duration_secs.filter(|d| *d > 0.0) {
-                                let ms = (d * 1000.0) as u64;
-                                st.stream_ms.store(ms, Ordering::Relaxed);
-                                st.duration_ms.store(ms, Ordering::Relaxed);
+                            PlayerEvent::TrackEnded { reason, .. } => {
+                                st.playing.store(false, Ordering::Relaxed);
+                                if active_gen != 0 && reason == EndReason::Eof {
+                                    let generation = active_gen;
+                                    active_gen = 0;
+                                    let _ = events.send(AudioEvent::Finished { generation });
+                                }
+                                wake_arc();
                             }
-                            wake();
-                        }
-                        PlayerEvent::TrackEnded { reason, .. } => {
-                            st.playing.store(false, Ordering::Relaxed);
-                            if active_gen != 0 && reason == EndReason::Eof {
-                                let generation = active_gen;
-                                active_gen = 0;
-                                let _ = events.send(AudioEvent::Finished { generation });
+                            PlayerEvent::Error(err) => {
+                                st.playing.store(false, Ordering::Relaxed);
+                                let _ = events.send(AudioEvent::Error(err));
+                                wake_arc();
                             }
-                            wake();
+                            PlayerEvent::VolumeChanged(_)
+                            | PlayerEvent::QueueChanged { .. }
+                            | PlayerEvent::QueueRetained { .. }
+                            | PlayerEvent::RepeatOnceConsumed
+                            | PlayerEvent::StreamResolved { .. }
+                            | PlayerEvent::MediaModeChanged(_) => {}
                         }
-                        PlayerEvent::Error(err) => {
-                            st.playing.store(false, Ordering::Relaxed);
-                            let _ = events.send(AudioEvent::Error(err));
-                            wake();
-                        }
-                        PlayerEvent::VolumeChanged(_)
-                        | PlayerEvent::QueueChanged { .. }
-                        | PlayerEvent::QueueRetained { .. }
-                        | PlayerEvent::RepeatOnceConsumed
-                        | PlayerEvent::StreamResolved { .. }
-                        | PlayerEvent::MediaModeChanged(_) => {}
                     }
                 }
 
@@ -853,18 +1135,28 @@ pub fn spawn(
                 {
                     sleep_at = None;
                     st.playing.store(false, Ordering::Relaxed);
-                    let _ = player.pause();
-                    wake();
+                    if using_mpv_for_track {
+                        if let Some((player, _)) = mpv.as_ref() {
+                            let _ = player.pause();
+                        }
+                    } else {
+                        #[cfg(windows)]
+                        if let Some(ref engine) = native {
+                            engine.pause();
+                        }
+                    }
+                    wake_arc();
                 }
 
-                if st.playing.load(Ordering::Relaxed) || active_gen != 0 {
-                    std::thread::sleep(Duration::from_millis(20));
+                let wait = if st.playing.load(Ordering::Relaxed) || active_gen != 0 {
+                    Duration::from_millis(20)
                 } else {
-                    match rx.recv_timeout(Duration::from_millis(120)) {
-                        Ok(cmd) => pending_cmd = Some(cmd),
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    }
+                    Duration::from_millis(120)
+                };
+                match rx.recv_timeout(wait) {
+                    Ok(cmd) => pending_cmd = Some(cmd),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                 }
             }
         })
@@ -938,5 +1230,23 @@ mod dsp_tests {
         assert_eq!(mpv_volume(&status, linear_slider), 50);
         status.log_volume.store(true, Ordering::Relaxed);
         assert_eq!(mpv_volume(&status, linear_slider.cbrt()), 50);
+    }
+
+    #[test]
+    fn seek_guard_rejects_stale_pre_seek_positions_and_accepts_target_or_timeout() {
+        let target = Duration::from_secs_f64(607.8);
+        assert!(!should_accept_position(
+            100.1,
+            Some((target, Duration::from_millis(100))),
+        ));
+        assert!(should_accept_position(
+            607.9,
+            Some((target, Duration::from_millis(100))),
+        ));
+        assert!(should_accept_position(
+            600.0,
+            Some((target, Duration::from_millis(2100))),
+        ));
+        assert!(should_accept_position(12.0, None));
     }
 }

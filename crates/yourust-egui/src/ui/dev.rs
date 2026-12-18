@@ -11,7 +11,9 @@ impl App {
     /// long, and logs how many it has skipped: memory over many song changes (#107).
     pub(super) fn dev_skip(&mut self, ctx: &egui::Context, now: f64) {
         use std::sync::Mutex;
-        let Some(every) = dev_var("YTM_SKIP").and_then(|v| v.parse::<f64>().ok()) else { return };
+        let Some(every) = dev_var("YTM_SKIP").and_then(|v| v.parse::<f64>().ok()) else {
+            return;
+        };
         // When the current song started playing, and how many songs have been skipped.
         static STATE: Mutex<(Option<f64>, usize)> = Mutex::new((None, 0));
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -31,12 +33,21 @@ impl App {
     /// Dev hook: `YTM_THEME_TOUR=<secs>` steps through every theme preset from
     /// `YTM_SCREENSHOT_AT`, saving `<YTM_SCREENSHOT stem>_<id>.png` for each, then exits.
     pub(super) fn theme_tour(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(path) = dev_var("YTM_SCREENSHOT").map(std::path::PathBuf::from) else { return };
-        let at: f64 = dev_var("YTM_SCREENSHOT_AT").and_then(|v| v.parse().ok()).unwrap_or(8.0);
-        let step: f64 = dev_var("YTM_THEME_TOUR").and_then(|v| v.parse().ok()).unwrap_or(3.0);
+        let Some(path) = dev_var("YTM_SCREENSHOT").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let at: f64 = dev_var("YTM_SCREENSHOT_AT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8.0);
+        let step: f64 = dev_var("YTM_THEME_TOUR")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3.0);
         // YTM_TOUR_ONLY=id,id limits the tour to those presets.
         let only = dev_var("YTM_TOUR_ONLY").unwrap_or_default();
-        let all: Vec<&crate::preset::Preset> = crate::preset::all().iter().filter(|p| only.is_empty() || only.split(',').any(|o| o == p.id)).collect();
+        let all: Vec<&crate::preset::Preset> = crate::preset::all()
+            .iter()
+            .filter(|p| only.is_empty() || only.split(',').any(|o| o == p.id))
+            .collect();
         ctx.request_repaint_after(Duration::from_millis(100));
         if now < at {
             return;
@@ -58,12 +69,16 @@ impl App {
         if n < all.len() && requested != n && in_slot > step * 0.8 {
             ctx.data_mut(|d| d.insert_temp(shot_id, n));
             let id = all[n].id.clone();
-            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
             let out = path.with_file_name(format!("{stem}_{n:02}_{id}.png"));
             ctx.request_screenshot(move |img| {
                 let [w, h] = img.size;
                 let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|im| im.save(&out)) {
+                match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|im| im.save(&out))
+                {
                     Some(Ok(())) => log::info!("tour screenshot saved: {id}"),
                     other => log::warn!("tour screenshot failed: {other:?}"),
                 }
@@ -78,10 +93,15 @@ impl App {
 /// (in memory, so saving doesn't slow them) and then writes `<stem>_<i>_<ms>.png`,
 /// `ms` being each frame's time: a filmstrip of an animation and its frame pacing.
 pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
-    let Some(path) = dev_var("YTM_SCREENSHOT") else { return };
-    let at: f64 = dev_var("YTM_SCREENSHOT_AT").and_then(|v| v.parse().ok()).unwrap_or(8.0);
+    let Some(path) = dev_var("YTM_SCREENSHOT") else {
+        return;
+    };
+    let at: f64 = dev_var("YTM_SCREENSHOT_AT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8.0);
     if let Some(n) = dev_var("YTM_SCREENSHOT_BURST").and_then(|v| v.parse::<usize>().ok()) {
-        static FRAMES: std::sync::Mutex<Vec<(f64, Arc<egui::ColorImage>)>> = std::sync::Mutex::new(Vec::new());
+        static FRAMES: std::sync::Mutex<Vec<(f64, Arc<egui::ColorImage>)>> =
+            std::sync::Mutex::new(Vec::new());
         static REQUESTED: AtomicUsize = AtomicUsize::new(0);
         static DONE: AtomicBool = AtomicBool::new(false);
         if DONE.load(Ordering::Relaxed) {
@@ -106,7 +126,11 @@ pub(super) fn dev_screenshot(ctx: &egui::Context, now: f64) {
                 for (i, (t, img)) in shots.iter().enumerate() {
                     let [w, h] = img.size;
                     let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                    let out = path.with_file_name(format!("{}_{i:03}_{:04}.png", path.file_stem().unwrap_or_default().to_string_lossy(), ((t - t0) * 1000.0) as u32));
+                    let out = path.with_file_name(format!(
+                        "{}_{i:03}_{:04}.png",
+                        path.file_stem().unwrap_or_default().to_string_lossy(),
+                        ((t - t0) * 1000.0) as u32
+                    ));
                     if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
                         let _ = img.save(out);
                     }
@@ -149,33 +173,69 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         Shot(&'static str),
         Quit,
     }
-    let Some(script) = dev_var("YTM_SCRIPT") else { return };
+    let Some(script) = dev_var("YTM_SCRIPT") else {
+        return;
+    };
     static START: OnceLock<Instant> = OnceLock::new();
     static STEPS: OnceLock<Vec<(f64, Step)>> = OnceLock::new();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let steps = STEPS.get_or_init(|| {
-        let point = |v: &str| v.split_once(',').and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?)));
-        let button = |kind: &str| if kind.starts_with('m') { egui::PointerButton::Middle } else { egui::PointerButton::Primary };
+        let point = |v: &str| {
+            v.split_once(',')
+                .and_then(|(x, y)| Some(egui::pos2(x.parse().ok()?, y.parse().ok()?)))
+        };
+        let button = |kind: &str| {
+            if kind.starts_with('m') {
+                egui::PointerButton::Middle
+            } else {
+                egui::PointerButton::Primary
+            }
+        };
         let mut steps = Vec::new();
         for step in script.split(';') {
             let mut parts = step.splitn(3, ':');
-            let (Some(at), Some(kind)) = (parts.next().and_then(|t| t.trim().parse::<f64>().ok()), parts.next()) else { continue };
+            let (Some(at), Some(kind)) = (
+                parts.next().and_then(|t| t.trim().parse::<f64>().ok()),
+                parts.next(),
+            ) else {
+                continue;
+            };
             let value = parts.next().unwrap_or("");
             match (kind, point(value)) {
                 ("m", Some(p)) => steps.push((at, Step::Move(p))),
-                ("c", Some(p)) => steps.extend([(at, Step::Move(p)), (at + 0.2, Step::Press(p, egui::PointerButton::Primary, true)), (at + 0.3, Step::Press(p, egui::PointerButton::Primary, false))]),
+                ("c", Some(p)) => steps.extend([
+                    (at, Step::Move(p)),
+                    (at + 0.2, Step::Press(p, egui::PointerButton::Primary, true)),
+                    (
+                        at + 0.3,
+                        Step::Press(p, egui::PointerButton::Primary, false),
+                    ),
+                ]),
                 // Press and let go as two steps, with moves between them: a drag.
-                ("d" | "md", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), true))]),
-                ("u" | "mu", Some(p)) => steps.extend([(at, Step::Move(p)), (at, Step::Press(p, button(kind), false))]),
+                ("d" | "md", Some(p)) => steps.extend([
+                    (at, Step::Move(p)),
+                    (at, Step::Press(p, button(kind), true)),
+                ]),
+                ("u" | "mu", Some(p)) => steps.extend([
+                    (at, Step::Move(p)),
+                    (at, Step::Press(p, button(kind), false)),
+                ]),
                 ("r", Some(p)) => steps.push((at, Step::Resize(p))),
                 ("t", _) => steps.push((at, Step::Text(value))),
                 ("k", _) if let Some(key) = script_key(value) => steps.push((at, Step::Key(key))),
-                ("w", _) if value.parse::<f32>().is_ok() => steps.push((at, Step::Wheel(value.parse().unwrap_or(0.0)))),
+                ("w", _) if value.parse::<f32>().is_ok() => {
+                    steps.push((at, Step::Wheel(value.parse().unwrap_or(0.0))))
+                }
                 ("f", _) if value.parse::<f32>().is_ok() => {
                     // 6 moves 20 ms apart, then the fingers lift (Wayland's axis stop).
                     let n: f32 = value.parse().unwrap_or(0.0);
                     steps.push((at, Step::Swipe(egui::TouchPhase::Start, n / 6.0)));
-                    steps.extend((1..6).map(|i| (at + 0.02 * f64::from(i), Step::Swipe(egui::TouchPhase::Move, n / 6.0))));
+                    steps.extend((1..6).map(|i| {
+                        (
+                            at + 0.02 * f64::from(i),
+                            Step::Swipe(egui::TouchPhase::Move, n / 6.0),
+                        )
+                    }));
                     steps.push((at + 0.11, Step::Swipe(egui::TouchPhase::End, 0.0)));
                 }
                 ("s", _) => steps.push((at, Step::Shot(value))),
@@ -192,23 +252,49 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
         next += 1;
         match step {
             Step::Move(p) => raw.events.push(egui::Event::PointerMoved(*p)),
-            Step::Press(p, button, pressed) => raw.events.push(egui::Event::PointerButton { pos: *p, button: *button, pressed: *pressed, modifiers: egui::Modifiers::NONE }),
+            Step::Press(p, button, pressed) => raw.events.push(egui::Event::PointerButton {
+                pos: *p,
+                button: *button,
+                pressed: *pressed,
+                modifiers: egui::Modifiers::NONE,
+            }),
             Step::Resize(p) => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(p.to_vec2())),
             Step::Text(text) => raw.events.push(egui::Event::Text((*text).to_owned())),
             // Positive scrolls down, in lines.
-            Step::Wheel(n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -*n), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Wheel }),
-            Step::Swipe(phase, n) => raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -*n), phase: *phase, modifiers: egui::Modifiers::NONE, source: egui::MouseWheelSource::Unknown }),
+            Step::Wheel(n) => raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -*n),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            }),
+            Step::Swipe(phase, n) => raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -*n),
+                phase: *phase,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Unknown,
+            }),
             Step::Key(key) => {
                 for pressed in [true, false] {
-                    raw.events.push(egui::Event::Key { key: *key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                    raw.events.push(egui::Event::Key {
+                        key: *key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
                 }
             }
             Step::Shot(name) => {
-                let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or(".")).join(shot_file(name));
+                let path = std::path::Path::new(dev_var("YTM_SCRIPT_DIR").unwrap_or("."))
+                    .join(shot_file(name));
                 ctx.request_screenshot(move |img| {
                     let [w, h] = img.size;
                     let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-                    if let Some(Err(e)) = image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|i| i.save(&path)) {
+                    if let Some(Err(e)) =
+                        image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|i| i.save(&path))
+                    {
                         log::warn!("screenshot failed: {e}");
                     }
                 });
@@ -234,7 +320,11 @@ pub(super) fn dev_script(ctx: &egui::Context, raw: &mut egui::RawInput) {
 
 /// `YTM_SCRIPT`'s `s:<name>`, as a file: `.png` added unless it's there already (#362).
 fn shot_file(name: &str) -> String {
-    if name.ends_with(".png") { name.to_owned() } else { format!("{name}.png") }
+    if name.ends_with(".png") {
+        name.to_owned()
+    } else {
+        format!("{name}.png")
+    }
 }
 
 /// `YTM_SCRIPT`'s `k:<key>`: a key by egui's name for it, the first letter in either case.
@@ -242,14 +332,19 @@ fn shot_file(name: &str) -> String {
 fn script_key(name: &str) -> Option<egui::Key> {
     let mut chars = name.chars();
     let first = chars.next()?;
-    egui::Key::from_name(name).or_else(|| egui::Key::from_name(&format!("{}{}", first.to_uppercase(), chars.as_str())))
+    egui::Key::from_name(name)
+        .or_else(|| egui::Key::from_name(&format!("{}{}", first.to_uppercase(), chars.as_str())))
 }
 
 /// A `YTM_*` dev hook, read once: several are checked every frame.
 pub(super) fn dev_var(name: &str) -> Option<&'static str> {
-    static VARS: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+    static VARS: std::sync::OnceLock<std::collections::HashMap<String, String>> =
+        std::sync::OnceLock::new();
     VARS.get_or_init(|| {
-        std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).filter(|(k, _)| k.starts_with("YTM_")).collect()
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| k.starts_with("YTM_"))
+            .collect()
     })
     .get(name)
     .map(String::as_str)
@@ -264,7 +359,9 @@ pub(super) fn dev_probe(ctx: &egui::Context) {
         return;
     }
     static LAST: Mutex<Option<egui::Pos2>> = Mutex::new(None);
-    let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+    let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
     {
         let mut last = LAST.lock().unwrap();
         if *last == Some(p) {
@@ -272,10 +369,31 @@ pub(super) fn dev_probe(ctx: &egui::Context) {
         }
         *last = Some(p);
     }
-    let (hovered, under) = ctx.viewport(|v| (v.interact_widgets.hovered.clone(), v.interact_widgets.contains_pointer.len()));
-    let names = ["main", "main-over", "band-back", "capsule-back", "now-playing", "queue-float"];
-    let title = names.iter().any(|n| hovered.contains(&egui::Id::unique(("titlebar-drag", *n)))) || hovered.contains(&egui::Id::unique("np-full-top"));
-    log::info!("probe {:.0},{:.0}: title bar {}, {} hovered, {under} under", p.x, p.y, if title { "yes" } else { "NO" }, hovered.len());
+    let (hovered, under) = ctx.viewport(|v| {
+        (
+            v.interact_widgets.hovered.clone(),
+            v.interact_widgets.contains_pointer.len(),
+        )
+    });
+    let names = [
+        "main",
+        "main-over",
+        "band-back",
+        "capsule-back",
+        "now-playing",
+        "queue-float",
+    ];
+    let title = names
+        .iter()
+        .any(|n| hovered.contains(&egui::Id::unique(("titlebar-drag", *n))))
+        || hovered.contains(&egui::Id::unique("np-full-top"));
+    log::info!(
+        "probe {:.0},{:.0}: title bar {}, {} hovered, {under} under",
+        p.x,
+        p.y,
+        if title { "yes" } else { "NO" },
+        hovered.len()
+    );
 }
 
 /// Dev hook: `YTM_MEM=<secs>` logs, that often, what the app's own caches hold: GPU
@@ -284,7 +402,9 @@ pub(super) fn dev_probe(ctx: &egui::Context) {
 /// Manager, `Get-Process`).
 pub(super) fn dev_memory(ctx: &egui::Context, now: f64) {
     use std::sync::Mutex;
-    let Some(every) = dev_var("YTM_MEM").and_then(|v| v.parse::<f64>().ok()) else { return };
+    let Some(every) = dev_var("YTM_MEM").and_then(|v| v.parse::<f64>().ok()) else {
+        return;
+    };
     static LAST: Mutex<f64> = Mutex::new(f64::NEG_INFINITY);
     {
         let mut last = LAST.lock().unwrap();
@@ -298,10 +418,17 @@ pub(super) fn dev_memory(ctx: &egui::Context, now: f64) {
     let (count, textures, biggest) = {
         let tm = ctx.tex_manager();
         let tm = tm.read();
-        let mut all: Vec<(usize, String)> = tm.allocated().map(|(_, m)| (m.bytes_used(), m.name.clone())).collect();
+        let mut all: Vec<(usize, String)> = tm
+            .allocated()
+            .map(|(_, m)| (m.bytes_used(), m.name.clone()))
+            .collect();
         all.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let total = all.iter().map(|a| a.0).sum::<usize>();
-        let top: Vec<String> = all.iter().take(3).map(|(b, n)| format!("{} {:.1}", n.chars().take(48).collect::<String>(), mb(*b))).collect();
+        let top: Vec<String> = all
+            .iter()
+            .take(3)
+            .map(|(b, n)| format!("{} {:.1}", n.chars().take(48).collect::<String>(), mb(*b)))
+            .collect();
         (all.len(), total, top.join(", "))
     };
     let atlas = ctx.fonts(|f| f.font_image_size());
@@ -325,14 +452,22 @@ pub(super) fn dev_memory(ctx: &egui::Context, now: f64) {
 /// The process's resident memory as Linux counts it (`; VmRSS … RssAnon … RssFile …`), so
 /// the `YTM_MEM` line alone shows whether it's growing; empty elsewhere.
 fn process_memory() -> String {
-    let status = if cfg!(target_os = "linux") { std::fs::read_to_string("/proc/self/status").unwrap_or_default() } else { String::new() };
+    let status = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/self/status").unwrap_or_default()
+    } else {
+        String::new()
+    };
     let fields: Vec<String> = status
         .lines()
         .filter_map(|l| l.split_once(':'))
         .filter(|(k, _)| matches!(*k, "VmRSS" | "RssAnon" | "RssFile"))
         .map(|(k, v)| format!("{k} {}", v.trim()))
         .collect();
-    if fields.is_empty() { String::new() } else { format!("; {}", fields.join(", ")) }
+    if fields.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", fields.join(", "))
+    }
 }
 
 #[cfg(test)]

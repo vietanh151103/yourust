@@ -2,8 +2,8 @@
 
 use crate::queue::{PlayQueue, QueueEdit, QueueItem, RepeatMode};
 use crate::resolver::{
-    needs_stream_resolution, MediaMode, ResolveBackend, ResolveOutcome, ResolvedStream,
-    StreamResolver, DEFAULT_PREFETCH_INTERVAL,
+    extract_stream_itag, needs_stream_resolution, MediaMode, ResolveBackend, ResolveOutcome,
+    ResolvedStream, StreamResolver, DEFAULT_PREFETCH_INTERVAL,
 };
 use libmpv2::events::Event;
 use libmpv2::{mpv_end_file_reason, Mpv};
@@ -107,6 +107,8 @@ pub struct PlayerConfig {
     pub cache_dir: Option<PathBuf>,
     /// Enables background stream prefetching for queue-next and featured tracks.
     pub enable_prefetch: bool,
+    /// Prefer high quality (256 kbps Premium) audio streams when true, or ~128 kbps standard when false.
+    pub high_quality: bool,
 }
 
 impl Default for PlayerConfig {
@@ -121,6 +123,7 @@ impl Default for PlayerConfig {
             initial_audio_device: None,
             cache_dir: None,
             enable_prefetch: true,
+            high_quality: true,
         }
     }
 }
@@ -169,6 +172,8 @@ pub enum PlayerCommand {
     SetRepeat(RepeatMode),
     /// Updates or clears the Netscape cookie file path passed to yt-dlp.
     SetCookieFile(Option<PathBuf>),
+    /// Toggles high quality audio preference (256 kbps when available vs ~128 kbps).
+    SetHighQuality(bool),
     /// Prefetches upcoming or featured track URLs in the background without blocking playback.
     Prefetch(Vec<String>),
     /// Switches between Audio-only (`Bài hát`) and synchronized Video playback window.
@@ -429,6 +434,10 @@ impl PlayerHandle {
         self.send(PlayerCommand::SetCookieFile(path))
     }
 
+    pub fn set_high_quality(&self, high_quality: bool) -> Result<(), PlayerError> {
+        self.send(PlayerCommand::SetHighQuality(high_quality))
+    }
+
     pub fn prefetch_urls(&self, urls: Vec<String>) -> Result<(), PlayerError> {
         self.send(PlayerCommand::Prefetch(urls))
     }
@@ -521,9 +530,57 @@ struct PlayerWorker {
     current_retried_direct: bool,
     current_retried_ytdl: bool,
     media_mode: MediaMode,
+    high_quality: bool,
+    current_itag: Option<u32>,
+    current_stream_source: Option<String>,
+    quality_logged_for_track: bool,
     pending_start_secs: Option<f64>,
     preserve_pause_on_load: bool,
     pending_delayed_load: Option<PendingDelayedLoad>,
+}
+
+fn format_audio_quality_log(
+    codec: Option<&str>,
+    bitrate_bps: Option<f64>,
+    sample_rate_hz: Option<i64>,
+    itag: Option<u32>,
+    high_quality: bool,
+    source: Option<&str>,
+) -> String {
+    let codec_str = codec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let bitrate_str = bitrate_bps
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .map(|b| format!("{:.0}", b / 1000.0))
+        .unwrap_or_else(|| "unknown".to_string());
+    let sample_rate_str = sample_rate_hz
+        .filter(|hz| *hz > 0)
+        .map(|hz| hz.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let itag_str = itag
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "n/a".to_string());
+    let source_str = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    format!(
+        "audio quality: codec={codec_str} bitrate={bitrate_str} kbps sample_rate={sample_rate_str} Hz itag={itag_str} high_quality={high_quality} source={source_str}"
+    )
+}
+
+fn ytdl_format_for(mode: MediaMode, high_quality: bool) -> &'static str {
+    match (mode, high_quality) {
+        (MediaMode::Audio, true) => {
+            "bestaudio[abr>=200][protocol^=http][protocol!*=m3u8]/bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/best[ext=mp4]/bestaudio/best"
+        }
+        (MediaMode::Audio, false) => {
+            "bestaudio[abr<=165][ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[abr<=165][ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[abr<=165]/bestaudio/best"
+        }
+        (MediaMode::Video, _) => "bestvideo[height<=1080]+bestaudio/best",
+    }
 }
 
 impl PlayerWorker {
@@ -568,7 +625,10 @@ impl PlayerWorker {
             )?;
             init.set_option("idle", "yes")?;
             init.set_option("terminal", "no")?;
-            init.set_option("ytdl-format", "bestaudio")?;
+            init.set_option(
+                "ytdl-format",
+                ytdl_format_for(MediaMode::Audio, config.high_quality),
+            )?;
             init.set_option("cache", "yes")?;
             init.set_option("cache-secs", "10")?;
             init.set_option("cache-pause-initial", "no")?;
@@ -582,12 +642,13 @@ impl PlayerWorker {
             )?;
             if config.audio_only {
                 let _ = init.set_option("demuxer-readahead-secs", "15");
+                let _ = init.set_option("hr-seek", "yes");
             }
             init.set_option("audio-buffer", "0.2")?;
             init.set_option("network-timeout", "15")?;
             init.set_option(
                 "demuxer-lavf-o",
-                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,multiple_requests=1",
             )?;
             init.set_option("volume", i64::from(initial_volume))?;
             if config.audio_device_null {
@@ -614,6 +675,8 @@ impl PlayerWorker {
             &["CLOSE_WIN", "script-message yourust-close-video"],
         );
 
+        resolver.set_high_quality(config.high_quality);
+
         let (resolve_tx, resolve_rx) = mpsc::channel();
 
         Ok(Self {
@@ -636,6 +699,10 @@ impl PlayerWorker {
             current_retried_direct: false,
             current_retried_ytdl: false,
             media_mode: MediaMode::Audio,
+            high_quality: config.high_quality,
+            current_itag: None,
+            current_stream_source: None,
+            quality_logged_for_track: false,
             pending_start_secs: None,
             preserve_pause_on_load: false,
             pending_delayed_load: None,
@@ -699,6 +766,15 @@ impl PlayerWorker {
 
     fn load_resolved_stream(&mut self, resolved: &ResolvedStream, mode: MediaMode) -> bool {
         self.apply_resume_and_video_options(mode, resolved.audio_url.as_deref());
+        self.current_itag = resolved.itag.or_else(|| {
+            extract_stream_itag(
+                resolved
+                    .audio_url
+                    .as_deref()
+                    .unwrap_or(&resolved.stream_url),
+            )
+        });
+        self.current_stream_source = resolved.source.clone();
         if let Err(err) = self.mpv.set_property("ytdl", "no") {
             warn!("failed to disable ytdl for direct stream: {err}");
         }
@@ -806,6 +882,9 @@ impl PlayerWorker {
         self.preserve_pause_on_load = preserve_paused;
         self.pending_start_secs = resume_pos.filter(|p| p.is_finite() && *p > 0.0);
         self.track_started_emitted = false;
+        self.current_itag = None;
+        self.current_stream_source = None;
+        self.quality_logged_for_track = false;
         self.force_pos_emit = true;
 
         let mode = self.media_mode;
@@ -813,10 +892,7 @@ impl PlayerWorker {
         if !needs_stream_resolution(&active_url) {
             let _ = self.mpv.set_property("user-agent", "");
             self.apply_resume_and_video_options(mode, None);
-            let ytdl_fmt = match mode {
-                MediaMode::Audio => "bestaudio",
-                MediaMode::Video => "bestvideo[height<=1080]+bestaudio/best",
-            };
+            let ytdl_fmt = ytdl_format_for(mode, self.high_quality);
             let _ = self.mpv.set_property("ytdl-format", ytdl_fmt);
             let _ = self.mpv.set_property("ytdl", "yes");
             if let Err(err) = self
@@ -934,12 +1010,7 @@ impl PlayerWorker {
                 warn!("async stream resolve failed ({err}); falling back to mpv ytdl_hook");
                 let _ = self.mpv.set_property("user-agent", "");
                 self.apply_resume_and_video_options(outcome.mode, None);
-                let ytdl_fmt = match outcome.mode {
-                    MediaMode::Audio => {
-                        "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/best[ext=mp4]/bestaudio/best"
-                    }
-                    MediaMode::Video => "bestvideo[height<=1080]+bestaudio/best",
-                };
+                let ytdl_fmt = ytdl_format_for(outcome.mode, self.high_quality);
                 let _ = self.mpv.set_property("ytdl-format", ytdl_fmt);
                 let _ = self.mpv.set_property("ytdl", "yes");
                 if let Err(mpv_err) = self
@@ -996,15 +1067,12 @@ impl PlayerWorker {
         self.pending_delayed_load = None;
         self.current_retried_ytdl = true;
         self.current_loaded_via_cache = false;
+        self.current_itag = None;
+        self.current_stream_source = Some("ytdl_hook".to_string());
         self.load_generation = self.load_generation.saturating_add(1);
         let _ = self.mpv.set_property("user-agent", "");
         self.apply_resume_and_video_options(mode, None);
-        let ytdl_fmt = match mode {
-            MediaMode::Audio => {
-                "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/best[ext=mp4]/bestaudio/best"
-            }
-            MediaMode::Video => "bestvideo[height<=1080]+bestaudio/best",
-        };
+        let ytdl_fmt = ytdl_format_for(mode, self.high_quality);
         let _ = self.mpv.set_property("ytdl-format", ytdl_fmt);
         let _ = self.mpv.set_property("ytdl", "yes");
         if let Err(mpv_err) = self
@@ -1046,6 +1114,9 @@ impl PlayerWorker {
         self.preserve_pause_on_load = false;
         self.paused = false;
         self.track_started_emitted = false;
+        self.current_itag = None;
+        self.current_stream_source = None;
+        self.quality_logged_for_track = false;
         let _ = self.mpv.set_property("vid", "no");
         let _ = self.mpv.set_property("start", "none");
         let _ = self.mpv.command("change-list", &["audio-files", "clr", ""]);
@@ -1101,6 +1172,48 @@ impl PlayerWorker {
         });
     }
 
+    fn maybe_log_audio_quality(&mut self, force: bool) {
+        if self.quality_logged_for_track {
+            return;
+        }
+        let bitrate_bps = self
+            .mpv
+            .get_property::<f64>("audio-bitrate")
+            .ok()
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .or_else(|| {
+                self.mpv
+                    .get_property::<i64>("audio-bitrate")
+                    .ok()
+                    .filter(|b| *b > 0)
+                    .map(|b| b as f64)
+            });
+        if !force && bitrate_bps.is_none() {
+            return;
+        }
+        let codec = self.mpv.get_property::<String>("audio-codec-name").ok();
+        let sample_rate_hz = self
+            .mpv
+            .get_property::<i64>("audio-params/samplerate")
+            .ok()
+            .filter(|hz| *hz > 0);
+        if self.current_itag.is_none() {
+            if let Ok(path) = self.mpv.get_property::<String>("path") {
+                self.current_itag = extract_stream_itag(&path);
+            }
+        }
+        let line = format_audio_quality_log(
+            codec.as_deref(),
+            bitrate_bps,
+            sample_rate_hz,
+            self.current_itag,
+            self.high_quality,
+            self.current_stream_source.as_deref(),
+        );
+        info!("{line}");
+        self.quality_logged_for_track = true;
+    }
+
     fn maybe_emit_position(&mut self) {
         if self.state != PlaybackState::Playing {
             return;
@@ -1108,6 +1221,7 @@ impl PlayerWorker {
         if !self.force_pos_emit && self.last_pos_emit.elapsed() < POSITION_UPDATE_INTERVAL {
             return;
         }
+        self.maybe_log_audio_quality(!self.force_pos_emit);
         if let Ok(pos) = self.mpv.get_property::<f64>("time-pos") {
             let duration_secs = self.mpv.get_property::<f64>("duration").ok();
             self.last_pos_emit = Instant::now();
@@ -1193,7 +1307,7 @@ impl PlayerWorker {
                 let target = secs.max(0.0);
                 if let Err(err) = self
                     .mpv
-                    .command("seek", &[&format!("{target:.3}"), "absolute"])
+                    .command("seek", &[&format!("{target:.3}"), "absolute+exact"])
                 {
                     self.emit(PlayerEvent::Error(format!("seek failed: {err}")));
                 } else {
@@ -1243,6 +1357,13 @@ impl PlayerWorker {
                         self.emit(PlayerEvent::Error(err.to_string()));
                     }
                 }
+            }
+            PlayerCommand::SetHighQuality(on) => {
+                self.high_quality = on;
+                self.resolver.set_high_quality(on);
+                let ytdl_fmt = ytdl_format_for(self.media_mode, on);
+                let _ = self.mpv.set_property("ytdl-format", ytdl_fmt);
+                self.schedule_queue_prefetch();
             }
             PlayerCommand::Prefetch(urls) => {
                 self.resolver.prefetch_urls(urls, self.media_mode, false);
@@ -1322,6 +1443,7 @@ impl PlayerWorker {
                         );
                     }
                     self.set_state(PlaybackState::Playing);
+                    self.maybe_log_audio_quality(false);
                     self.force_pos_emit = true;
                     self.maybe_emit_position();
                     self.schedule_queue_prefetch();
@@ -1515,6 +1637,28 @@ mod tests {
         assert_eq!(
             comma,
             r"no-playlist=,js-runtimes=node,cookies=[C:\a,b\cookies.txt]"
+        );
+    }
+
+    #[test]
+    fn formats_audio_quality_log_with_known_and_missing_fields() {
+        let full = format_audio_quality_log(
+            Some("aac"),
+            Some(256_000.0),
+            Some(44_100),
+            Some(141),
+            true,
+            Some("innertube:VISIONOS"),
+        );
+        assert_eq!(
+            full,
+            "audio quality: codec=aac bitrate=256 kbps sample_rate=44100 Hz itag=141 high_quality=true source=innertube:VISIONOS"
+        );
+
+        let fallback = format_audio_quality_log(None, Some(0.0), None, None, false, None);
+        assert_eq!(
+            fallback,
+            "audio quality: codec=unknown bitrate=unknown kbps sample_rate=unknown Hz itag=n/a high_quality=false source=unknown"
         );
     }
 }

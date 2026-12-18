@@ -15,7 +15,14 @@ pub fn url(target: impl AsRef<OsStr>) -> std::io::Result<()> {
         use windows::core::{PCWSTR, w};
         let wide: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
         unsafe {
-            ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
         }
         Ok(())
     }

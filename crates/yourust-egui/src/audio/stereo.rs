@@ -48,7 +48,10 @@ impl Crossfeed {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|c| c.key() == key).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|c| c.key() == key)
+            .unwrap_or_default()
     }
 
     /// The low-pass's cut-off in Hz, and how far below its own side the other side's
@@ -74,12 +77,21 @@ pub struct Settings {
 
 impl Settings {
     fn to_bits(self) -> u32 {
-        self.crossfeed as u32 | (self.mono as u32) << 8 | (self.balance.clamp(-100, 100) as u8 as u32) << 16
+        self.crossfeed as u32
+            | (self.mono as u32) << 8
+            | (self.balance.clamp(-100, 100) as u8 as u32) << 16
     }
 
     fn from_bits(bits: u32) -> Self {
-        let crossfeed = Crossfeed::ALL.get((bits & 0xff) as usize).copied().unwrap_or_default();
-        Self { crossfeed, mono: bits >> 8 & 1 == 1, balance: (bits >> 16) as u8 as i8 }
+        let crossfeed = Crossfeed::ALL
+            .get((bits & 0xff) as usize)
+            .copied()
+            .unwrap_or_default();
+        Self {
+            crossfeed,
+            mono: bits >> 8 & 1 == 1,
+            balance: (bits >> 16) as u8 as i8,
+        }
     }
 }
 
@@ -126,8 +138,18 @@ impl Coefs {
         let g_lo = 10f64.powf(lo_db / 20.0);
         let g_hi = 1.0 - 10f64.powf(hi_db / 20.0);
         let cut_hi = cut * 2f64.powf((lo_db - 20.0 * g_hi.log10()) / 12.0);
-        let (x_lo, x_hi) = ((-2.0 * PI * cut / rate).exp(), (-2.0 * PI * cut_hi / rate).exp());
-        Self { a0_lo: g_lo * (1.0 - x_lo), b1_lo: x_lo, a0_hi: 1.0 - g_hi * (1.0 - x_hi), a1_hi: -x_hi, b1_hi: x_hi, gain: 1.0 / (1.0 - g_hi + g_lo) }
+        let (x_lo, x_hi) = (
+            (-2.0 * PI * cut / rate).exp(),
+            (-2.0 * PI * cut_hi / rate).exp(),
+        );
+        Self {
+            a0_lo: g_lo * (1.0 - x_lo),
+            b1_lo: x_lo,
+            a0_hi: 1.0 - g_hi * (1.0 - x_hi),
+            a1_hi: -x_hi,
+            b1_hi: x_hi,
+            gain: 1.0 / (1.0 - g_hi + g_lo),
+        }
     }
 }
 
@@ -206,7 +228,11 @@ impl Stereo {
     /// mix to go down; on mono it has nothing to do.
     fn targets(&self) -> (f32, f32, f32) {
         let mix = self.coefs.is_some() && self.crossfeed == self.want.crossfeed && !self.want.mono;
-        (if mix { 1.0 } else { 0.0 }, if self.want.mono { 1.0 } else { 0.0 }, self.want.balance as f32 / 100.0)
+        (
+            if mix { 1.0 } else { 0.0 },
+            if self.want.mono { 1.0 } else { 0.0 },
+            self.want.balance as f32 / 100.0,
+        )
     }
 
     /// Whether this can take a peak past where it was: crossfeed's shelf can, on a sudden
@@ -216,7 +242,13 @@ impl Stereo {
     }
 
     fn glide(&mut self) {
-        let step = |v: &mut f32, to: f32, by: f32| *v = if (to - *v).abs() <= by { to } else { *v + by.copysign(to - *v) };
+        let step = |v: &mut f32, to: f32, by: f32| {
+            *v = if (to - *v).abs() <= by {
+                to
+            } else {
+                *v + by.copysign(to - *v)
+            }
+        };
         if self.mix == 0.0 && self.crossfeed != self.want.crossfeed {
             self.set_crossfeed();
         }
@@ -232,7 +264,10 @@ impl Stereo {
             // Fresh for when it comes back up.
             self.delays = Delays::default();
         }
-        self.idle = self.want == Settings::default() && self.coefs.is_none() && self.mono == 0.0 && self.pan == 0.0;
+        self.idle = self.want == Settings::default()
+            && self.coefs.is_none()
+            && self.mono == 0.0
+            && self.pan == 0.0;
     }
 
     /// What crossfeed makes of the frame.
@@ -251,7 +286,10 @@ impl Stereo {
                 }
             }
         }
-        let out = [((d.hi[0] + d.lo[1]) * c.gain) as f32, ((d.hi[1] + d.lo[0]) * c.gain) as f32];
+        let out = [
+            ((d.hi[0] + d.lo[1]) * c.gain) as f32,
+            ((d.hi[1] + d.lo[0]) * c.gain) as f32,
+        ];
         // A broken sample would stay in the delays for good: start them over, and let
         // the frame through as it is (as everything else does with it).
         if !out.iter().all(|s| s.is_finite()) {
@@ -281,7 +319,11 @@ impl Stereo {
         if self.mono > 0.0 {
             let mid = (x[0] + x[1]) / 2.0;
             // Settled, exactly the same in each: the glide's sum rounds each its own way.
-            x = if self.mono == 1.0 { [mid; 2] } else { x.map(|s| s + self.mono * (mid - s)) };
+            x = if self.mono == 1.0 {
+                [mid; 2]
+            } else {
+                x.map(|s| s + self.mono * (mid - s))
+            };
         }
         (*l, *r) = (x[0] * self.gains[0], x[1] * self.gains[1]);
     }
@@ -330,7 +372,11 @@ mod tests {
     fn settings_survive_the_atomic() {
         for crossfeed in Crossfeed::ALL {
             for balance in [-100, -37, 0, 1, 100] {
-                let s = Settings { crossfeed, mono: balance == 1, balance };
+                let s = Settings {
+                    crossfeed,
+                    mono: balance == 1,
+                    balance,
+                };
                 assert_eq!(Settings::from_bits(s.to_bits()), s);
                 assert_eq!(Crossfeed::from_key(crossfeed.key()), crossfeed);
             }
@@ -341,13 +387,20 @@ mod tests {
     #[test]
     fn neutral_passes_samples_through_unchanged() {
         let (mut st, _) = stereo(Settings::default());
-        for x in noise().take(10_000).chain([[f32::MAX, f32::MIN_POSITIVE], [-0.0, f32::NAN]]) {
+        for x in noise()
+            .take(10_000)
+            .chain([[f32::MAX, f32::MIN_POSITIVE], [-0.0, f32::NAN]])
+        {
             let y = run(&mut st, x);
             assert_eq!(y.map(f32::to_bits), x.map(f32::to_bits));
         }
         assert!(st.idle);
         // And a surround device's other channels are never touched.
-        let (mut st, _) = stereo(Settings { crossfeed: Crossfeed::Strong, mono: false, balance: 40 });
+        let (mut st, _) = stereo(Settings {
+            crossfeed: Crossfeed::Strong,
+            mono: false,
+            balance: 40,
+        });
         let mut f = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
         st.process(&mut f);
         assert_eq!(f[2..], [0.3, 0.4, 0.5, 0.6]);
@@ -355,7 +408,10 @@ mod tests {
 
     #[test]
     fn mono_sums_both_sides_into_each() {
-        let (mut st, _) = stereo(Settings { mono: true, ..Default::default() });
+        let (mut st, _) = stereo(Settings {
+            mono: true,
+            ..Default::default()
+        });
         for x in noise().take(1_000).chain([[0.9, -0.8]]) {
             let mid = (x[0] + x[1]) / 2.0;
             assert_eq!(run(&mut st, x), [mid, mid]);
@@ -375,7 +431,10 @@ mod tests {
             assert!((l * l + r * r - 2.0).abs() < 1e-5, "{b}");
             assert!((b <= 0 || r > l) && (b >= 0 || l > r), "{b}");
         }
-        let (mut st, _) = stereo(Settings { balance: 100, ..Default::default() });
+        let (mut st, _) = stereo(Settings {
+            balance: 100,
+            ..Default::default()
+        });
         let y = run(&mut st, [0.5, 0.5]);
         assert_eq!(y[0], 0.0);
         assert!((y[1] - 0.5 * SQRT_2).abs() < 1e-6);
@@ -384,7 +443,11 @@ mod tests {
     #[test]
     fn crossfeed_off_passes_samples_through_unchanged() {
         // Off, with balance and mono neutral too, whatever was on before.
-        let (mut st, p) = stereo(Settings { crossfeed: Crossfeed::Strong, mono: true, balance: -30 });
+        let (mut st, p) = stereo(Settings {
+            crossfeed: Crossfeed::Strong,
+            mono: true,
+            balance: -30,
+        });
         p.set(Settings::default());
         noise().take(4_800).for_each(|x| _ = run(&mut st, x));
         for x in noise().take(1_000) {
@@ -397,7 +460,10 @@ mod tests {
     fn crossfeed_feeds_bass_across_and_keeps_it_level_in_the_middle() {
         for c in [Crossfeed::Light, Crossfeed::Medium, Crossfeed::Strong] {
             let (_, feed_db) = c.filter().unwrap();
-            let (mut st, _) = stereo(Settings { crossfeed: c, ..Default::default() });
+            let (mut st, _) = stereo(Settings {
+                crossfeed: c,
+                ..Default::default()
+            });
             // Bass in the middle: as it was.
             let mid = peaks(&mut st, 50.0, [0.5, 0.5]);
             assert!(mid.iter().all(|p| (p - 0.5).abs() < 0.01), "{c:?}: {mid:?}");
@@ -415,11 +481,27 @@ mod tests {
     fn changes_glide_and_land_exactly() {
         let all = [
             Settings::default(),
-            Settings { crossfeed: Crossfeed::Strong, ..Default::default() },
-            Settings { crossfeed: Crossfeed::Light, ..Default::default() },
-            Settings { mono: true, crossfeed: Crossfeed::Light, balance: 0 },
-            Settings { balance: -100, ..Default::default() },
-            Settings { balance: 100, ..Default::default() },
+            Settings {
+                crossfeed: Crossfeed::Strong,
+                ..Default::default()
+            },
+            Settings {
+                crossfeed: Crossfeed::Light,
+                ..Default::default()
+            },
+            Settings {
+                mono: true,
+                crossfeed: Crossfeed::Light,
+                balance: 0,
+            },
+            Settings {
+                balance: -100,
+                ..Default::default()
+            },
+            Settings {
+                balance: 100,
+                ..Default::default()
+            },
         ];
         for from in all {
             for to in all {
@@ -433,14 +515,25 @@ mod tests {
                 for k in 4_801..9_600 {
                     let y = run(&mut st, [tone(k), tone(k)]);
                     // A 200 Hz tone moves at most ~0.013 a sample, ~0.019 turned up 3 dB.
-                    assert!(y.iter().zip(last).all(|(a, b)| (a - b).abs() < 0.03), "{from:?} to {to:?}: {last:?} {y:?} at {k}");
+                    assert!(
+                        y.iter().zip(last).all(|(a, b)| (a - b).abs() < 0.03),
+                        "{from:?} to {to:?}: {last:?} {y:?} at {k}"
+                    );
                     // The balance holds the level partway across too.
                     let [l, r] = st.gains;
-                    assert!((l * l + r * r - 2.0).abs() < 1e-5, "{from:?} to {to:?}: {:?} at {k}", st.gains);
+                    assert!(
+                        (l * l + r * r - 2.0).abs() < 1e-5,
+                        "{from:?} to {to:?}: {:?} at {k}",
+                        st.gains
+                    );
                     last = y;
                 }
                 let (mix, mono, pan) = st.targets();
-                assert_eq!((st.mix, st.mono, st.pan, st.gains, st.crossfeed), (mix, mono, pan, balance_gains(pan), to.crossfeed), "{from:?} to {to:?}");
+                assert_eq!(
+                    (st.mix, st.mono, st.pan, st.gains, st.crossfeed),
+                    (mix, mono, pan, balance_gains(pan), to.crossfeed),
+                    "{from:?} to {to:?}"
+                );
                 assert_eq!(st.boosts(), mix > 0.0 || pan != 0.0, "{from:?} to {to:?}");
             }
         }
@@ -448,23 +541,42 @@ mod tests {
 
     #[test]
     fn a_broken_sample_doesnt_stick() {
-        let (mut st, _) = stereo(Settings { crossfeed: Crossfeed::Medium, ..Default::default() });
+        let (mut st, _) = stereo(Settings {
+            crossfeed: Crossfeed::Medium,
+            ..Default::default()
+        });
         assert_eq!(run(&mut st, [f32::NAN, 0.25])[1], 0.25);
-        assert!(noise().take(1_000).all(|x| run(&mut st, x).iter().all(|s| s.is_finite())));
+        assert!(
+            noise()
+                .take(1_000)
+                .all(|x| run(&mut st, x).iter().all(|s| s.is_finite()))
+        );
     }
 
     #[test]
     fn silence_after_a_sound_doesnt_ring_down_into_denormals() {
-        let (mut st, _) = stereo(Settings { crossfeed: Crossfeed::Strong, ..Default::default() });
+        let (mut st, _) = stereo(Settings {
+            crossfeed: Crossfeed::Strong,
+            ..Default::default()
+        });
         run(&mut st, [1.0, -1.0]);
         (0..48_000).for_each(|_| _ = run(&mut st, [0.0, 0.0]));
         let d = st.delays;
-        assert!(d.lo.iter().chain(&d.hi).all(|v| *v == 0.0 || v.is_normal()), "{:?} {:?}", d.lo, d.hi);
+        assert!(
+            d.lo.iter().chain(&d.hi).all(|v| *v == 0.0 || v.is_normal()),
+            "{:?} {:?}",
+            d.lo,
+            d.hi
+        );
     }
 
     #[test]
     fn a_mono_device_is_left_alone() {
-        let (mut st, _) = stereo(Settings { mono: true, balance: 50, crossfeed: Crossfeed::Strong });
+        let (mut st, _) = stereo(Settings {
+            mono: true,
+            balance: 50,
+            crossfeed: Crossfeed::Strong,
+        });
         let mut f = [0.7];
         st.process(&mut f);
         assert_eq!(f, [0.7]);

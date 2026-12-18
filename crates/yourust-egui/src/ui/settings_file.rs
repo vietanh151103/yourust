@@ -18,45 +18,169 @@ pub const MAX_BYTES: u64 = 1 << 20;
 /// The preferences a settings file holds, by their key in the app's saved settings.
 pub const KEYS: &[&str] = &[
     // Playback
-    "autoplay", "smart_shuffle", "shuffle_unplayed_albums", "normalize", "log_volume", "volume_step", "pause_fade", "skip_silence",
-    "pick_up_queue", "resume_on_open", "keep_screen_on", "high_quality", "backup_stream", "play_songs", "show_video", "video_quality",
-    "video_fill", "ambient_light", "animated_covers", "sponsorblock", "gapless", "crossfade", "crossfade_secs", "crossfade_style",
-    "crossfade_skips", "eq", "eq_gains", "eq_no_clip", "crossfeed", "mono", "balance", "tempo", "keep_pitch", "reverb_room",
+    "autoplay",
+    "smart_shuffle",
+    "shuffle_unplayed_albums",
+    "normalize",
+    "log_volume",
+    "volume_step",
+    "pause_fade",
+    "skip_silence",
+    "pick_up_queue",
+    "resume_on_open",
+    "keep_screen_on",
+    "high_quality",
+    "backup_stream",
+    "play_songs",
+    "show_video",
+    "video_quality",
+    "video_fill",
+    "ambient_light",
+    "animated_covers",
+    "sponsorblock",
+    "gapless",
+    "crossfade",
+    "crossfade_secs",
+    "crossfade_style",
+    "crossfade_skips",
+    "eq",
+    "eq_gains",
+    "eq_no_clip",
+    "crossfeed",
+    "mono",
+    "balance",
+    "tempo",
+    "keep_pitch",
+    "reverb_room",
     // Content
-    "hide_search_videos", "hide_explicit", "podcasts", "comments", "restricted_mode", "content_language", "content_country",
-    "hidden_home_sections", "start_page", "youtube_links",
+    "hide_search_videos",
+    "hide_explicit",
+    "podcasts",
+    "comments",
+    "restricted_mode",
+    "content_language",
+    "content_country",
+    "hidden_home_sections",
+    "start_page",
+    "youtube_links",
     // Likes and dislikes
-    "ratings_player_button", "ratings_list_icons", "ratings_dim_disliked", "ratings_skip_disliked", "ratings_confirm_unlike",
-    "ratings_unlike_notices", "ratings_dislike_notices", "ratings_unlike_hold_ms",
+    "ratings_player_button",
+    "ratings_list_icons",
+    "ratings_dim_disliked",
+    "ratings_skip_disliked",
+    "ratings_confirm_unlike",
+    "ratings_unlike_notices",
+    "ratings_dislike_notices",
+    "ratings_unlike_hold_ms",
     // Downloads
-    "download_liked", "kept_cleanup", "download_folder_per_list", "download_lyrics", "download_format", "download_opus_only",
+    "download_liked",
+    "kept_cleanup",
+    "download_folder_per_list",
+    "download_lyrics",
+    "download_format",
+    "download_opus_only",
     // Look
-    "language", "appearance", "custom_accent", "theme", "font", "accent_controls", "anim_bg", "bg_speed", "bg_brightness",
-    "anim_speed", "flat_bg", "flat_color", "glass_on", "classic_titlebar", "reactive_bg", "visualizer", "dim_bright",
-    "smooth_scroll", "rubber_band", "seek_knob_always", "centered_search_bar", "time_left", "sidebar_collapsed", "np_art",
+    "language",
+    "appearance",
+    "custom_accent",
+    "theme",
+    "font",
+    "accent_controls",
+    "anim_bg",
+    "bg_speed",
+    "bg_brightness",
+    "anim_speed",
+    "flat_bg",
+    "flat_color",
+    "glass_on",
+    "classic_titlebar",
+    "reactive_bg",
+    "visualizer",
+    "dim_bright",
+    "smooth_scroll",
+    "rubber_band",
+    "seek_knob_always",
+    "centered_search_bar",
+    "time_left",
+    "sidebar_collapsed",
+    "np_art",
     // Lyrics
-    "show_roman", "show_trans", "quick_lyric_scroll", "lyrics_full_rate", "lyric_providers", "lyric_lang", "lyric_offset",
-    "lyric_trim_word", "lyric_trim_line", "lyric_scale", "lyric_weight", "lyric_deco_scale", "lyric_look",
+    "show_roman",
+    "show_trans",
+    "quick_lyric_scroll",
+    "lyrics_full_rate",
+    "lyric_providers",
+    "lyric_lang",
+    "lyric_offset",
+    "lyric_trim_word",
+    "lyric_trim_line",
+    "lyric_scale",
+    "lyric_weight",
+    "lyric_deco_scale",
+    "lyric_look",
     // Window, mini player, tray
-    "close_to_tray", "tray_click_plays", "song_notifications", "media_controls", "auto_mini_on_focus_loss", "mini_pinned",
-    "mini_all_spaces", "mini_lyrics", "mini_lyrics_autohide", "mini_swipe_to_corner", "mini_cover_bg", "mini_pill_extended", "mini_cover_blur",
-    "mini_cover_opacity", "mini_pill_opacity",
+    "close_to_tray",
+    "tray_click_plays",
+    "song_notifications",
+    "media_controls",
+    "auto_mini_on_focus_loss",
+    "mini_pinned",
+    "mini_all_spaces",
+    "mini_lyrics",
+    "mini_lyrics_autohide",
+    "mini_swipe_to_corner",
+    "mini_cover_bg",
+    "mini_pill_extended",
+    "mini_cover_blur",
+    "mini_cover_opacity",
+    "mini_pill_opacity",
     // Updates and Discord
-    "auto_update", "update_channel", "discord_enabled", "discord",
+    "auto_update",
+    "update_channel",
+    "discord_enabled",
+    "discord",
 ];
 
 /// The preferences saved as a number. The rest are saved as 1 or 0, apart from
 /// `TEXT` and the few that `fits` names.
 const NUMBERS: &[&str] = &[
-    "volume_step", "video_quality", "crossfade_secs", "balance", "bg_speed", "bg_brightness", "lyric_offset", "lyric_trim_word",
-    "lyric_trim_line", "lyric_scale", "lyric_deco_scale", "mini_cover_blur", "mini_cover_opacity", "mini_pill_opacity",
+    "volume_step",
+    "video_quality",
+    "crossfade_secs",
+    "balance",
+    "bg_speed",
+    "bg_brightness",
+    "lyric_offset",
+    "lyric_trim_word",
+    "lyric_trim_line",
+    "lyric_scale",
+    "lyric_deco_scale",
+    "mini_cover_blur",
+    "mini_cover_opacity",
+    "mini_pill_opacity",
     "ratings_unlike_hold_ms",
 ];
 /// The preferences saved as a word or a short line of text.
 const TEXT: &[&str] = &[
-    "normalize", "crossfade_style", "crossfeed", "reverb_room", "content_language", "content_country", "start_page", "download_lyrics",
-    "download_format", "language", "appearance", "custom_accent", "theme", "font", "lyric_providers", "lyric_lang", "lyric_weight",
-    "lyric_look", "update_channel",
+    "normalize",
+    "crossfade_style",
+    "crossfeed",
+    "reverb_room",
+    "content_language",
+    "content_country",
+    "start_page",
+    "download_lyrics",
+    "download_format",
+    "language",
+    "appearance",
+    "custom_accent",
+    "theme",
+    "font",
+    "lyric_providers",
+    "lyric_lang",
+    "lyric_weight",
+    "lyric_look",
+    "update_channel",
 ];
 /// No text preference comes close to this long.
 const MAX_TEXT: usize = 1000;
@@ -84,8 +208,16 @@ struct File {
 
 /// The preferences `get` has, as a settings file's text.
 pub fn export(get: impl Fn(&str) -> Option<String>) -> String {
-    let settings = KEYS.iter().filter_map(|k| Some(((*k).to_owned(), get(k)?))).collect();
-    serde_json::to_string_pretty(&File { app: APP.to_owned(), version: VERSION, settings }).unwrap_or_default()
+    let settings = KEYS
+        .iter()
+        .filter_map(|k| Some(((*k).to_owned(), get(k)?)))
+        .collect();
+    serde_json::to_string_pretty(&File {
+        app: APP.to_owned(),
+        version: VERSION,
+        settings,
+    })
+    .unwrap_or_default()
 }
 
 /// Why a file couldn't be imported.
@@ -127,7 +259,9 @@ pub enum Picked {
 pub fn read(path: &std::path::Path) -> Result<BTreeMap<String, String>, Bad> {
     use std::io::Read;
     let mut text = String::new();
-    std::fs::File::open(path).and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text)).map_err(|_| Bad::Unreadable)?;
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text))
+        .map_err(|_| Bad::Unreadable)?;
     if text.len() as u64 > MAX_BYTES {
         return Err(Bad::Unreadable);
     }
@@ -139,7 +273,10 @@ impl App {
     pub(super) fn pick_settings_export(&self, ctx: &egui::Context) {
         let (slot, ctx) = (self.settings_file.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().set_title(crate::tr!("settings-export-settings-title")).set_file_name("YouRust settings.json").add_filter("JSON", &["json"]);
+            let dialog = rfd::FileDialog::new()
+                .set_title(crate::tr!("settings-export-settings-title"))
+                .set_file_name("YouRust settings.json")
+                .add_filter("JSON", &["json"]);
             if let Some(path) = super::picking(|| dialog.save_file()) {
                 *slot.lock().unwrap() = Some(Picked::Export(path));
                 ctx.request_repaint();
@@ -151,7 +288,9 @@ impl App {
     pub(super) fn pick_settings_import(&self, ctx: &egui::Context) {
         let (slot, ctx) = (self.settings_file.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().set_title(crate::tr!("settings-import-settings-title")).add_filter("JSON", &["json"]);
+            let dialog = rfd::FileDialog::new()
+                .set_title(crate::tr!("settings-import-settings-title"))
+                .add_filter("JSON", &["json"]);
             if let Some(path) = super::picking(|| dialog.pick_file()) {
                 *slot.lock().unwrap() = Some(Picked::Import(read(&path)));
                 ctx.request_repaint();
@@ -163,8 +302,12 @@ impl App {
     /// fine is saved and the app starts again with it; anything wrong with the file
     /// changes nothing and says why.
     pub(super) fn settings_file_picked(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let Some(picked) = self.settings_file.lock().unwrap().take() else { return };
-        let Some(storage) = frame.storage_mut() else { return };
+        let Some(picked) = self.settings_file.lock().unwrap().take() else {
+            return;
+        };
+        let Some(storage) = frame.storage_mut() else {
+            return;
+        };
         match picked {
             Picked::Export(path) => {
                 // What's on screen now, not what was last saved.
@@ -174,7 +317,10 @@ impl App {
                     Ok(()) => self.toast(crate::tr!("status-settings-exported")),
                     Err(e) => {
                         log::warn!("settings: couldn't export: {e}");
-                        self.toast(crate::tr!("status-settings-export-failed", error = e.to_string()));
+                        self.toast(crate::tr!(
+                            "status-settings-export-failed",
+                            error = e.to_string()
+                        ));
                     }
                 }
             }
@@ -197,14 +343,19 @@ impl App {
 /// that isn't a preference, is left out; a preference with a value the app wouldn't
 /// have saved fails the whole file.
 pub fn parse(text: &str) -> Result<BTreeMap<String, String>, Bad> {
-    let file: File = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| Bad::NotSettings)?;
+    let file: File =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| Bad::NotSettings)?;
     if file.app != APP {
         return Err(Bad::NotSettings);
     }
     if file.version > VERSION {
         return Err(Bad::Newer);
     }
-    let settings: BTreeMap<String, String> = file.settings.into_iter().filter(|(k, _)| KEYS.contains(&k.as_str())).collect();
+    let settings: BTreeMap<String, String> = file
+        .settings
+        .into_iter()
+        .filter(|(k, _)| KEYS.contains(&k.as_str()))
+        .collect();
     if let Some((k, _)) = settings.iter().find(|(k, v)| !fits(k, v)) {
         return Err(Bad::Value(k.clone()));
     }
@@ -236,20 +387,58 @@ mod tests {
             ("remote_enabled", "1"),
         ]);
         let text = export(|k| saved.get(k).map(|v| (*v).to_owned()));
-        for kept_out in ["account_cache", "session", "window", "download_dir", "output_device", "autostart", "jam_name", "remote_enabled", "secret", "Me", "lyric_pins", "pinned", "lyric_song_offsets", "mini_x11"] {
+        for kept_out in [
+            "account_cache",
+            "session",
+            "window",
+            "download_dir",
+            "output_device",
+            "autostart",
+            "jam_name",
+            "remote_enabled",
+            "secret",
+            "Me",
+            "lyric_pins",
+            "pinned",
+            "lyric_song_offsets",
+            "mini_x11",
+        ] {
             assert!(!text.contains(kept_out), "{kept_out} is in the file");
         }
         let back = parse(&text).unwrap();
-        assert_eq!(back, BTreeMap::from([("eq_gains".to_owned(), "1,2,3".to_owned()), ("theme".to_owned(), "midnight".to_owned())]));
+        assert_eq!(
+            back,
+            BTreeMap::from([
+                ("eq_gains".to_owned(), "1,2,3".to_owned()),
+                ("theme".to_owned(), "midnight".to_owned())
+            ])
+        );
     }
 
     #[test]
     fn no_key_outside_the_preferences_is_ever_imported() {
         let text = r#"{"app":"ytm-rs settings","version":1,"settings":{"theme":"midnight","account_cache":"x","session":"y","volume":"1.0","lastfm_session":"z"}}"#;
-        assert_eq!(parse(text).unwrap(), BTreeMap::from([("theme".to_owned(), "midnight".to_owned())]));
+        assert_eq!(
+            parse(text).unwrap(),
+            BTreeMap::from([("theme".to_owned(), "midnight".to_owned())])
+        );
         let never = [
-            "account_cache", "session", "window", "egui", "download_dir", "output_device", "output_device_name", "autostart", "jam_name",
-            "remote_enabled", "kept_downloaded", "pinned_playlists", "volume", "resume_points", "lyric_pins", "lyric_song_offsets",
+            "account_cache",
+            "session",
+            "window",
+            "egui",
+            "download_dir",
+            "output_device",
+            "output_device_name",
+            "autostart",
+            "jam_name",
+            "remote_enabled",
+            "kept_downloaded",
+            "pinned_playlists",
+            "volume",
+            "resume_points",
+            "lyric_pins",
+            "lyric_song_offsets",
             "mini_x11",
         ];
         for k in KEYS {
@@ -262,15 +451,33 @@ mod tests {
         assert_eq!(parse(""), Err(Bad::NotSettings));
         assert_eq!(parse("not json {"), Err(Bad::NotSettings));
         assert_eq!(parse(r#"{"theme":"midnight"}"#), Err(Bad::NotSettings));
-        assert_eq!(parse(r#"{"app":"other","version":1,"settings":{"theme":"x"}}"#), Err(Bad::NotSettings));
-        assert_eq!(parse(r#"{"app":"ytm-rs settings","version":1,"settings":{"theme":1}}"#), Err(Bad::NotSettings));
-        assert_eq!(parse(r#"{"app":"ytm-rs settings","version":1,"settings":[]}"#), Err(Bad::NotSettings));
-        assert_eq!(parse(r#"{"app":"ytm-rs settings","version":2,"settings":{"theme":"x"}}"#), Err(Bad::Newer));
-        assert_eq!(parse(r#"{"app":"ytm-rs settings","version":1,"settings":{"session":"x"}}"#), Err(Bad::Empty));
+        assert_eq!(
+            parse(r#"{"app":"other","version":1,"settings":{"theme":"x"}}"#),
+            Err(Bad::NotSettings)
+        );
+        assert_eq!(
+            parse(r#"{"app":"ytm-rs settings","version":1,"settings":{"theme":1}}"#),
+            Err(Bad::NotSettings)
+        );
+        assert_eq!(
+            parse(r#"{"app":"ytm-rs settings","version":1,"settings":[]}"#),
+            Err(Bad::NotSettings)
+        );
+        assert_eq!(
+            parse(r#"{"app":"ytm-rs settings","version":2,"settings":{"theme":"x"}}"#),
+            Err(Bad::Newer)
+        );
+        assert_eq!(
+            parse(r#"{"app":"ytm-rs settings","version":1,"settings":{"session":"x"}}"#),
+            Err(Bad::Empty)
+        );
         // A value the app wouldn't have saved fails the file, and names the setting.
         let with = |k: &str, v: &str| {
             let settings = serde_json::json!({ "theme": "x", k: v });
-            parse(&serde_json::json!({ "app": APP, "version": VERSION, "settings": settings }).to_string())
+            parse(
+                &serde_json::json!({ "app": APP, "version": VERSION, "settings": settings })
+                    .to_string(),
+            )
         };
         for (k, v) in [
             ("autoplay", "yes"),
@@ -284,7 +491,10 @@ mod tests {
         ] {
             assert_eq!(with(k, v), Err(Bad::Value(k.to_owned())), "{k}");
         }
-        assert_eq!(with("lyric_providers", &"x".repeat(MAX_TEXT + 1)), Err(Bad::Value("lyric_providers".to_owned())));
+        assert_eq!(
+            with("lyric_providers", &"x".repeat(MAX_TEXT + 1)),
+            Err(Bad::Value("lyric_providers".to_owned()))
+        );
         let fine = [
             ("autoplay", "0"),
             ("crossfade_secs", "5"),
@@ -299,14 +509,28 @@ mod tests {
             assert!(with(k, v).is_ok(), "{k}");
         }
         // Saved by an editor with a byte-order mark, it still reads.
-        assert!(parse("\u{feff}{\"app\":\"ytm-rs settings\",\"version\":1,\"settings\":{\"theme\":\"x\"}}").is_ok());
+        assert!(
+            parse(
+                "\u{feff}{\"app\":\"ytm-rs settings\",\"version\":1,\"settings\":{\"theme\":\"x\"}}"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn every_preference_is_one_the_app_saves() {
-        let sources = [include_str!("mod.rs"), include_str!("ratings.rs"), include_str!("mini.rs"), include_str!("lyric_prefs.rs")].concat();
+        let sources = [
+            include_str!("mod.rs"),
+            include_str!("ratings.rs"),
+            include_str!("mini.rs"),
+            include_str!("lyric_prefs.rs"),
+        ]
+        .concat();
         for k in KEYS {
-            assert!(sources.contains(&format!("\"{k}\"")), "{k} isn't one of the app's settings");
+            assert!(
+                sources.contains(&format!("\"{k}\"")),
+                "{k} isn't one of the app's settings"
+            );
         }
         let mut seen = std::collections::HashSet::new();
         assert!(KEYS.iter().all(|k| seen.insert(k)), "a key listed twice");
@@ -314,16 +538,33 @@ mod tests {
         for k in NUMBERS.iter().chain(TEXT) {
             assert!(KEYS.contains(k), "{k}");
         }
-        let special = ["eq_gains", "hidden_home_sections", "discord", "flat_color", "anim_speed"];
-        for k in KEYS.iter().filter(|k| !NUMBERS.contains(k) && !TEXT.contains(k) && !special.contains(k)) {
-            let flag = [format!("\"{k}\", b("), format!("\"{k}\", if self."), format!("(\"{k}\", self.")];
-            assert!(flag.iter().any(|f| sources.contains(f.as_str())), "{k} isn't saved as 1 or 0");
+        let special = [
+            "eq_gains",
+            "hidden_home_sections",
+            "discord",
+            "flat_color",
+            "anim_speed",
+        ];
+        for k in KEYS
+            .iter()
+            .filter(|k| !NUMBERS.contains(k) && !TEXT.contains(k) && !special.contains(k))
+        {
+            let flag = [
+                format!("\"{k}\", b("),
+                format!("\"{k}\", if self."),
+                format!("(\"{k}\", self."),
+            ];
+            assert!(
+                flag.iter().any(|f| sources.contains(f.as_str())),
+                "{k} isn't saved as 1 or 0"
+            );
         }
     }
 
     #[test]
     fn a_file_too_big_is_never_read_whole() {
-        let path = std::env::temp_dir().join(format!("ytm-settings-big-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("ytm-settings-big-{}.json", std::process::id()));
         std::fs::write(&path, " ".repeat(MAX_BYTES as usize + 10)).unwrap();
         let got = read(&path);
         let _ = std::fs::remove_file(&path);

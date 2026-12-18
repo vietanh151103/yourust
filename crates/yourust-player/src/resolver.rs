@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -48,6 +48,8 @@ pub struct ResolvedStream {
     pub ready_at: Option<Instant>,
     /// Diagnostic source identifier (e.g. `"innertube:ANDROID_VR"`, `"innertube:IOS_HLS"`, `"yt-dlp"`).
     pub source: Option<String>,
+    /// YouTube format itag if known from InnerTube metadata or stream URL.
+    pub itag: Option<u32>,
 }
 
 /// Asynchronous completion message sent back to `PlayerWorker`.
@@ -72,6 +74,9 @@ pub trait ResolveBackend: Send + Sync {
         on_resolved: &mut dyn FnMut(String, ResolvedStream),
     ) -> Result<(), String>;
 
+    /// Updates audio quality preference (`true`: 256 kbps when available; `false`: ~128-160 kbps standard).
+    fn set_high_quality(&self, _high_quality: bool) {}
+
     /// Cancels any active child processes during shutdown.
     fn cancel_all(&self) {}
 }
@@ -81,6 +86,7 @@ pub struct YtDlpBackend {
     yt_dlp_path: Option<PathBuf>,
     js_runtime: String,
     cache_dir: Option<PathBuf>,
+    high_quality: AtomicBool,
     active_children: Mutex<HashMap<u64, Child>>,
     next_child_id: AtomicU64,
     rate_limited_until: Mutex<Option<Instant>>,
@@ -96,6 +102,7 @@ impl YtDlpBackend {
             yt_dlp_path,
             js_runtime,
             cache_dir,
+            high_quality: AtomicBool::new(true),
             active_children: Mutex::new(HashMap::new()),
             next_child_id: AtomicU64::new(1),
             rate_limited_until: Mutex::new(None),
@@ -124,18 +131,24 @@ impl YtDlpBackend {
         *guard = Some(Instant::now() + RATE_LIMIT_COOLDOWN);
     }
 
-    fn select_format_expr(mode: MediaMode, use_hls: bool) -> &'static str {
-        match (mode, use_hls) {
-            (MediaMode::Audio, true) => {
-                "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[protocol*=m3u8]/best[ext=mp4]/bestaudio/best"
+    fn select_format_expr(mode: MediaMode, use_hls: bool, high_quality: bool) -> &'static str {
+        match (mode, use_hls, high_quality) {
+            (MediaMode::Audio, true, true) => {
+                "bestaudio[abr>=200][protocol^=http][protocol!*=m3u8]/bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[protocol*=m3u8]/best[ext=mp4]/bestaudio/best"
             }
-            (MediaMode::Audio, false) => {
-                "bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio/best"
+            (MediaMode::Audio, false, true) => {
+                "bestaudio[abr>=200][protocol^=http][protocol!*=m3u8]/bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio/best"
             }
-            (MediaMode::Video, true) => {
+            (MediaMode::Audio, true, false) => {
+                "bestaudio[abr<=165][ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[abr<=165][ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[abr<=165]/bestaudio[protocol*=m3u8]/best[ext=mp4]/bestaudio/best"
+            }
+            (MediaMode::Audio, false, false) => {
+                "bestaudio[abr<=165][ext=webm][protocol^=http][protocol!*=m3u8]/bestaudio[abr<=165][ext=m4a][protocol^=http][protocol!*=m3u8]/bestaudio[abr<=165]/bestaudio/best"
+            }
+            (MediaMode::Video, true, _) => {
                 "bestvideo[height<=1080][protocol*=m3u8][vcodec!=av01]+bestaudio[protocol*=m3u8]/bestvideo[height<=1080][protocol*=m3u8]+bestaudio[protocol*=m3u8]/best[height<=1080]/best"
             }
-            (MediaMode::Video, false) => {
+            (MediaMode::Video, false, _) => {
                 "bestvideo[height<=1080][vcodec!=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
             }
         }
@@ -161,7 +174,8 @@ impl ResolveBackend for YtDlpBackend {
         // Unauthenticated `tv_samsung` DASH URLs return HTTP 403 to libmpv's ffmpeg TLS stack;
         // HLS (`m3u8`) manifests work reliably with HTTP 200 across both signed-out and retry paths.
         let use_hls = prefer_hls || cookie_file.is_none();
-        let format_expr = Self::select_format_expr(mode, use_hls);
+        let format_expr =
+            Self::select_format_expr(mode, use_hls, self.high_quality.load(Ordering::Relaxed));
 
         let exe = self
             .yt_dlp_path
@@ -298,6 +312,10 @@ impl ResolveBackend for YtDlpBackend {
         Ok(())
     }
 
+    fn set_high_quality(&self, high_quality: bool) {
+        self.high_quality.store(high_quality, Ordering::Relaxed);
+    }
+
     fn cancel_all(&self) {
         let mut active = self
             .active_children
@@ -373,6 +391,11 @@ impl ResolveBackend for ChainedResolveBackend {
         );
         self.fallback
             .resolve_batch(&remaining, mode, false, cookie_file, on_resolved)
+    }
+
+    fn set_high_quality(&self, high_quality: bool) {
+        self.primary.set_high_quality(high_quality);
+        self.fallback.set_high_quality(high_quality);
     }
 
     fn cancel_all(&self) {
@@ -587,6 +610,25 @@ impl StreamResolver {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             st.cookie_file = cookie_file;
+            st.auth_epoch = st.auth_epoch.saturating_add(1);
+            st.pending.clear();
+        }
+        {
+            let mut cache = self.shared.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.clear();
+        }
+    }
+
+    /// Updates the audio quality preference (`true`: 256 kbps when available; `false`: ~128 kbps),
+    /// invalidates cached streams, and clears queued prefetch items so the next track uses the new setting.
+    pub fn set_high_quality(&self, high_quality: bool) {
+        self.shared.backend.set_high_quality(high_quality);
+        {
+            let mut st = self
+                .shared
+                .prefetch_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             st.auth_epoch = st.auth_epoch.saturating_add(1);
             st.pending.clear();
         }
@@ -1152,6 +1194,33 @@ fn stamp_ready_at(stream: &mut ResolvedStream) {
     }
 }
 
+/// Extracts YouTube format `itag` from a query parameter (`?itag=251`) or HLS path (`/itag/251/`).
+pub fn extract_stream_itag(stream_url: &str) -> Option<u32> {
+    if let Some((_, query)) = stream_url.split_once('?') {
+        let query_no_frag = query.split('#').next().unwrap_or(query);
+        for pair in query_no_frag.split('&') {
+            if let Some(raw_itag) = pair.strip_prefix("itag=") {
+                if let Ok(itag) = raw_itag.parse::<u32>() {
+                    return Some(itag);
+                }
+            }
+        }
+    }
+
+    let path_only = stream_url.split(['?', '#']).next().unwrap_or(stream_url);
+    let mut segments = path_only.split('/');
+    while let Some(seg) = segments.next() {
+        if seg.eq_ignore_ascii_case("itag") {
+            if let Some(next_seg) = segments.next() {
+                if let Ok(itag) = next_seg.parse::<u32>() {
+                    return Some(itag);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Parses `expire=<unix>` (query parameter) or `/expire/<unix>/` (HLS manifest path) and returns a safe TTL.
 pub fn parse_stream_ttl(stream_url: &str, now_unix_secs: u64) -> Duration {
     if let Some((_, query)) = stream_url.split_once('?') {
@@ -1295,6 +1364,7 @@ pub fn parse_yt_dlp_print_line(line: &str, now_unix_secs: u64) -> Option<(String
     let now = Instant::now();
     let ready_at = stream_activation_delay(&stream_url, audio_url.as_deref()).map(|d| now + d);
 
+    let itag = extract_stream_itag(audio_url.as_deref().unwrap_or(&stream_url));
     let stream = ResolvedStream {
         stream_url,
         audio_url,
@@ -1303,6 +1373,7 @@ pub fn parse_yt_dlp_print_line(line: &str, now_unix_secs: u64) -> Option<(String
         expires_at: now + ttl,
         ready_at,
         source: Some("yt-dlp".to_string()),
+        itag,
     };
     Some((raw_id.to_string(), stream))
 }
@@ -1392,6 +1463,7 @@ mod tests {
                             expires_at: Instant::now() + Duration::from_secs(3600),
                             ready_at: None,
                             source: Some("mock".to_string()),
+                            itag: None,
                         },
                     );
                 }
@@ -1572,6 +1644,7 @@ mod tests {
                     expires_at: now + Duration::from_secs(600),
                     ready_at: None,
                     source: Some("mock".to_string()),
+                    itag: None,
                 },
                 0,
             );
@@ -1689,6 +1762,7 @@ mod tests {
                                 expires_at: Instant::now() + Duration::from_secs(1800),
                                 ready_at: None,
                                 source: Some(self.name.to_string()),
+                                itag: None,
                             },
                         );
                     }
@@ -1779,7 +1853,7 @@ mod tests {
 
     #[test]
     fn audio_retry_format_prefers_direct_https_over_broken_hls() {
-        let retry_fmt = YtDlpBackend::select_format_expr(MediaMode::Audio, true);
+        let retry_fmt = YtDlpBackend::select_format_expr(MediaMode::Audio, true, true);
         let direct_pos = retry_fmt
             .find("bestaudio[ext=webm][protocol^=http][protocol!*=m3u8]")
             .expect("direct https webm clause");
@@ -1787,6 +1861,43 @@ mod tests {
             .find("bestaudio[protocol*=m3u8]")
             .expect("hls fallback clause");
         assert!(direct_pos < hls_pos);
+    }
+
+    #[test]
+    fn audio_format_expr_respects_high_quality_setting() {
+        let hq = YtDlpBackend::select_format_expr(MediaMode::Audio, false, true);
+        let std = YtDlpBackend::select_format_expr(MediaMode::Audio, false, false);
+        assert!(hq.starts_with("bestaudio[abr>=200]"));
+        assert!(std.starts_with("bestaudio[abr<=165]"));
+    }
+
+    #[test]
+    fn set_high_quality_updates_backend_and_clears_cached_streams() {
+        let backend = Arc::new(MockBackend::new(Duration::ZERO));
+        let resolver = StreamResolver::with_backend(
+            Arc::clone(&backend) as Arc<dyn ResolveBackend>,
+            None,
+            false,
+            Duration::ZERO,
+        );
+        let url = "https://music.youtube.com/watch?v=HQ_CACHE_1".to_string();
+        resolver.shared.insert_cache_entry(
+            ("HQ_CACHE_1".to_string(), MediaMode::Audio),
+            ResolvedStream {
+                stream_url: "https://cdn.example/128.webm".to_string(),
+                audio_url: None,
+                user_agent: None,
+                duration_secs: Some(200.0),
+                expires_at: Instant::now() + Duration::from_secs(600),
+                ready_at: None,
+                source: Some("mock".to_string()),
+                itag: None,
+            },
+            0,
+        );
+        assert!(resolver.get_cached(&url, MediaMode::Audio).is_some());
+        resolver.set_high_quality(false);
+        assert!(resolver.get_cached(&url, MediaMode::Audio).is_none());
     }
 
     #[test]
@@ -1895,5 +2006,25 @@ mod tests {
             .find("bestvideo[height<=720]/best[height<=720]/best")
             .expect("fallback clause");
         assert!(direct_no_av1 < fallback_any);
+    }
+
+    #[test]
+    fn extract_stream_itag_parses_query_and_hls_path() {
+        assert_eq!(
+            extract_stream_itag(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&expire=1700003600"
+            ),
+            Some(251)
+        );
+        assert_eq!(
+            extract_stream_itag(
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/141/index.m3u8"
+            ),
+            Some(141)
+        );
+        assert_eq!(
+            extract_stream_itag("https://example.com/no-itag.m3u8"),
+            None
+        );
     }
 }

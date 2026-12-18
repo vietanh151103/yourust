@@ -34,7 +34,12 @@ impl BandPass {
         let w = 2.0 * PI * hz / rate;
         let alpha = w.sin() / (2.0 * q);
         let a0 = 1.0 + alpha;
-        Self { b0: alpha / a0, a1: -2.0 * w.cos() / a0, a2: (1.0 - alpha) / a0, ..Default::default() }
+        Self {
+            b0: alpha / a0,
+            a1: -2.0 * w.cos() / a0,
+            a2: (1.0 - alpha) / a0,
+            ..Default::default()
+        }
     }
 
     /// b1 is 0 and b2 is -b0 for this filter.
@@ -69,7 +74,15 @@ impl Spectrum {
         // Each band as wide as the step between them.
         let q = step.sqrt() / (step - 1.0);
         let bands = std::array::from_fn(|i| BandPass::new(LOW_HZ * step.powi(i as i32), q, rate));
-        Self { bands, power: [0.0; BARS], shown: [0.0; BARS], channels: channels.max(1) as usize, frame: 0.0, channel: 0, frames: 0 }
+        Self {
+            bands,
+            power: [0.0; BARS],
+            shown: [0.0; BARS],
+            channels: channels.max(1) as usize,
+            frame: 0.0,
+            channel: 0,
+            frames: 0,
+        }
     }
 
     /// One interleaved sample in; every `WINDOW` frames, the bars out to `out`.
@@ -121,11 +134,19 @@ mod tests {
     fn a_tone_lights_its_own_band_most() {
         for hz in [60.0, 1000.0, 8000.0] {
             let bars = bars_for(hz);
-            let top = (0..BARS).max_by(|&a, &b| bars[a].total_cmp(&bars[b])).unwrap();
+            let top = (0..BARS)
+                .max_by(|&a, &b| bars[a].total_cmp(&bars[b]))
+                .unwrap();
             let centre = LOW_HZ * (HIGH_HZ / LOW_HZ).powf(top as f32 / (BARS - 1) as f32);
-            assert!((centre / hz).log2().abs() < 0.5, "{hz} Hz lit the {centre:.0} Hz band: {bars:?}");
+            assert!(
+                (centre / hz).log2().abs() < 0.5,
+                "{hz} Hz lit the {centre:.0} Hz band: {bars:?}"
+            );
             // Far-off bands stay well down.
-            assert!(bars[0].min(bars[BARS - 1]) < bars[top] - 0.2, "{hz} Hz: {bars:?}");
+            assert!(
+                bars[0].min(bars[BARS - 1]) < bars[top] - 0.2,
+                "{hz} Hz: {bars:?}"
+            );
         }
     }
 
@@ -140,6 +161,10 @@ mod tests {
         let mut s = Spectrum::new(48_000, 1);
         s.push(1.0, &out);
         (0..48_000).for_each(|_| s.push(0.0, &out));
-        assert!(s.bands.iter().all(|b| [b.y1, b.y2].iter().all(|v| *v == 0.0 || v.is_normal())));
+        assert!(
+            s.bands
+                .iter()
+                .all(|b| [b.y1, b.y2].iter().all(|v| *v == 0.0 || v.is_normal()))
+        );
     }
 }

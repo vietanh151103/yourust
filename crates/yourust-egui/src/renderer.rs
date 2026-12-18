@@ -41,7 +41,14 @@ pub fn retry_args(args: impl Iterator<Item = std::ffi::OsString>, on: Renderer) 
         .filter_map(|a| a.into_string().ok())
         .filter(|a| !a.starts_with("--after=") && !a.starts_with(RETRY_PREFIX))
         .collect();
-    out.push(if on == Renderer::Wgpu { RETRY_WGPU } else { RETRY_OPENGL }.into());
+    out.push(
+        if on == Renderer::Wgpu {
+            RETRY_WGPU
+        } else {
+            RETRY_OPENGL
+        }
+        .into(),
+    );
     out
 }
 
@@ -64,23 +71,41 @@ pub fn active() -> Renderer {
 }
 
 pub fn load(data_dir: &Path) -> Renderer {
-    match std::fs::read_to_string(data_dir.join("renderer")).unwrap_or_default().trim() {
+    match std::fs::read_to_string(data_dir.join("renderer"))
+        .unwrap_or_default()
+        .trim()
+    {
         "wgpu" => Renderer::Wgpu,
         _ => Renderer::OpenGl,
     }
 }
 
 pub fn save(data_dir: &Path, r: Renderer) -> std::io::Result<()> {
-    std::fs::write(data_dir.join("renderer"), if r == Renderer::Wgpu { "wgpu" } else { "opengl" })
+    std::fs::write(
+        data_dir.join("renderer"),
+        if r == Renderer::Wgpu {
+            "wgpu"
+        } else {
+            "opengl"
+        },
+    )
 }
 
 /// The API wgpu draws through here.
 pub fn api_name() -> &'static str {
-    if cfg!(target_os = "macos") { "Metal" } else { "Vulkan" }
+    if cfg!(target_os = "macos") {
+        "Metal"
+    } else {
+        "Vulkan"
+    }
 }
 
 pub fn backends() -> wgpu::Backends {
-    if cfg!(target_os = "macos") { wgpu::Backends::METAL } else { wgpu::Backends::VULKAN }
+    if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    }
 }
 
 /// eframe's wgpu settings: only [`backends`], so "Vulkan" never quietly means DX12 or GL.
@@ -92,7 +117,10 @@ pub fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = backends();
     let device = setup.device_descriptor.clone();
-    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..device(adapter) });
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..device(adapter)
+    });
     eframe::egui_wgpu::WgpuConfiguration {
         surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
@@ -106,7 +134,9 @@ pub fn available() -> bool {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends();
     let instance = wgpu::Instance::new(desc);
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else { return false };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+        return false;
+    };
     let adapter = rt.block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
     adapter.is_ok()
 }
@@ -117,30 +147,53 @@ mod tests {
     use std::ffi::OsString;
 
     fn os(args: &[&str]) -> impl Iterator<Item = OsString> {
-        args.iter().map(OsString::from).collect::<Vec<_>>().into_iter()
+        args.iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     #[test]
     fn retry_args_keep_the_launch_and_add_the_flag() {
         let launch = ["--after=42", "ytm-rs://jam/ABC123"];
-        assert_eq!(retry_args(os(&launch), Renderer::Wgpu), ["ytm-rs://jam/ABC123", RETRY_WGPU]);
-        assert_eq!(retry_args(os(&launch), Renderer::OpenGl), ["ytm-rs://jam/ABC123", RETRY_OPENGL]);
+        assert_eq!(
+            retry_args(os(&launch), Renderer::Wgpu),
+            ["ytm-rs://jam/ABC123", RETRY_WGPU]
+        );
+        assert_eq!(
+            retry_args(os(&launch), Renderer::OpenGl),
+            ["ytm-rs://jam/ABC123", RETRY_OPENGL]
+        );
         assert_eq!(retry_args(std::iter::empty(), Renderer::Wgpu), [RETRY_WGPU]);
     }
 
     #[test]
     fn retry_args_drop_an_earlier_retry() {
-        let launch = ["--after=7", RETRY_WGPU, "ytm-rs://jam/ABC123", "--renderer-retry"];
-        assert_eq!(retry_args(os(&launch), Renderer::OpenGl), ["ytm-rs://jam/ABC123", RETRY_OPENGL]);
+        let launch = [
+            "--after=7",
+            RETRY_WGPU,
+            "ytm-rs://jam/ABC123",
+            "--renderer-retry",
+        ];
+        assert_eq!(
+            retry_args(os(&launch), Renderer::OpenGl),
+            ["ytm-rs://jam/ABC123", RETRY_OPENGL]
+        );
         let args = retry_args(os(&[RETRY_OPENGL]), Renderer::Wgpu);
-        assert_eq!(retry_in(args.into_iter().map(OsString::from)), Some(Renderer::Wgpu));
+        assert_eq!(
+            retry_in(args.into_iter().map(OsString::from)),
+            Some(Renderer::Wgpu)
+        );
     }
 
     #[test]
     fn retry_reads_either_direction() {
         assert_eq!(retry_in(os(&["ytm-rs://jam/ABC123"])), None);
         assert_eq!(retry_in(os(&[RETRY_WGPU])), Some(Renderer::Wgpu));
-        assert_eq!(retry_in(os(&["--after=1", RETRY_OPENGL])), Some(Renderer::OpenGl));
+        assert_eq!(
+            retry_in(os(&["--after=1", RETRY_OPENGL])),
+            Some(Renderer::OpenGl)
+        );
     }
 
     #[test]

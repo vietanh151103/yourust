@@ -14,8 +14,8 @@ pub use cache::DiskCache;
 pub use http::WinHttpTransport;
 pub use http::{HttpBytesResponse, HttpResponse, HttpTransport};
 pub use model::{
-    select_thumbnail, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail,
-    ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
+    select_thumbnail, AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary,
+    ArtistDetail, ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
     ArtistSummary, FeedChip, HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage,
     PlaylistDetail, PlaylistId, PlaylistSummary, SearchPage, SearchResults, SearchScope,
     SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail,
@@ -24,8 +24,8 @@ pub use model::{
 pub use rate_limit::RateLimiter;
 use std::collections::HashSet;
 pub use stream::{
-    parse_innertube_player_response, select_hls_media_variant, DirectStream, InnerTubeStreamClient,
-    StreamMediaKind,
+    parse_innertube_player_response, select_hls_media_variant, AudioFmp4Stream, DirectStream,
+    InnerTubeStreamClient, ResolvedVideo, StreamMediaKind, VideoFmp4Stream,
 };
 use thiserror::Error;
 pub use ytm::{parse_counterpart_from_next, pick_best_music_video_candidate, YtmClient};
@@ -91,6 +91,9 @@ pub trait MusicSource: Send + Sync {
 
     /// Fetches signed-in account metadata (`Ok(None)` when signed out).
     fn get_account_info(&self) -> Result<Option<AccountInfo>, SourceError>;
+
+    /// Lists YouTube channels and Brand Accounts belonging to the signed-in session.
+    fn list_account_channels(&self) -> Result<Vec<AccountChannel>, SourceError>;
 
     /// Fetches the signed-in user's privately uploaded songs.
     fn get_uploaded_songs(&self) -> Result<Vec<TrackSummary>, SourceError>;

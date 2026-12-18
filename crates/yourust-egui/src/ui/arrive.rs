@@ -44,7 +44,10 @@ pub fn page(ctx: &egui::Context, changed: f64) {
     ctx.data_mut(|d| {
         let s = d.get_temp_mut_or_default::<Shown>(shown_id());
         if s.page != changed {
-            *s = Shown { page: changed, groups: HashMap::new() };
+            *s = Shown {
+                page: changed,
+                groups: HashMap::new(),
+            };
         }
     });
 }
@@ -57,7 +60,10 @@ pub fn group(ui: &Ui, key: impl Hash + std::fmt::Debug) -> Option<f64> {
         return None;
     }
     let id = Id::unique("arrive").with(key);
-    let at = ui.ctx().data(|d| d.get_temp::<Shown>(shown_id()).and_then(|s| s.groups.get(&id).copied()));
+    let at = ui.ctx().data(|d| {
+        d.get_temp::<Shown>(shown_id())
+            .and_then(|s| s.groups.get(&id).copied())
+    });
     if at.is_some() {
         return at;
     }
@@ -66,7 +72,11 @@ pub fn group(ui: &Ui, key: impl Hash + std::fmt::Debug) -> Option<f64> {
         return None;
     }
     let now = ui.input(|i| i.time);
-    ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Shown>(shown_id()).groups.insert(id, now));
+    ui.ctx().data_mut(|d| {
+        d.get_temp_mut_or_default::<Shown>(shown_id())
+            .groups
+            .insert(id, now)
+    });
     Some(now)
 }
 
@@ -90,7 +100,13 @@ fn ease_out_quint(t: f32) -> f32 {
 /// Lay out item `seq` of a group shown at `since` (from [`group`]), arriving: from `rise`
 /// points below, fading in a little behind the movement so it settles before it's
 /// fully there. Only what's drawn moves; it takes its place in the layout at once.
-pub fn item<R>(ui: &mut Ui, since: Option<f64>, seq: usize, rise: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn item<R>(
+    ui: &mut Ui,
+    since: Option<f64>,
+    seq: usize,
+    rise: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let Some(since) = since else { return add(ui) };
     let p = progress(since, seq, ui.input(|i| i.time));
     // Laid out in `ui` itself, arriving or not: its widgets keep their ids, so a press that
@@ -142,20 +158,37 @@ mod tests {
         for time in [0.1, FADE * k * 0.5, 10.0] {
             let ctx = egui::Context::default();
             let mut rects = Vec::new();
-            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 2000.0))), time: Some(time), ..Default::default() };
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 2000.0))),
+                time: Some(time),
+                ..Default::default()
+            };
             ctx.run_ui(raw, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
                     for i in 0..12 {
-                        rects.push(item(ui, Some(0.0), i, 16.0, |ui| ui.allocate_exact_size(vec2(180.0, 238.0), egui::Sense::click()).0));
+                        rects.push(item(ui, Some(0.0), i, 16.0, |ui| {
+                            ui.allocate_exact_size(vec2(180.0, 238.0), egui::Sense::click())
+                                .0
+                        }));
                     }
                 });
             })
             .textures_delta
             .clear();
-            assert!(rects.iter().all(|r| r.right() <= 600.0), "at {time}: past the edge: {rects:?}");
-            let rows = rects.iter().map(|r| r.top() as i32).collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(rows.len(), 4, "at {time}: three to a row, four rows: {rects:?}");
+            assert!(
+                rects.iter().all(|r| r.right() <= 600.0),
+                "at {time}: past the edge: {rects:?}"
+            );
+            let rows = rects
+                .iter()
+                .map(|r| r.top() as i32)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                rows.len(),
+                4,
+                "at {time}: three to a row, four rows: {rects:?}"
+            );
         }
     }
 
@@ -166,7 +199,12 @@ mod tests {
         let button = std::cell::Cell::new(Rect::NOTHING);
         let clicked = std::cell::Cell::new(false);
         let frame = |time: f64, events: Vec<Event>| {
-            let raw = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), time: Some(time), events, ..Default::default() };
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
             ctx.run_ui(raw, |ui| {
                 let r = item(ui, Some(0.0), 0, 20.0, |ui| ui.button("Open"));
                 button.set(r.rect);
@@ -178,12 +216,22 @@ mod tests {
         let k = speed();
         frame(0.0, vec![]);
         let at = button.get().center();
-        let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
         // Pressed halfway in, let go just after it's all there.
         frame(FADE * k * 0.6, vec![Event::PointerMoved(at), press(true)]);
         frame(FADE * k * 0.6 + 0.1, vec![Event::PointerMoved(at)]);
         frame(FADE * k + 0.05, vec![press(false)]);
         frame(FADE * k + 0.1, vec![]);
-        assert!(clicked.get(), "the press at {:?} was lost (button at {:?})", pos2(at.x, at.y), button.get());
+        assert!(
+            clicked.get(),
+            "the press at {:?} was lost (button at {:?})",
+            pos2(at.x, at.y),
+            button.get()
+        );
     }
 }

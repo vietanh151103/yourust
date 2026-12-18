@@ -293,6 +293,16 @@ pub struct AccountInfo {
     pub photo_url: Option<String>,
 }
 
+/// A YouTube channel / Brand Account returned by `account/accounts_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AccountChannel {
+    pub name: String,
+    pub handle: Option<String>,
+    pub has_channel: bool,
+    pub page_id: Option<String>,
+    pub is_selected: bool,
+}
+
 /// Full rating state for a YouTube Music track (`Like`, `Dislike`, `Indifferent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackRating {

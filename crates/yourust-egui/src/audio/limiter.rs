@@ -85,13 +85,27 @@ impl Limiter {
             self.peaks.pop_back();
         }
         self.peaks.push_back((self.frame, peak));
-        while self.peaks.front().is_some_and(|&(f, _)| f + self.lookahead <= self.frame) {
+        while self
+            .peaks
+            .front()
+            .is_some_and(|&(f, _)| f + self.lookahead <= self.frame)
+        {
             self.peaks.pop_front();
         }
         self.frame += 1;
         let loudest = self.peaks.front().map_or(0.0, |&(_, p)| p);
-        let want = if (self.frame < self.boost_until || self.on.load(Ordering::Relaxed)) && loudest > CEILING { CEILING / loudest } else { 1.0 };
-        let k = if want < self.gain { self.attack } else { self.release };
+        let want = if (self.frame < self.boost_until || self.on.load(Ordering::Relaxed))
+            && loudest > CEILING
+        {
+            CEILING / loudest
+        } else {
+            1.0
+        };
+        let k = if want < self.gain {
+            self.attack
+        } else {
+            self.release
+        };
         self.gain += (want - self.gain) * k;
     }
 }
@@ -106,7 +120,11 @@ mod tests {
 
     /// Runs stereo frames of `f(i)` through, returning what comes out.
     fn run(l: &mut Limiter, frames: usize, f: impl Fn(usize) -> f32) -> Vec<f32> {
-        (0..frames).flat_map(|i| [f(i), f(i)]).enumerate().map(|(n, s)| l.process(s, n % 2)).collect()
+        (0..frames)
+            .flat_map(|i| [f(i), f(i)])
+            .enumerate()
+            .map(|(n, s)| l.process(s, n % 2))
+            .collect()
     }
 
     fn sine(i: usize, amp: f32) -> f32 {
@@ -127,11 +145,23 @@ mod tests {
     fn a_song_turned_up_twice_keeps_its_peaks_under_the_ceiling() {
         let mut l = limiter(true);
         // A full-scale song turned up 6 dB, and a click out of silence (no warning but the lookahead).
-        let out = run(&mut l, 48_000, |i| if i < 24_000 { sine(i, 2.0) } else if i == 30_000 { 2.0 } else { 0.0 });
+        let out = run(&mut l, 48_000, |i| {
+            if i < 24_000 {
+                sine(i, 2.0)
+            } else if i == 30_000 {
+                2.0
+            } else {
+                0.0
+            }
+        });
         let max = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(max <= CEILING * 1.01, "peak {max}");
         // Turned down, not cut off: the loud part still comes out near the ceiling.
-        assert!(out[20_000 * 2..21_000 * 2].iter().any(|s| s.abs() > CEILING * 0.95));
+        assert!(
+            out[20_000 * 2..21_000 * 2]
+                .iter()
+                .any(|s| s.abs() > CEILING * 0.95)
+        );
     }
 
     #[test]

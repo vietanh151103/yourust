@@ -2,6 +2,20 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.4] - 2026-12-19
+
+### Added
+- **Native fMP4 AAC Audio Engine (`EGUI-29`, `EGUI-29b`, `EGUI-32`):** Streamed AAC-LC playback via Windows Media Foundation (`CMSAACDecMFT`) and event-driven WASAPI shared mode with live Rust DSP, keeping `libmpv2` as a lazy fallback.
+- **Native fMP4 H.264 Music Video & Seamless Switching (`EGUI-28`–`EGUI-28d`):** Chunked Media Foundation H.264 decoding with RAM `moov`/`sidx` caching, instant bidirectional Song <-> Video switching, and exact seek guarding.
+- **High Quality Audio & Diagnostics (`EGUI-25`, `EGUI-26`):** Added 256 kbps Premium audio toggle (with anonymous non-Premium fallback) and playback quality logging to `yourust.log`.
+- **Direct Google Sign-In & Brand Accounts (`EGUI-27`):** Opened the Google sign-in page directly in WebView2 and added a Brand Account channel selector in **Settings → Account**.
+- **Liquid Glass Mini Player Overhaul (`EGUI-31`–`EGUI-33`):** Added word-by-word karaoke sweep with soft edge feathering, vertical lift, and accent glow; balanced 2-line centered wrapping; 6-zone monitor directional expand/collapse anchoring; enlarged `444 × 448 px` expanded card with `24 pt` original lyrics (+ romanization/translation); Lock and Pin buttons beside Previous; and a `5s` no-lyric threshold displaying `Title - Artist` with a progressively filling music note.
+
+### Improved & Fixed
+- **Networking & UI Responsiveness (`EGUI-30`):** Enabled WinHTTP HTTP/2, GZIP/DEFLATE decompression, connection pooling (`CONNECT_POOL`), parallel Search/Home enrichment, and off-UI-thread async cover decoding.
+- **Audio Reliability (`EGUI-32`):** Resolved legacy bare-GUID `wasapi/{...}` IDs to MMDevice format to eliminate `0x80070057`, paced fragment batch fetching (`BATCH_FRAGMENTS = 2`) outside HTTP callbacks, and added seamless mid-track profile failover (`IOS_PRODUCER`/`IOS`/`ANDROID_VR`) when `VISIONOS` hits `HTTP 403`.
+- **Smooth Pill Transitions (`EGUI-33`):** Eliminated short-to-long lyric resize stutter with 1-frame delayed `SetWindowRgn` expansion, target-width layout stabilization, outer-position anchor gating, and matched critically-damped springs.
+
 ## [0.2.2] - 2026-12-16
 
 ### Fixed

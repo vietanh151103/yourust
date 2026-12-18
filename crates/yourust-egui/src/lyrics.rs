@@ -129,20 +129,28 @@ impl Provider {
 
     /// Whether `key` is the saved Musixmatch lyrics', now or from when it was a source.
     pub fn saved_key(key: &str) -> bool {
-        matches!(key, "musixmatch-saved" | "musixmatch-richsync" | "musixmatch-synced")
+        matches!(
+            key,
+            "musixmatch-saved" | "musixmatch-richsync" | "musixmatch-synced"
+        )
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Provider::BLyricsRich | Provider::BLyricsSynced => "Better Lyrics",
-            Provider::UnisonRich | Provider::UnisonWord | Provider::UnisonSynced | Provider::UnisonPlain => "Unison",
+            Provider::UnisonRich
+            | Provider::UnisonWord
+            | Provider::UnisonSynced
+            | Provider::UnisonPlain => "Unison",
             Provider::BinimumRich | Provider::BinimumSynced => "BiniLyrics",
             // Named by where they come from, as LRCLib through the same API is: Better
             // Lyrics' names for them don't say it (#507).
             Provider::PortatoRich => "QQ Music (Portato)",
             Provider::LrclibSynced | Provider::LrclibPlain => "LRCLib",
             Provider::LegatoSynced => "KuGou (Legato)",
-            Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain => "NetEase Cloud Music",
+            Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain => {
+                "NetEase Cloud Music"
+            }
             Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
             Provider::YoutubePlain => "YouTube Music",
             Provider::MusixmatchSaved => "Musixmatch",
@@ -150,17 +158,28 @@ impl Provider {
     }
 
     pub fn is_unison(self) -> bool {
-        matches!(self, Provider::UnisonRich | Provider::UnisonWord | Provider::UnisonSynced | Provider::UnisonPlain)
+        matches!(
+            self,
+            Provider::UnisonRich
+                | Provider::UnisonWord
+                | Provider::UnisonSynced
+                | Provider::UnisonPlain
+        )
     }
 
     /// NetEase is only asked while one of these is on; they start off.
     pub fn is_netease(self) -> bool {
-        matches!(self, Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain)
+        matches!(
+            self,
+            Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain
+        )
     }
 
     pub fn sync(self) -> SyncKind {
         match self {
-            Provider::BLyricsRich | Provider::UnisonRich | Provider::BinimumRich => SyncKind::Syllable,
+            Provider::BLyricsRich | Provider::UnisonRich | Provider::BinimumRich => {
+                SyncKind::Syllable
+            }
             Provider::UnisonWord | Provider::PortatoRich | Provider::NeteaseWord => SyncKind::Word,
             Provider::BLyricsSynced
             | Provider::UnisonSynced
@@ -170,7 +189,10 @@ impl Provider {
             | Provider::NeteaseSynced
             | Provider::OriginalRetimed
             | Provider::MusixmatchSaved => SyncKind::Line,
-            Provider::UnisonPlain | Provider::LrclibPlain | Provider::NeteasePlain | Provider::YoutubePlain => SyncKind::Unsynced,
+            Provider::UnisonPlain
+            | Provider::LrclibPlain
+            | Provider::NeteasePlain
+            | Provider::YoutubePlain => SyncKind::Unsynced,
         }
     }
 }
@@ -249,18 +271,33 @@ impl UnisonCredit {
 }
 
 impl Lyrics {
-    fn new(provider: Provider, lines: Vec<Line>, language: Option<String>, songwriters: Vec<String>) -> Option<Self> {
+    fn new(
+        provider: Provider,
+        lines: Vec<Line>,
+        language: Option<String>,
+        songwriters: Vec<String>,
+    ) -> Option<Self> {
         if lines.is_empty() {
             return None;
         }
         let sync = derive_sync(&lines);
-        Some(Self { lines, sync, provider, language, songwriters, unison: None })
+        Some(Self {
+            lines,
+            sync,
+            provider,
+            language,
+            songwriters,
+            unison: None,
+        })
     }
 }
 
 /// `deriveSyncType`: richsync if any sung line has a part with a duration.
 fn derive_sync(lines: &[Line]) -> Sync {
-    if lines.iter().any(|l| !l.instrumental && l.parts.iter().any(|p| p.dur != 0)) {
+    if lines
+        .iter()
+        .any(|l| !l.instrumental && l.parts.iter().any(|p| p.dur != 0))
+    {
         Sync::Word
     } else if lines.iter().all(|l| l.start == 0) {
         Sync::None
@@ -280,11 +317,18 @@ pub struct LyricsSet {
 /// the song's lyrics still do.
 fn known_sources<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Lyrics>, D::Error> {
     let all = Vec::<Value>::deserialize(d)?;
-    let mut sources: Vec<Lyrics> = all.into_iter().filter_map(|l| serde_json::from_value(l).ok()).collect();
+    let mut sources: Vec<Lyrics> = all
+        .into_iter()
+        .filter_map(|l| serde_json::from_value(l).ok())
+        .collect();
     // Musixmatch's word and line timed lyrics both read as the one saved source: the first
     // with words sung is kept.
     let saved = |l: &Lyrics| l.provider == Provider::MusixmatchSaved;
-    if let Some(keep) = sources.iter().position(|l| saved(l) && usable(l)).or_else(|| sources.iter().position(saved)) {
+    if let Some(keep) = sources
+        .iter()
+        .position(|l| saved(l) && usable(l))
+        .or_else(|| sources.iter().position(saved))
+    {
         let mut i = 0;
         sources.retain(|l| {
             i += 1;
@@ -302,29 +346,51 @@ impl LyricsSet {
     /// Unison lyrics saved before they carried its credit get one crediting Unison alone,
     /// linked to `video_id`'s page there: who submitted them comes with the next fresh look.
     pub fn credit_unison(&mut self, video_id: &str) {
-        for l in self.sources.iter_mut().filter(|l| l.provider.is_unison() && l.unison.is_none()) {
-            l.unison = Some(UnisonCredit { video_id: video_id.to_owned(), submitter: None });
+        for l in self
+            .sources
+            .iter_mut()
+            .filter(|l| l.provider.is_unison() && l.unison.is_none())
+        {
+            l.unison = Some(UnisonCredit {
+                video_id: video_id.to_owned(),
+                submitter: None,
+            });
         }
     }
 }
 
 /// Lyrics worth showing: some line is sung (the extension's `hideInstrumentalOnly`).
 pub fn usable(l: &Lyrics) -> bool {
-    l.lines.iter().any(|x| !x.instrumental && !x.text.trim().is_empty())
+    l.lines
+        .iter()
+        .any(|x| !x.instrumental && !x.text.trim().is_empty())
 }
 
 /// Sources that have lyrics for a song, in the listener's `order` (switched-off ones
 /// left out), then Musixmatch lyrics a download kept.
 pub fn available(order: &[(Provider, bool)], set: &LyricsSet) -> Vec<Provider> {
     let saved = Some(Provider::MusixmatchSaved).filter(|p| set.get(*p).is_some_and(usable));
-    order.iter().filter(|(p, on)| *on && set.get(*p).is_some_and(usable)).map(|(p, _)| *p).chain(saved).collect()
+    order
+        .iter()
+        .filter(|(p, on)| *on && set.get(*p).is_some_and(usable))
+        .map(|(p, _)| *p)
+        .chain(saved)
+        .collect()
 }
 
 /// The source a song's lyrics come from: its pick when that has lyrics, else the first
 /// in the listener's order that does (`orderByPin`, then fall through on failure).
-pub fn choose(order: &[(Provider, bool)], pins: &HashMap<String, Provider>, video_id: &str, set: &LyricsSet) -> Option<Provider> {
+pub fn choose(
+    order: &[(Provider, bool)],
+    pins: &HashMap<String, Provider>,
+    video_id: &str,
+    set: &LyricsSet,
+) -> Option<Provider> {
     let available = available(order, set);
-    pins.get(video_id).filter(|p| available.contains(p)).copied().or_else(|| available.first().copied())
+    pins.get(video_id)
+        .filter(|p| available.contains(p))
+        .copied()
+        .or_else(|| available.first().copied())
 }
 
 /// Lyrics as LRC, a `[mm:ss.xx]` line each, for players that read timed lyrics from a
@@ -353,7 +419,9 @@ pub fn to_lrc(l: &Lyrics, shift_ms: i32) -> String {
         out.push(format!("{}{text}", stamp(line.start)));
         // A long quiet after this line that the lyrics don't mark: clear it at its end.
         let next = l.lines.get(i + 1);
-        let quiet = next.map_or(line.dur > 0, |n| !n.instrumental && line.dur > 0 && n.start - line.end() > 5000);
+        let quiet = next.map_or(line.dur > 0, |n| {
+            !n.instrumental && line.dur > 0 && n.start - line.end() > 5000
+        });
         if quiet {
             out.push(stamp(line.end()));
         }
@@ -363,24 +431,50 @@ pub fn to_lrc(l: &Lyrics, shift_ms: i32) -> String {
 
 /// The words, a sung line each.
 pub fn plain_words(l: &Lyrics) -> String {
-    l.lines.iter().filter(|l| !l.instrumental).map(|l| l.text.trim()).collect::<Vec<_>>().join("\n").trim().to_owned()
+    l.lines
+        .iter()
+        .filter(|l| !l.instrumental)
+        .map(|l| l.text.trim())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
 }
 
 /// A line's words as shown: its timed words joined, then the background vocals sung under
 /// it. Lines without timed words are their text. Line breaks and indents between timed
 /// words (formatted TTML) show as one space, and copy as one.
 pub fn line_words(l: &Line) -> String {
-    let joined = |bg: bool| l.parts.iter().filter(|p| p.bg == bg).map(|p| p.text.as_str()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined = |bg: bool| {
+        l.parts
+            .iter()
+            .filter(|p| p.bg == bg)
+            .map(|p| p.text.as_str())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let main = joined(false);
     if main.is_empty() {
         return l.text.trim().to_owned();
     }
     let bg = joined(true);
-    if bg.is_empty() { main } else { format!("{main} {bg}") }
+    if bg.is_empty() {
+        main
+    } else {
+        format!("{main} {bg}")
+    }
 }
 
 /// The lyrics to copy: a line each as shown, without times or the breaks nobody sings over.
 pub fn copy_text(l: &Lyrics) -> String {
-    l.lines.iter().filter(|l| !l.instrumental).map(line_words).collect::<Vec<_>>().join("\n").trim().to_owned()
+    l.lines
+        .iter()
+        .filter(|l| !l.instrumental)
+        .map(line_words)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
 }
-

@@ -20,9 +20,9 @@ pub fn spawn(site: Site, profile_dir: PathBuf, done: impl FnOnce(Outcome) + Send
         .spawn(move || {
             let outcome = match site {
                 Site::Google => match yourust_platform::run_webview2_login(&profile_dir) {
-                    Ok(cookies) => Outcome::Cookie(
-                        yourust_platform::format_netscape_cookie_file(&cookies),
-                    ),
+                    Ok(cookies) => {
+                        Outcome::Cookie(yourust_platform::format_netscape_cookie_file(&cookies))
+                    }
                     Err(yourust_platform::AuthError::NotCompleted) => Outcome::Cancelled,
                     Err(e) => Outcome::Failed(e.to_string()),
                 },

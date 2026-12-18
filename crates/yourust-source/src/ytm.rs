@@ -4,12 +4,12 @@ use crate::auth::AuthCookies;
 use crate::cache::DiskCache;
 use crate::http::HttpTransport;
 use crate::model::{
-    AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail, ArtistDetailExtras,
-    ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage, ArtistSummary, FeedChip,
-    HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage, PlaylistDetail, PlaylistId,
-    PlaylistSummary, SearchPage, SearchResults, SearchScope, SearchSuggestionTerm,
-    SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail, TrackId, TrackRating,
-    TrackSummary,
+    AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail,
+    ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
+    ArtistSummary, FeedChip, HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage,
+    PlaylistDetail, PlaylistId, PlaylistSummary, SearchPage, SearchResults, SearchScope,
+    SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail,
+    TrackId, TrackRating, TrackSummary,
 };
 use crate::rate_limit::RateLimiter;
 use crate::{MusicSource, SourceError};
@@ -29,6 +29,8 @@ const BROWSE_URL: &str = "https://music.youtube.com/youtubei/v1/browse?prettyPri
 const NEXT_URL: &str = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false";
 const ACCOUNT_MENU_URL: &str =
     "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false";
+const ACCOUNTS_LIST_URL: &str =
+    "https://music.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false";
 const FEEDBACK_URL: &str = "https://music.youtube.com/youtubei/v1/feedback?prettyPrint=false";
 const LIKE_URL: &str = "https://music.youtube.com/youtubei/v1/like/like?prettyPrint=false";
 const DISLIKE_URL: &str = "https://music.youtube.com/youtubei/v1/like/dislike?prettyPrint=false";
@@ -54,7 +56,7 @@ const YT_WEB_CLIENT_VERSION: &str = "2.20261201.00.00";
 const ORIGIN: &str = "https://music.youtube.com";
 const CLIENT_NAME: &str = "WEB_REMIX";
 const CLIENT_VERSION: &str = "1.20261201.01.00";
-const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const SUGGEST_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -81,6 +83,7 @@ pub struct YtmClient<T: HttpTransport> {
     search_enrich_limiter: RateLimiter,
     auth: RwLock<Option<AuthCookies>>,
     auth_epoch: AtomicU64,
+    page_id: RwLock<Option<String>>,
     locale: RwLock<(String, String)>,
 }
 
@@ -107,10 +110,11 @@ impl<T: HttpTransport> YtmClient<T> {
             transport,
             cache: DiskCache::new(cache_dir),
             limiter: RateLimiter::new(min_interval),
-            cover_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(40))),
-            search_enrich_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(350))),
+            cover_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(25))),
+            search_enrich_limiter: RateLimiter::new(min_interval.min(Duration::from_millis(80))),
             auth: RwLock::new(None),
             auth_epoch: AtomicU64::new(0),
+            page_id: RwLock::new(None),
             locale: RwLock::new(("en".to_string(), "US".to_string())),
         }
     }
@@ -152,6 +156,30 @@ impl<T: HttpTransport> YtmClient<T> {
         self.bump_cache_epoch();
     }
 
+    /// Sets or clears the delegated Brand Account `pageId` (`X-Goog-PageId` / `onBehalfOfUser`).
+    pub fn set_page_id(&self, page_id: Option<String>) {
+        let clean = page_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut guard = match self.page_id.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *guard != clean {
+            *guard = clean;
+            self.bump_cache_epoch();
+        }
+    }
+
+    /// Returns the active delegated Brand Account `pageId` if selected.
+    pub fn page_id(&self) -> Option<String> {
+        let guard = match self.page_id.read() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+
     fn bump_cache_epoch(&self) {
         self.auth_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -178,11 +206,13 @@ impl<T: HttpTransport> YtmClient<T> {
         guard.clone()
     }
 
-    fn auth_scope(&self) -> &'static str {
-        if self.is_authenticated() {
-            "auth"
-        } else {
-            "anon"
+    fn auth_scope(&self) -> String {
+        if !self.is_authenticated() {
+            return "anon".to_string();
+        }
+        match self.page_id() {
+            Some(pid) => format!("auth:p_{}", sanitize_scope_id(&pid)),
+            None => "auth".to_string(),
         }
     }
 
@@ -196,14 +226,22 @@ impl<T: HttpTransport> YtmClient<T> {
 
     fn innertube_context(&self) -> Value {
         let (hl, gl) = self.locale();
-        json!({
+        let mut ctx = json!({
             "client": {
                 "clientName": CLIENT_NAME,
                 "clientVersion": CLIENT_VERSION,
                 "hl": hl,
                 "gl": gl
             }
-        })
+        });
+        if self.is_authenticated() {
+            if let Some(pid) = self.page_id() {
+                if let Some(obj) = ctx.as_object_mut() {
+                    obj.insert("user".to_string(), json!({ "onBehalfOfUser": pid }));
+                }
+            }
+        }
+        ctx
     }
 
     fn post_innertube(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
@@ -232,6 +270,9 @@ impl<T: HttpTransport> YtmClient<T> {
         if let Some(auth) = self.auth_snapshot() {
             header_owned.push(("Cookie", auth.cookie_header().to_string()));
             header_owned.push(("X-Goog-AuthUser", "0".to_string()));
+            if let Some(pid) = self.page_id() {
+                header_owned.push(("X-Goog-PageId", pid));
+            }
             if let Some(sapi_hdr) = auth.current_sapisidhash(ORIGIN) {
                 header_owned.push(("Authorization", sapi_hdr));
             }
@@ -264,26 +305,36 @@ impl<T: HttpTransport> YtmClient<T> {
             ("Accept-Language", accept_lang),
         ];
 
-        if let Some(auth) = self.auth_snapshot() {
+        let active_page_id = if let Some(auth) = self.auth_snapshot() {
             header_owned.push(("Cookie", auth.cookie_header().to_string()));
             header_owned.push(("X-Goog-AuthUser", "0".to_string()));
+            let pid = self.page_id();
+            if let Some(ref p) = pid {
+                header_owned.push(("X-Goog-PageId", p.clone()));
+            }
             if let Some(sapi_hdr) = auth.current_sapisidhash(YT_WEB_ORIGIN) {
                 header_owned.push(("Authorization", sapi_hdr));
             }
-        }
+            pid
+        } else {
+            None
+        };
 
         let mut payload_map = extra_body.as_object().cloned().unwrap_or_default();
-        payload_map.insert(
-            "context".to_string(),
-            json!({
-                "client": {
-                    "clientName": YT_WEB_CLIENT_NAME,
-                    "clientVersion": YT_WEB_CLIENT_VERSION,
-                    "hl": hl,
-                    "gl": gl
-                }
-            }),
-        );
+        let mut ctx_val = json!({
+            "client": {
+                "clientName": YT_WEB_CLIENT_NAME,
+                "clientVersion": YT_WEB_CLIENT_VERSION,
+                "hl": hl,
+                "gl": gl
+            }
+        });
+        if let Some(pid) = active_page_id {
+            if let Some(obj) = ctx_val.as_object_mut() {
+                obj.insert("user".to_string(), json!({ "onBehalfOfUser": pid }));
+            }
+        }
+        payload_map.insert("context".to_string(), ctx_val);
 
         let url = format!("{YT_WEB_API_BASE}{endpoint}?prettyPrint=false");
         let headers: Vec<(&str, &str)> =
@@ -358,17 +409,85 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         let root = self.post_innertube(SEARCH_URL, &payload)?;
         let mut results = parse_search_results(&root);
 
-        if results.tracks.is_empty() || results.tracks.iter().any(|t| t.duration_secs.is_none()) {
+        let need_songs =
+            results.tracks.is_empty() || results.tracks.iter().any(|t| t.duration_secs.is_none());
+        let need_videos = results.videos.is_empty();
+
+        let (songs_res, videos_res) = if need_songs
+            && need_videos
+            && self.search_enrich_limiter.min_interval() > Duration::ZERO
+        {
             let songs_payload = json!({
                 "context": self.innertube_context(),
                 "query": trimmed,
                 "params": SONGS_SEARCH_PARAMS,
             });
-            match self.post_innertube_with_limiter(
-                SEARCH_URL,
-                &songs_payload,
-                &self.search_enrich_limiter,
-            ) {
+            let videos_payload = json!({
+                "context": self.innertube_context(),
+                "query": trimmed,
+                "params": VIDEO_SEARCH_PARAMS,
+            });
+            std::thread::scope(|s| {
+                let h_songs = s.spawn(|| {
+                    self.post_innertube_with_limiter(
+                        SEARCH_URL,
+                        &songs_payload,
+                        &self.search_enrich_limiter,
+                    )
+                });
+                let h_videos = s.spawn(|| {
+                    self.post_innertube_with_limiter(
+                        SEARCH_URL,
+                        &videos_payload,
+                        &self.search_enrich_limiter,
+                    )
+                });
+                (
+                    h_songs.join().unwrap_or_else(|_| {
+                        Err(SourceError::Parse("songs enrich panicked".into()))
+                    }),
+                    h_videos.join().unwrap_or_else(|_| {
+                        Err(SourceError::Parse("videos enrich panicked".into()))
+                    }),
+                )
+            })
+        } else {
+            let s_res = if need_songs {
+                let songs_payload = json!({
+                    "context": self.innertube_context(),
+                    "query": trimmed,
+                    "params": SONGS_SEARCH_PARAMS,
+                });
+                Some(self.post_innertube_with_limiter(
+                    SEARCH_URL,
+                    &songs_payload,
+                    &self.search_enrich_limiter,
+                ))
+            } else {
+                None
+            };
+            let v_res = if need_videos {
+                let videos_payload = json!({
+                    "context": self.innertube_context(),
+                    "query": trimmed,
+                    "params": VIDEO_SEARCH_PARAMS,
+                });
+                Some(self.post_innertube_with_limiter(
+                    SEARCH_URL,
+                    &videos_payload,
+                    &self.search_enrich_limiter,
+                ))
+            } else {
+                None
+            };
+            (
+                s_res.unwrap_or(Ok(Value::Null)),
+                v_res.unwrap_or(Ok(Value::Null)),
+            )
+        };
+
+        if need_songs {
+            match songs_res {
                 Ok(songs_root) => {
                     let songs_results = parse_search_results(&songs_root);
                     if !songs_results.tracks.is_empty() {
@@ -394,17 +513,8 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             }
         }
 
-        if results.videos.is_empty() {
-            let videos_payload = json!({
-                "context": self.innertube_context(),
-                "query": trimmed,
-                "params": VIDEO_SEARCH_PARAMS,
-            });
-            match self.post_innertube_with_limiter(
-                SEARCH_URL,
-                &videos_payload,
-                &self.search_enrich_limiter,
-            ) {
+        if need_videos {
+            match videos_res {
                 Ok(videos_root) => {
                     let videos_results = parse_search_results(&videos_root);
                     let mut seen_ids: HashSet<String> =
@@ -743,6 +853,37 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             }
         }
         Ok(info)
+    }
+
+    fn list_account_channels(&self) -> Result<Vec<AccountChannel>, SourceError> {
+        if !self.is_authenticated() {
+            return Ok(Vec::new());
+        }
+        let cache_key = format!("channels:{}", self.auth_epoch.load(Ordering::Relaxed));
+        if let Some(cached) = self
+            .cache
+            .get_json::<Vec<AccountChannel>>("account", &cache_key)
+        {
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "accountReadMask": {
+                "returnOwner": true,
+                "returnBrandAccounts": true,
+            }
+        });
+        let root = self.post_innertube(ACCOUNTS_LIST_URL, &payload)?;
+        let channels = parse_account_channels(&root);
+        if !channels.is_empty() {
+            if let Err(err) =
+                self.cache
+                    .put_json("account", &cache_key, ACCOUNT_CACHE_TTL, &channels)
+            {
+                warn!("failed to cache account channels: {err}");
+            }
+        }
+        Ok(channels)
     }
 
     fn get_uploaded_songs(&self) -> Result<Vec<TrackSummary>, SourceError> {
@@ -1600,6 +1741,36 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                 .put_json("counterparts", &cache_key, COUNTERPART_CACHE_TTL, &result)
         {
             warn!("failed to cache track counterpart: {err}");
+        }
+        if let Some(ref cp) = result {
+            if let (Some(audio_id), Some(video_id)) =
+                (cp.audio_id.as_deref(), cp.video_id.as_deref())
+            {
+                let other_id = if audio_id == trimmed && video_id != trimmed {
+                    Some(video_id)
+                } else if video_id == trimmed && audio_id != trimmed {
+                    Some(audio_id)
+                } else {
+                    None
+                };
+                if let Some(other) = other_id.filter(|id| !id.trim().is_empty()) {
+                    let rev_key = format!("v2:{}:{other}", self.auth_scope());
+                    let rev_val = Some(TrackCounterpart {
+                        source_id: other.to_string(),
+                        video_id: cp.video_id.clone(),
+                        audio_id: cp.audio_id.clone(),
+                        via: cp.via.clone(),
+                    });
+                    if let Err(err) = self.cache.put_json(
+                        "counterparts",
+                        &rev_key,
+                        COUNTERPART_CACHE_TTL,
+                        &rev_val,
+                    ) {
+                        warn!("failed to cache reverse track counterpart: {err}");
+                    }
+                }
+            }
         }
         Ok(result)
     }
@@ -3963,6 +4134,109 @@ fn parse_account_info(root: &Value) -> Option<AccountInfo> {
     })
 }
 
+fn sanitize_scope_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn extract_channel_page_id(item: &Value) -> Option<String> {
+    let tokens = item
+        .get("serviceEndpoint")
+        .and_then(|ep| ep.get("selectActiveIdentityEndpoint"))
+        .and_then(|sa| sa.get("supportedTokens"))
+        .and_then(Value::as_array)?;
+    for token in tokens {
+        if let Some(pid) = token
+            .get("pageIdToken")
+            .and_then(|p| p.get("pageId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(pid.to_string());
+        }
+        if let Some(pid) = token
+            .get("delegatedSessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(pid.to_string());
+        }
+    }
+    None
+}
+
+fn parse_account_channels(root: &Value) -> Vec<AccountChannel> {
+    fn walk<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
+        match val {
+            Value::Object(map) => {
+                if let Some(item) = map.get("accountItemRenderer") {
+                    out.push(item);
+                } else if let Some(item) = map.get("accountItem").and_then(|v| {
+                    v.get("accountItemRenderer")
+                        .or_else(|| v.is_object().then_some(v))
+                }) {
+                    out.push(item);
+                }
+                for child in map.values() {
+                    walk(child, out);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut renderers = Vec::new();
+    walk(root, &mut renderers);
+
+    let mut channels = Vec::new();
+    let mut seen_page_ids: HashSet<Option<String>> = HashSet::new();
+    for item in renderers {
+        let name = collect_runs_text(item.get("accountName"));
+        let name = if name.is_empty() {
+            collect_runs_text(item.get("title"))
+        } else {
+            name
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let handle = Some(collect_runs_text(item.get("channelHandle"))).filter(|s| !s.is_empty());
+        let has_channel = item
+            .get("hasChannel")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let is_selected = item
+            .get("isSelected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let page_id = extract_channel_page_id(item);
+        if seen_page_ids.insert(page_id.clone()) {
+            channels.push(AccountChannel {
+                name,
+                handle,
+                has_channel,
+                page_id,
+                is_selected,
+            });
+        }
+    }
+    channels
+}
+
 fn parse_track_detail(requested_id: &str, root: &Value) -> Result<TrackDetail, SourceError> {
     let details = root.get("videoDetails").ok_or_else(|| {
         SourceError::Parse("missing `videoDetails` in player response".to_string())
@@ -4942,6 +5216,88 @@ mod tests {
             parse_counterpart_from_next("4NRXx6U8ABQ", &atv_next).expect("OMV -> ATV counterpart");
         assert_eq!(from_omv.audio_id.as_deref(), Some("J7p4bzqLvCw"));
         assert_eq!(from_omv.video_id.as_deref(), Some("4NRXx6U8ABQ"));
+    }
+
+    #[test]
+    fn resolve_counterpart_populates_reverse_cache_for_instant_bidirectional_lookup() {
+        let cache_dir = temp_cache_dir("ytm-counterpart-bidi");
+        let next_resp = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [{
+                                                        "playlistPanelVideoWrapperRenderer": {
+                                                            "primaryRenderer": {
+                                                                "playlistPanelVideoRenderer": {
+                                                                    "videoId": "SONG_BIDI",
+                                                                    "navigationEndpoint": {
+                                                                        "watchEndpoint": {
+                                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                                "watchEndpointMusicConfig": {
+                                                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "counterpart": [{
+                                                                "counterpartRenderer": {
+                                                                    "playlistPanelVideoRenderer": {
+                                                                        "videoId": "MV_BIDI",
+                                                                        "navigationEndpoint": {
+                                                                            "watchEndpoint": {
+                                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                                    "watchEndpointMusicConfig": {
+                                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        })
+        .to_string();
+        // Queue strictly ONE HTTP response: the reverse lookup must hit disk cache with 0 network calls.
+        let transport = MockTransport::with_posts(vec![HttpResponse {
+            status: 200,
+            body: next_resp,
+        }]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let fwd = client
+            .resolve_counterpart(&TrackId("SONG_BIDI".to_string()), None, None, None)
+            .expect("forward counterpart lookup")
+            .expect("should resolve forward counterpart");
+        assert_eq!(fwd.video_id.as_deref(), Some("MV_BIDI"));
+
+        let rev = client
+            .resolve_counterpart(&TrackId("MV_BIDI".to_string()), None, None, None)
+            .expect("reverse lookup should hit cache cleanly")
+            .expect("reverse counterpart should exist");
+        assert_eq!(rev.audio_id.as_deref(), Some("SONG_BIDI"));
+        assert_eq!(rev.video_id.as_deref(), Some("MV_BIDI"));
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
@@ -7050,5 +7406,187 @@ mod tests {
         assert!(ids.contains("PL_MATCH_1"));
         assert!(ids.contains("LM"));
         assert!(!ids.contains("PL_OTHER_2"));
+    }
+
+    #[test]
+    fn lists_brand_account_channels_and_injects_page_id_header_and_context() {
+        let cache_dir = temp_cache_dir("brand-channels");
+        let _ = fs::remove_dir_all(&cache_dir);
+
+        let accounts_body = json!({
+            "actions": [{
+                "getMultiPageMenuAction": {
+                    "menu": {
+                        "multiPageMenuRenderer": {
+                            "sections": [{
+                                "accountSectionListRenderer": {
+                                    "contents": [{
+                                        "accountItemSectionRenderer": {
+                                            "contents": [
+                                                {
+                                                    "accountItemRenderer": {
+                                                        "accountName": { "runs": [{ "text": "Primary User" }] },
+                                                        "channelHandle": { "runs": [{ "text": "@primaryuser" }] },
+                                                        "hasChannel": true,
+                                                        "isSelected": true,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    { "accountSigninStatusToken": { "isSignedIn": true } }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "accountItemRenderer": {
+                                                        "accountName": { "runs": [{ "text": "Brand Music" }] },
+                                                        "channelHandle": { "runs": [{ "text": "@MyBrand" }] },
+                                                        "hasChannel": true,
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    { "pageIdToken": { "pageId": "109876543210987654321" } }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "accountItemRenderer": {
+                                                        "accountName": { "runs": [{ "text": "Alt Profile" }] },
+                                                        "hasChannel": false,
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    { "delegatedSessionId": "11223344556677889900" }
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+
+        let brand_account_info = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Brand Music" }] },
+                                    "channelHandle": { "runs": [{ "text": "@MyBrand" }] }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+
+        let primary_account_info = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Primary User" }] },
+                                    "channelHandle": { "runs": [{ "text": "@primaryuser" }] }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        });
+
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: accounts_body.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: brand_account_info.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: primary_account_info.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        assert!(client.list_account_channels().expect("anon").is_empty());
+
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tLOGIN_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+
+        let channels = client.list_account_channels().expect("channels");
+        assert_eq!(channels.len(), 3);
+        assert_eq!(channels[0].name, "Primary User");
+        assert_eq!(channels[0].page_id, None);
+        assert!(channels[0].is_selected);
+        assert!(channels[0].has_channel);
+
+        assert_eq!(channels[1].name, "Brand Music");
+        assert_eq!(channels[1].handle.as_deref(), Some("@MyBrand"));
+        assert_eq!(
+            channels[1].page_id.as_deref(),
+            Some("109876543210987654321")
+        );
+        assert!(!channels[1].is_selected);
+
+        assert_eq!(channels[2].name, "Alt Profile");
+        assert!(!channels[2].has_channel);
+        assert_eq!(channels[2].page_id.as_deref(), Some("11223344556677889900"));
+
+        client.set_page_id(Some("109876543210987654321".to_string()));
+        let brand_acc = client
+            .get_account_info()
+            .expect("brand acc")
+            .expect("some brand acc");
+        assert_eq!(brand_acc.name.as_deref(), Some("Brand Music"));
+
+        client.set_page_id(None);
+        let primary_acc = client
+            .get_account_info()
+            .expect("primary acc")
+            .expect("some primary acc");
+        assert_eq!(primary_acc.name.as_deref(), Some("Primary User"));
+
+        let captured = client.transport.captured();
+        assert_eq!(captured.len(), 3);
+        let brand_req = &captured[1];
+        assert!(brand_req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Goog-PageId" && v == "109876543210987654321"));
+        let brand_body: Value = serde_json::from_str(&brand_req.body).expect("json");
+        assert_eq!(
+            brand_body["context"]["user"]["onBehalfOfUser"].as_str(),
+            Some("109876543210987654321")
+        );
+
+        let primary_req = &captured[2];
+        assert!(!primary_req
+            .headers
+            .iter()
+            .any(|(k, _)| k == "X-Goog-PageId"));
+        let primary_body: Value = serde_json::from_str(&primary_req.body).expect("json");
+        assert!(primary_body["context"].get("user").is_none());
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

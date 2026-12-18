@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +18,8 @@ use yourust_platform::{
 use yourust_source::{
     AlbumDetail, AlbumId, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary, AuthCookies,
     HomeFeed, HomeSection, HttpTransport, LikeStatus, MusicSource, PlaylistDetail, PlaylistId,
-    PlaylistSummary, SearchResults as SourceSearchResults, SearchScope, SourceError, Thumbnail,
-    TrackId, TrackRating, TrackSummary, WinHttpTransport, YtmClient,
+    PlaylistSummary, ResolvedVideo, SearchResults as SourceSearchResults, SearchScope, SourceError,
+    Thumbnail, TrackId, TrackRating, TrackSummary, WinHttpTransport, YtmClient,
 };
 
 use crate::art::Art;
@@ -169,6 +169,7 @@ pub enum Req {
         max_height: u32,
     },
     MusicVideo(Track),
+    SongVersion(Track),
     Canvas(Track),
     Prefetch {
         video_id: String,
@@ -308,7 +309,9 @@ impl Req {
             | Req::Prefetch { .. }
             | Req::StageNext { .. }
             | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
-            Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
+            Req::VideoStream { .. } | Req::MusicVideo(_) | Req::SongVersion(_) => {
+                crate::tr!("ui-video")
+            }
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => {
                 crate::tr!("ui-like")
@@ -353,6 +356,7 @@ impl Req {
                 | Req::Segments { .. }
                 | Req::ArtistPicture { .. }
                 | Req::MusicVideo(_)
+                | Req::SongVersion(_)
                 | Req::LyricsExtras { .. }
                 | Req::Comments { .. }
                 | Req::CommentsPage { .. }
@@ -886,6 +890,10 @@ pub enum Resp {
         song: String,
         video: Option<ytm::MusicVideo>,
     },
+    SongVersion {
+        video: String,
+        song: Option<Track>,
+    },
     LoggedIn(bool),
     SearchForgotten,
     SpeedDialChanged {
@@ -898,6 +906,30 @@ pub enum Resp {
         failed: Box<Resp>,
     },
     Reachable(bool),
+}
+
+const CHANNEL_PAGE_ID_FILE: &str = "channel_page_id";
+
+fn load_saved_page_id(data_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(data_dir.join(CHANNEL_PAGE_ID_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn save_page_id(data_dir: &Path, page_id: Option<&str>) -> std::io::Result<()> {
+    let path = data_dir.join(CHANNEL_PAGE_ID_FILE);
+    match page_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => {
+            std::fs::create_dir_all(data_dir)?;
+            std::fs::write(path, pid)
+        }
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
 }
 
 #[derive(Clone)]
@@ -915,6 +947,12 @@ pub struct Backend {
     cookie_guard: Arc<Mutex<Option<TempCookieFile>>>,
     track_cache: Arc<Mutex<HashMap<String, Track>>>,
     video_stream_cache: Arc<Mutex<HashMap<(String, u32), (innertube::VideoStream, Instant)>>>,
+    home_epoch: Arc<AtomicU64>,
+    latest_suggest_round: Arc<AtomicU64>,
+}
+
+fn suggest_round_is_current(latest: &AtomicU64, round: u64) -> bool {
+    latest.load(Ordering::Acquire) <= round
 }
 
 struct PlainSourceBridge(Arc<YtmClient<WinHttpTransport>>);
@@ -961,7 +999,7 @@ impl Backend {
         std::fs::create_dir_all(&storage)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(6)
+            .max_blocking_threads(20)
             .thread_keep_alive(Duration::from_secs(15))
             .thread_name("yourust-net")
             .enable_all()
@@ -981,6 +1019,7 @@ impl Backend {
         if let Ok(Some((netscape, _))) = sessions.load_netscape_cookies() {
             if let Some(auth) = AuthCookies::from_netscape_text(&netscape) {
                 ytm.set_auth_cookies(Some(auth));
+                ytm.set_page_id(load_saved_page_id(&storage));
             }
             if let Ok(guard) = TempCookieFile::create(&app_paths.data_dir, &netscape) {
                 audio.send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
@@ -1004,12 +1043,14 @@ impl Backend {
             wake,
             data_dir: storage,
             ytm,
-            stream_client: Arc::new(yourust_source::InnerTubeStreamClient::new()),
+            stream_client: crate::audio::shared_stream_client(),
             lyrics,
             sessions,
             cookie_guard: Arc::new(Mutex::new(cookie_guard)),
             track_cache: Arc::new(Mutex::new(HashMap::new())),
             video_stream_cache: Arc::new(Mutex::new(HashMap::new())),
+            home_epoch: Arc::new(AtomicU64::new(0)),
+            latest_suggest_round: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1089,7 +1130,9 @@ impl Backend {
         &self.data_dir
     }
 
-    pub fn set_high_quality(&self, _on: bool) {}
+    pub fn set_high_quality(&self, on: bool) {
+        self.audio.send(AudioCmd::SetHighQuality(on));
+    }
     pub fn set_backup_stream(&self, _on: bool) {}
     pub fn set_hide_explicit(&self, _on: bool, _restricted: bool) {}
     pub fn set_locale(&self, locale: crate::locale::Locale) {
@@ -1110,15 +1153,74 @@ impl Backend {
         let quiet = req.quiet();
         let this = self.clone();
 
-        // Fast-path synchronous playback / prefetch dispatch before spawning worker
+        // Fast-path synchronous playback / prefetch / video stream dispatch before spawning generic worker.
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
         match &req {
             Req::Play {
                 video_id,
                 generation,
                 at,
                 song,
+                song_of,
                 ..
             } => {
+                if song.is_none()
+                    && let Some(mv_track) = song_of.clone()
+                {
+                    let video_id = video_id.clone();
+                    let generation = *generation;
+                    let at = *at;
+                    self.rt.spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if this.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+                                return;
+                            }
+                            let cp = this.ytm.resolve_counterpart(
+                                &TrackId(mv_track.id.clone()),
+                                None,
+                                None,
+                                None,
+                            );
+                            if this.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+                                return;
+                            }
+                            let matched_song =
+                                cp.ok().flatten().and_then(|c| c.audio_id).and_then(|aid| {
+                                    let trimmed = aid.trim();
+                                    (!trimmed.is_empty() && trimmed != video_id).then(|| Track {
+                                        id: trimmed.to_owned(),
+                                        title: mv_track.title.clone(),
+                                        artists: mv_track.artists.clone(),
+                                        album: mv_track.album.clone(),
+                                        duration: mv_track.duration,
+                                        thumbs: mv_track.thumbs.clone(),
+                                        music_video: false,
+                                        video: false,
+                                        ..Default::default()
+                                    })
+                                });
+                            let (play_id, play_title) = match &matched_song {
+                                Some(s) => (s.id.clone(), s.title.clone()),
+                                None => (video_id.clone(), mv_track.title.clone()),
+                            };
+                            let _ = tx.send(Resp::PlayingAs {
+                                generation,
+                                listed: video_id,
+                                song: matched_song,
+                            });
+                            wake();
+                            this.audio.send(AudioCmd::PlayTrack {
+                                generation,
+                                video_id: play_id,
+                                title: play_title,
+                                at,
+                            });
+                        })
+                        .await;
+                    });
+                    return;
+                }
                 let play_id = song
                     .as_ref()
                     .map(|t| t.id.as_str())
@@ -1142,6 +1244,21 @@ impl Backend {
                 });
                 return;
             }
+            Req::VideoStream {
+                video_id,
+                max_height,
+            } => {
+                let video_id = video_id.clone();
+                let max_height = *max_height;
+                let _ = std::thread::Builder::new()
+                    .name("yourust-vstream".into())
+                    .spawn(move || {
+                        let resp = this.resolve_video_stream_req(video_id, max_height);
+                        let _ = tx.send(resp);
+                        wake();
+                    });
+                return;
+            }
             Req::Prefetch { video_id, .. } => {
                 this.audio.send(AudioCmd::Prefetch(vec![format!(
                     "https://music.youtube.com/watch?v={video_id}"
@@ -1149,12 +1266,17 @@ impl Backend {
                 return;
             }
             Req::StageNext { .. } | Req::GaplessStarted { .. } => return,
+            Req::Home(_) => {
+                self.home_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            Req::Suggest { round, .. } => {
+                self.latest_suggest_round
+                    .fetch_max(*round, Ordering::AcqRel);
+            }
             _ => {}
         }
 
         let api = self.api.clone();
-        let tx = self.tx.clone();
-        let wake = self.wake.clone();
         self.rt.spawn(async move {
             let res = tokio::task::spawn_blocking(move || this.handle_sync(req)).await;
             let resp = match res {
@@ -1202,18 +1324,29 @@ impl Backend {
     fn handle_sync(&self, req: Req) -> Result<Option<Resp>, SourceError> {
         match req {
             Req::Home(params) => {
-                let mut feed = self.ytm.get_home_page(params.as_deref())?;
-                if feed.sections.len() < 4 {
-                    if let Some(tok) = feed.continuation.clone() {
-                        if let Ok(more) = self.ytm.get_home_continuation(&tok) {
-                            feed.sections.extend(more.sections);
-                            feed.continuation = more.continuation;
-                        }
-                    }
-                }
+                let epoch = self.home_epoch.load(Ordering::Acquire);
+                let feed = self.ytm.get_home_page(params.as_deref())?;
+                let section_count = feed.sections.len();
+                let next_token = feed.continuation.clone();
                 let (page, tracks) = map_home_feed(feed);
                 self.cache_tracks(&tracks);
-                Ok(Some(Resp::Home(page)))
+                if self.home_epoch.load(Ordering::Acquire) != epoch {
+                    return Ok(None);
+                }
+                let _ = self.tx.send(Resp::Home(page));
+                self.wake();
+                if section_count < 4
+                    && let Some(tok) = next_token
+                    && self.home_epoch.load(Ordering::Acquire) == epoch
+                    && let Ok(more) = self.ytm.get_home_continuation(&tok)
+                    && self.home_epoch.load(Ordering::Acquire) == epoch
+                {
+                    let (more_page, more_tracks) = map_home_feed(more);
+                    self.cache_tracks(&more_tracks);
+                    let _ = self.tx.send(Resp::HomeMore(more_page));
+                    self.wake();
+                }
+                Ok(None)
             }
             Req::HomeMore(token) => {
                 let feed = self.ytm.get_home_continuation(&token)?;
@@ -1232,7 +1365,19 @@ impl Backend {
                 Ok(Some(Resp::QuickPicksMore { seed, tracks }))
             }
             Req::Explore(_) => {
-                let feed = self.ytm.get_explore()?;
+                let (feed_res, moods_res) = std::thread::scope(|s| {
+                    let h_feed = s.spawn(|| self.ytm.get_explore());
+                    let h_moods = s.spawn(|| self.ytm.get_mood_categories());
+                    (
+                        h_feed
+                            .join()
+                            .unwrap_or_else(|_| Err(SourceError::Parse("explore panicked".into()))),
+                        h_moods
+                            .join()
+                            .unwrap_or_else(|_| Err(SourceError::Parse("moods panicked".into()))),
+                    )
+                });
+                let feed = feed_res?;
                 let mut new_albums = Vec::new();
                 let mut charts = Vec::new();
                 let mut top = Vec::new();
@@ -1252,9 +1397,7 @@ impl Backend {
                     top.extend(sec.tracks.iter().map(map_track));
                 }
                 self.cache_tracks(&top);
-                let moods = self
-                    .ytm
-                    .get_mood_categories()
+                let moods = moods_res
                     .unwrap_or_default()
                     .into_iter()
                     .map(|g| ytm::MoodGroup {
@@ -1329,7 +1472,13 @@ impl Backend {
                 }))
             }
             Req::Suggest { query, round } => {
+                if !suggest_round_is_current(&self.latest_suggest_round, round) {
+                    return Ok(None);
+                }
                 let res = self.ytm.get_search_suggestions(&query)?;
+                if !suggest_round_is_current(&self.latest_suggest_round, round) {
+                    return Ok(None);
+                }
                 let terms = res
                     .terms
                     .into_iter()
@@ -1457,11 +1606,72 @@ impl Backend {
                     })),
                 }
             }
-            Req::Channels => Ok(Some(Resp::Channels(Channels {
-                list: Vec::new(),
-                current: None,
-                epoch: self.api.epoch(),
-            }))),
+            Req::Channels => {
+                if !self.is_logged_in() {
+                    return Ok(Some(Resp::Channels(Channels {
+                        list: Vec::new(),
+                        current: None,
+                        epoch: self.api.epoch(),
+                    })));
+                }
+                match self.ytm.list_account_channels() {
+                    Ok(raw) => {
+                        let list = raw
+                            .into_iter()
+                            .map(|c| ytm::Channel {
+                                name: c.name,
+                                handle: c.handle,
+                                has_channel: c.has_channel,
+                                page_id: c.page_id,
+                            })
+                            .collect();
+                        Ok(Some(Resp::Channels(Channels {
+                            list,
+                            current: self.ytm.page_id(),
+                            epoch: self.api.epoch(),
+                        })))
+                    }
+                    Err(e) => {
+                        if matches!(e, SourceError::RateLimited) {
+                            self.api.set_limited(true);
+                        }
+                        log::debug!("account channels fetch failed: {e}");
+                        Ok(None)
+                    }
+                }
+            }
+            Req::SwitchChannel { page_id, epoch } => {
+                if !self.is_logged_in() || epoch != self.api.epoch() {
+                    return Ok(Some(Resp::SwitchedChannel {
+                        page_id,
+                        epoch: self.api.epoch(),
+                        error: Some("Session changed, please try again".to_string()),
+                    }));
+                }
+                let clean = page_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Err(e) = save_page_id(&self.data_dir, clean.as_deref()) {
+                    log::warn!("failed to persist channel selection: {e}");
+                    return Ok(Some(Resp::SwitchedChannel {
+                        page_id: clean,
+                        epoch: self.api.epoch(),
+                        error: Some(e.to_string()),
+                    }));
+                }
+                self.ytm.set_page_id(clean.clone());
+                self.track_cache.lock().unwrap().clear();
+                let new_epoch = self.api.bump_epoch();
+                log::info!(
+                    "switched YouTube channel (brand_account={})",
+                    clean.is_some()
+                );
+                Ok(Some(Resp::SwitchedChannel {
+                    page_id: clean,
+                    epoch: new_epoch,
+                    error: None,
+                }))
+            }
             Req::Radio {
                 seed,
                 song_of,
@@ -1510,9 +1720,48 @@ impl Backend {
                         },
                         offset_ms: 0,
                     });
+                if let Some(ref mv) = video {
+                    self.audio.send(AudioCmd::Prefetch(vec![format!(
+                        "https://music.youtube.com/watch?v={}",
+                        mv.video.id
+                    )]));
+                }
                 Ok(Some(Resp::MusicVideo {
                     song: track.id,
                     video,
+                }))
+            }
+            Req::SongVersion(mv_track) => {
+                let cp = self.ytm.resolve_counterpart(
+                    &TrackId(mv_track.id.clone()),
+                    None,
+                    None,
+                    None,
+                )?;
+                let song = cp
+                    .and_then(|c| c.audio_id)
+                    .map(|aid| aid.trim().to_owned())
+                    .filter(|aid| !aid.is_empty() && aid != &mv_track.id)
+                    .map(|audio_id| Track {
+                        id: audio_id,
+                        title: mv_track.title.clone(),
+                        artists: mv_track.artists.clone(),
+                        album: mv_track.album.clone(),
+                        duration: mv_track.duration,
+                        thumbs: mv_track.thumbs.clone(),
+                        music_video: false,
+                        video: false,
+                        ..Default::default()
+                    });
+                if let Some(ref song_track) = song {
+                    self.audio.send(AudioCmd::Prefetch(vec![format!(
+                        "https://music.youtube.com/watch?v={}",
+                        song_track.id
+                    )]));
+                }
+                Ok(Some(Resp::SongVersion {
+                    video: mv_track.id,
+                    song,
                 }))
             }
             Req::Like { video_id, like } => {
@@ -1570,6 +1819,8 @@ impl Backend {
                 self.sessions
                     .save_netscape_cookies(&netscape)
                     .map_err(|e| SourceError::Parse(e.to_string()))?;
+                self.ytm.set_page_id(None);
+                let _ = save_page_id(&self.data_dir, None);
                 self.ytm.set_auth_cookies(Some(auth));
                 let paths = AppPaths::from_env().ok();
                 if let Some(p) = paths
@@ -1584,6 +1835,8 @@ impl Backend {
             }
             Req::Logout => {
                 let _ = self.sessions.clear_session();
+                self.ytm.set_page_id(None);
+                let _ = save_page_id(&self.data_dir, None);
                 self.ytm.set_auth_cookies(None);
                 self.audio.send(AudioCmd::SetCookieFile(None));
                 *self.cookie_guard.lock().unwrap() = None;
@@ -1940,136 +2193,7 @@ impl Backend {
             Req::VideoStream {
                 video_id,
                 max_height,
-            } => {
-                let cap_h = if max_height == 0 {
-                    720
-                } else {
-                    max_height.clamp(144, 1080)
-                };
-                {
-                    let now = Instant::now();
-                    let mut cache = self.video_stream_cache.lock().unwrap();
-                    cache.retain(|_, (_, exp)| *exp > now);
-                    if let Some((cached, _)) = cache.get(&(video_id.clone(), cap_h)) {
-                        return Ok(Some(Resp::VideoStream {
-                            video_id,
-                            max_height,
-                            stream: Some(cached.clone()),
-                        }));
-                    }
-                }
-
-                let yt_dlp_path = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
-                    .filter(|p| p.exists());
-                let cookie_file = self
-                    .cookie_guard
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|c| c.path().to_path_buf()));
-                let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-                let now_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-
-                let resolved = self
-                    .stream_client
-                    .resolve_stream(&video_id, yourust_source::StreamMediaKind::Video);
-                let (stream, expires_at) = match resolved {
-                    Ok(direct) => {
-                        let now = Instant::now();
-                        let mut ttl =
-                            yourust_player::parse_stream_ttl(&direct.stream_url, now_unix);
-                        if let Some(exp_in) = direct.expires_in_secs {
-                            let clamped = exp_in.saturating_sub(300).clamp(60, 7200);
-                            ttl = ttl.min(Duration::from_secs(clamped));
-                        }
-                        let ready_at =
-                            yourust_player::stream_activation_delay(&direct.stream_url, None)
-                                .map(|d| now + d);
-                        (
-                            innertube::VideoStream {
-                                url: direct.stream_url,
-                                width: 0,
-                                height: max_height,
-                                init_end: 0,
-                                index: (0, 0),
-                                user_agent: Some(direct.user_agent),
-                                yt_dlp_path,
-                                cookie_file,
-                                ready_at,
-                                fallback_url: Some(watch_url),
-                            },
-                            Some(now + ttl),
-                        )
-                    }
-                    Err(_) => match yourust_player::resolve_video_only_via_yt_dlp(
-                        &video_id,
-                        cap_h,
-                        yt_dlp_path.as_deref(),
-                        "node",
-                        Some(&self.data_dir.join("ytdlp-cache")),
-                        cookie_file.as_deref(),
-                    ) {
-                        Ok(yt) => (
-                            innertube::VideoStream {
-                                url: yt.stream_url,
-                                width: 0,
-                                height: max_height,
-                                init_end: 0,
-                                index: (0, 0),
-                                user_agent: yt.user_agent,
-                                yt_dlp_path,
-                                cookie_file,
-                                ready_at: yt.ready_at,
-                                fallback_url: Some(watch_url),
-                            },
-                            Some(yt.expires_at),
-                        ),
-                        Err(_) => (
-                            innertube::VideoStream {
-                                url: watch_url,
-                                width: 0,
-                                height: max_height,
-                                init_end: 0,
-                                index: (0, 0),
-                                user_agent: None,
-                                yt_dlp_path,
-                                cookie_file,
-                                ready_at: None,
-                                fallback_url: None,
-                            },
-                            None,
-                        ),
-                    },
-                };
-
-                if let Some(exp) = expires_at {
-                    let now = Instant::now();
-                    if exp > now {
-                        let mut cache = self.video_stream_cache.lock().unwrap();
-                        cache.retain(|_, (_, e)| *e > now);
-                        if cache.len() >= 16 {
-                            if let Some(oldest_k) = cache
-                                .iter()
-                                .min_by_key(|(_, (_, e))| *e)
-                                .map(|(k, _)| k.clone())
-                            {
-                                cache.remove(&oldest_k);
-                            }
-                        }
-                        cache.insert((video_id.clone(), cap_h), (stream.clone(), exp));
-                    }
-                }
-
-                Ok(Some(Resp::VideoStream {
-                    video_id,
-                    max_height,
-                    stream: Some(stream),
-                }))
-            }
+            } => Ok(Some(self.resolve_video_stream_req(video_id, max_height))),
             Req::LyricsExtras {
                 video_id,
                 source,
@@ -2259,6 +2383,193 @@ impl Backend {
             library: Vec::new(),
             playlists,
             similar,
+        }
+    }
+
+    fn resolve_video_stream_req(&self, video_id: String, max_height: u32) -> Resp {
+        let cap_h = if max_height == 0 {
+            720
+        } else {
+            max_height.clamp(144, 1080)
+        };
+        {
+            let now = Instant::now();
+            let mut cache = self.video_stream_cache.lock().unwrap();
+            cache.retain(|_, (_, exp)| *exp > now);
+            if let Some((cached, _)) = cache.get(&(video_id.clone(), cap_h)) {
+                return Resp::VideoStream {
+                    video_id,
+                    max_height,
+                    stream: Some(cached.clone()),
+                };
+            }
+        }
+
+        let yt_dlp_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
+            .filter(|p| p.exists())
+            .or_else(|| {
+                let local = PathBuf::from("bin").join("yt-dlp.exe");
+                local.exists().then_some(local)
+            });
+        let cookie_file = self
+            .cookie_guard
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.path().to_path_buf()));
+        let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let direct_fallback = match self
+            .stream_client
+            .resolve_video_fmp4_or_direct(&video_id, cap_h)
+        {
+            Ok(ResolvedVideo::Fmp4(fmp4)) => {
+                let now = Instant::now();
+                let ttl = yourust_player::parse_stream_ttl(&fmp4.url, now_unix);
+                let src = format!("innertube:{}", fmp4.client_name);
+                let itag = fmp4
+                    .itag
+                    .or_else(|| yourust_player::extract_stream_itag(&fmp4.url));
+                let mode = format!("fmp4-h264 ({}x{})", fmp4.width, fmp4.height);
+                Some((
+                    innertube::VideoStream {
+                        url: fmp4.url,
+                        width: fmp4.width,
+                        height: fmp4.height,
+                        init_end: fmp4.init_end,
+                        index: fmp4.index,
+                        user_agent: Some(fmp4.user_agent),
+                        yt_dlp_path: yt_dlp_path.clone(),
+                        cookie_file: cookie_file.clone(),
+                        ready_at: None,
+                        fallback_url: Some(watch_url.clone()),
+                    },
+                    Some(now + ttl),
+                    src,
+                    itag,
+                    mode,
+                ))
+            }
+            Ok(ResolvedVideo::Direct(direct))
+                if yourust_player::stream_activation_delay(&direct.stream_url, None).is_none() =>
+            {
+                let now = Instant::now();
+                let mut ttl = yourust_player::parse_stream_ttl(&direct.stream_url, now_unix);
+                if let Some(exp_in) = direct.expires_in_secs {
+                    let clamped = exp_in.saturating_sub(300).clamp(60, 7200);
+                    ttl = ttl.min(Duration::from_secs(clamped));
+                }
+                let src = format!("innertube:{}", direct.client_name);
+                let itag = direct
+                    .itag
+                    .or_else(|| yourust_player::extract_stream_itag(&direct.stream_url));
+                Some((
+                    innertube::VideoStream {
+                        url: direct.stream_url,
+                        width: 0,
+                        height: max_height,
+                        init_end: 0,
+                        index: (0, 0),
+                        user_agent: Some(direct.user_agent),
+                        yt_dlp_path: yt_dlp_path.clone(),
+                        cookie_file: cookie_file.clone(),
+                        ready_at: None,
+                        fallback_url: Some(watch_url.clone()),
+                    },
+                    Some(now + ttl),
+                    src,
+                    itag,
+                    "mpv".to_string(),
+                ))
+            }
+            _ => None,
+        };
+
+        let (stream, expires_at, resolved_source, resolved_itag, resolved_mode) =
+            match direct_fallback {
+                Some(ok) => ok,
+                None => match yourust_player::resolve_video_only_via_yt_dlp(
+                    &video_id,
+                    cap_h,
+                    yt_dlp_path.as_deref(),
+                    "node",
+                    Some(&self.data_dir.join("ytdlp-cache")),
+                    cookie_file.as_deref(),
+                ) {
+                    Ok(yt) => {
+                        let yt_itag = yt.itag;
+                        (
+                            innertube::VideoStream {
+                                url: yt.stream_url,
+                                width: 0,
+                                height: max_height,
+                                init_end: 0,
+                                index: (0, 0),
+                                user_agent: yt.user_agent,
+                                yt_dlp_path,
+                                cookie_file,
+                                ready_at: yt.ready_at,
+                                fallback_url: Some(watch_url),
+                            },
+                            Some(yt.expires_at),
+                            "yt-dlp".to_string(),
+                            yt_itag,
+                            "mpv".to_string(),
+                        )
+                    }
+                    Err(_) => (
+                        innertube::VideoStream {
+                            url: watch_url,
+                            width: 0,
+                            height: max_height,
+                            init_end: 0,
+                            index: (0, 0),
+                            user_agent: None,
+                            yt_dlp_path,
+                            cookie_file,
+                            ready_at: None,
+                            fallback_url: None,
+                        },
+                        None,
+                        "ytdl_hook".to_string(),
+                        None,
+                        "mpv".to_string(),
+                    ),
+                },
+            };
+
+        log::info!(
+            "video stream resolved for {video_id}: mode={resolved_mode} source={resolved_source} max_height={cap_h} itag={}",
+            resolved_itag.map_or_else(|| "n/a".to_string(), |i| i.to_string())
+        );
+
+        if let Some(exp) = expires_at {
+            let now = Instant::now();
+            if exp > now {
+                let mut cache = self.video_stream_cache.lock().unwrap();
+                cache.retain(|_, (_, e)| *e > now);
+                if cache.len() >= 16 {
+                    if let Some(oldest_k) = cache
+                        .iter()
+                        .min_by_key(|(_, (_, e))| *e)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_k);
+                    }
+                }
+                cache.insert((video_id.clone(), cap_h), (stream.clone(), exp));
+            }
+        }
+
+        Resp::VideoStream {
+            video_id,
+            max_height,
+            stream: Some(stream),
         }
     }
 }
@@ -2632,7 +2943,9 @@ fn parse_approx_count(s: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::map_lyrics_doc;
+    use super::{load_saved_page_id, map_lyrics_doc, save_page_id};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use yourust_lyrics::{LyricFormat, LyricLine, LyricsDocument};
 
     fn make_doc(format: LyricFormat, lines: Vec<LyricLine>) -> LyricsDocument {
@@ -2751,5 +3064,43 @@ mod tests {
         let mapped = map_lyrics_doc(doc);
         assert_eq!(mapped.lines.len(), 2);
         assert!(mapped.lines.iter().all(|l| !l.instrumental));
+    }
+
+    #[test]
+    fn channel_page_id_persists_and_clears_cleanly() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("test-channel-page-id-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        assert_eq!(load_saved_page_id(&dir), None);
+        save_page_id(&dir, Some("  109876543210987654321 \n")).expect("save page id");
+        assert_eq!(
+            load_saved_page_id(&dir).as_deref(),
+            Some("109876543210987654321")
+        );
+
+        save_page_id(&dir, None).expect("clear page id");
+        assert_eq!(load_saved_page_id(&dir), None);
+        save_page_id(&dir, Some("   ")).expect("empty clears page id");
+        assert_eq!(load_saved_page_id(&dir), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggest_round_check_skips_superseded_rounds() {
+        let latest = std::sync::atomic::AtomicU64::new(0);
+        assert!(super::suggest_round_is_current(&latest, 1));
+        latest.fetch_max(4, std::sync::atomic::Ordering::AcqRel);
+        assert!(!super::suggest_round_is_current(&latest, 2));
+        assert!(super::suggest_round_is_current(&latest, 4));
+        assert!(super::suggest_round_is_current(&latest, 5));
     }
 }

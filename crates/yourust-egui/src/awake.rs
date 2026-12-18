@@ -38,7 +38,10 @@ impl Keep {
     }
 
     pub fn from_key(k: &str) -> Self {
-        Self::ALL.into_iter().find(|v| v.key() == k).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|v| v.key() == k)
+            .unwrap_or_default()
     }
 }
 

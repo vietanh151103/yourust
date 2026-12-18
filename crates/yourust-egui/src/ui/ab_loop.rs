@@ -50,14 +50,20 @@ impl App {
     /// The loop of the song playing now, if it has one. By what's heard: the Song/Video
     /// switch puts another upload, with its own timing, in its place.
     pub(super) fn ab_loop(&self) -> Option<&AbLoop> {
-        self.ab_loop.as_ref().filter(|l| self.playing_id() == Some(l.id.as_str()))
+        self.ab_loop
+            .as_ref()
+            .filter(|l| self.playing_id() == Some(l.id.as_str()))
     }
 
     /// The loop for the song playing now, a new one if it has none.
     fn loop_here(&mut self) -> Option<&mut AbLoop> {
         let id = self.playing_id()?.to_owned();
         if self.ab_loop.as_ref().is_none_or(|l| l.id != id) {
-            self.ab_loop = Some(AbLoop { id, start: 0.0, end: None });
+            self.ab_loop = Some(AbLoop {
+                id,
+                start: 0.0,
+                end: None,
+            });
         }
         self.ab_loop.as_mut()
     }
@@ -75,7 +81,11 @@ impl App {
         let at = self.loop_latest().map_or(wanted, |l| wanted.min(l));
         // Picked after the start but kept clear of the end too close to it: no loop to
         // make, and the start stays where it was.
-        if at < wanted && self.ab_loop().is_some_and(|l| wanted >= l.start + MIN_LEN && at < l.start + MIN_LEN) {
+        if at < wanted
+            && self
+                .ab_loop()
+                .is_some_and(|l| wanted >= l.start + MIN_LEN && at < l.start + MIN_LEN)
+        {
             return;
         }
         if let Some(l) = self.loop_here() {
@@ -96,7 +106,11 @@ impl App {
     fn loop_latest(&self) -> Option<f64> {
         let speed = self.audio.status.speed() as f64;
         let d = self.audio.status.duration()?.as_secs_f64();
-        let fade = if self.crossfade { self.crossfade_secs as f64 * speed } else { 0.0 };
+        let fade = if self.crossfade {
+            self.crossfade_secs as f64 * speed
+        } else {
+            0.0
+        };
         let fade = if d > fade * 2.0 { fade } else { 0.0 };
         Some(d - fade - 0.5 * speed)
     }
@@ -121,10 +135,15 @@ impl App {
         }
         // A seek takes a moment to show in the position: don't send it twice. By the clock,
         // not egui's: that one stands still while the window is hidden.
-        if self.loop_sought.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+        if self
+            .loop_sought
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+        {
             return;
         }
-        let Some((start, end)) = self.ab_stretch() else { return };
+        let Some((start, end)) = self.ab_stretch() else {
+            return;
+        };
         // Where it is now, between the engine's 100 ms updates: the end comes when it does,
         // not up to a tenth of a second later.
         let pos = self.audio.status.position_smooth().as_secs_f64();
@@ -177,22 +196,40 @@ pub(super) fn loop_menu(app: &mut App, ui: &Ui, resp: &Response, line: Rect, tot
 /// The loop's stretch on a seek bar's `line`: lit along it in `mark`, with a tick at each
 /// end it has. The ticks have a dark edge, to show on a played part filled in `mark` too.
 /// While it loops, the part played before its start (at `pos`) is dimmed: not the loop's.
-pub(super) fn paint_loop(app: &App, ui: &Ui, line: Rect, total: f32, pos: f32, radius: f32, mark: Color32) {
-    let Some(l) = app.ab_loop().filter(|_| total > 0.0) else { return };
+pub(super) fn paint_loop(
+    app: &App,
+    ui: &Ui,
+    line: Rect,
+    total: f32,
+    pos: f32,
+    radius: f32,
+    mark: Color32,
+) {
+    let Some(l) = app.ab_loop().filter(|_| total > 0.0) else {
+        return;
+    };
     let x = |s: f64| line.left() + line.width() * (s as f32 / total).clamp(0.0, 1.0);
     let tick = |at: f32| {
         let r = Rect::from_center_size(pos2(at, line.center().y), vec2(2.0, line.height() + 8.0));
-        ui.painter().rect_filled(r, 1.0, theme::with_alpha(mark, 0.9));
-        ui.painter().rect_stroke(r, 1.0, egui::Stroke::new(1.0, theme::shade(0.35)), egui::StrokeKind::Outside);
+        ui.painter()
+            .rect_filled(r, 1.0, theme::with_alpha(mark, 0.9));
+        ui.painter().rect_stroke(
+            r,
+            1.0,
+            egui::Stroke::new(1.0, theme::shade(0.35)),
+            egui::StrokeKind::Outside,
+        );
     };
     // Looping: to the end it goes back from, kept clear of a crossfade.
     if let Some((_, end)) = app.ab_stretch() {
-        let before = Rect::from_min_max(line.min, pos2(x(l.start).min(x(pos as f64)), line.bottom()));
+        let before =
+            Rect::from_min_max(line.min, pos2(x(l.start).min(x(pos as f64)), line.bottom()));
         if before.width() > 0.0 {
             ui.painter().rect_filled(before, radius, theme::shade(0.55));
         }
         let band = Rect::from_min_max(pos2(x(l.start), line.top()), pos2(x(end), line.bottom()));
-        ui.painter().rect_filled(band, radius, theme::with_alpha(mark, 0.35));
+        ui.painter()
+            .rect_filled(band, radius, theme::with_alpha(mark, 0.35));
         tick(x(end));
     }
     tick(x(l.start));
@@ -203,7 +240,11 @@ mod tests {
     use super::AbLoop;
 
     fn song() -> AbLoop {
-        AbLoop { id: "a".into(), start: 0.0, end: None }
+        AbLoop {
+            id: "a".into(),
+            start: 0.0,
+            end: None,
+        }
     }
 
     #[test]
@@ -212,7 +253,10 @@ mod tests {
         l.start_at(30.0);
         assert_eq!(l.back_to(200.0), None, "a start alone doesn't loop");
         l.end_at(45.0);
-        assert_eq!((l.back_to(44.9), l.back_to(45.0), l.back_to(50.0)), (None, Some(30.0), Some(30.0)));
+        assert_eq!(
+            (l.back_to(44.9), l.back_to(45.0), l.back_to(50.0)),
+            (None, Some(30.0), Some(30.0))
+        );
     }
 
     #[test]

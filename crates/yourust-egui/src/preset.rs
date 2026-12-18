@@ -60,7 +60,14 @@ pub struct Overlay {
 
 impl Default for Overlay {
     fn default() -> Self {
-        Self { color: "white".into(), alpha: 0.1, x: 0.5, y: 0.5, rx: 0.5, ry: 0.5 }
+        Self {
+            color: "white".into(),
+            alpha: 0.1,
+            x: 0.5,
+            y: 0.5,
+            rx: 0.5,
+            ry: 0.5,
+        }
     }
 }
 
@@ -219,7 +226,14 @@ pub enum Weight {
 
 impl Weight {
     /// Lightest first, as Settings › Lyrics › Line weight lists them.
-    pub const ALL: [Weight; 6] = [Weight::Light, Weight::Regular, Weight::Medium, Weight::Semibold, Weight::Bold, Weight::ExtraBold];
+    pub const ALL: [Weight; 6] = [
+        Weight::Light,
+        Weight::Regular,
+        Weight::Medium,
+        Weight::Semibold,
+        Weight::Bold,
+        Weight::ExtraBold,
+    ];
 
     /// Its name in the theme files, and in the settings.
     pub fn key(self) -> &'static str {
@@ -277,7 +291,11 @@ pub struct Timing {
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { frac: 0.0, secs: 0.2, delay: 0.0 }
+        Self {
+            frac: 0.0,
+            secs: 0.2,
+            delay: 0.0,
+        }
     }
 }
 
@@ -326,7 +344,18 @@ pub struct LetterWave {
 
 impl Default for LetterWave {
     fn default() -> Self {
-        Self { on: true, crest: 0.05, settle: 0.02, secs: 0.9, emphasis: 1.11, long_secs: 1.5, min_secs: 0.0, max_letters: 0, rest_scale: 1.0, glow_rem: 0.0 }
+        Self {
+            on: true,
+            crest: 0.05,
+            settle: 0.02,
+            secs: 0.9,
+            emphasis: 1.11,
+            long_secs: 1.5,
+            min_secs: 0.0,
+            max_letters: 0,
+            rest_scale: 1.0,
+            glow_rem: 0.0,
+        }
     }
 }
 
@@ -863,7 +892,10 @@ pub struct CoverFullscreen {
 impl CoverStyle {
     /// The layout, with what full screen changes.
     pub fn layout_in(&self, fullscreen: bool) -> Layout {
-        self.fullscreen.filter(|_| fullscreen).and_then(|f| f.layout).unwrap_or(self.layout)
+        self.fullscreen
+            .filter(|_| fullscreen)
+            .and_then(|f| f.layout)
+            .unwrap_or(self.layout)
     }
 }
 
@@ -1003,7 +1035,9 @@ pub struct NowPlayingStyle {
 
 impl NowPlayingStyle {
     pub fn shows_title(&self, fullscreen: bool) -> bool {
-        self.fullscreen_show_title.filter(|_| fullscreen).unwrap_or(self.show_title)
+        self.fullscreen_show_title
+            .filter(|_| fullscreen)
+            .unwrap_or(self.show_title)
     }
 
     /// The song's card in the corner, in place of the title under the cover.
@@ -1027,7 +1061,12 @@ pub struct NoLyrics {
 
 impl Default for NoLyrics {
     fn default() -> Self {
-        Self { rem: 1.4, icon: false, center_after: -1.0, stays: false }
+        Self {
+            rem: 1.4,
+            icon: false,
+            center_after: -1.0,
+            stays: false,
+        }
     }
 }
 
@@ -1071,7 +1110,55 @@ pub struct TitleCard {
 
 impl Default for NowPlayingStyle {
     fn default() -> Self {
-        Self { title_align: Align::Center, title_px: 24.0, artist_px: 16.0, title_lyric_font: false, show_title: true, info_card: false, info_card_text_only: false, show_video_switch: true, video_radius: None, switch: SwitchLook::default(), title_alpha: 1.0, artist_alpha: 1.0, title_weight: Weight::Bold, artist_weight: Weight::Regular, title_card: None, info_card_look: [0.45, 14.0], panel_frac: None, cover_controls: false, video_lyrics: false, video_max_frac: None, no_lyrics_text: String::new(), no_lyrics: NoLyrics::default(), video_panel_frac: None, video_pill: false, title_max_px: None, title_shadow: None, cover_buttons: [44.0, 0.5, 1.0], fullscreen_cover_buttons: None, fullscreen_panel_frac: None, fullscreen_padding: None, header_autohide: false, cover_play_px: 76.0, cover_play_bare: false, cover_progress: false, fullscreen_progress_px: 0.0, title_edge_fade: 0.0, info_card_top: false, info_card_margin: 0.0, info_card_weights: None, fullscreen_title_weight: None, fullscreen_panel_inset: None, fullscreen_progress_radius: 0.0, cover_play_hover: 1.0, info_card_fullscreen_only: false, fullscreen_show_title: None, fullscreen_text_px: None, fullscreen_title_card: None }
+        Self {
+            title_align: Align::Center,
+            title_px: 24.0,
+            artist_px: 16.0,
+            title_lyric_font: false,
+            show_title: true,
+            info_card: false,
+            info_card_text_only: false,
+            show_video_switch: true,
+            video_radius: None,
+            switch: SwitchLook::default(),
+            title_alpha: 1.0,
+            artist_alpha: 1.0,
+            title_weight: Weight::Bold,
+            artist_weight: Weight::Regular,
+            title_card: None,
+            info_card_look: [0.45, 14.0],
+            panel_frac: None,
+            cover_controls: false,
+            video_lyrics: false,
+            video_max_frac: None,
+            no_lyrics_text: String::new(),
+            no_lyrics: NoLyrics::default(),
+            video_panel_frac: None,
+            video_pill: false,
+            title_max_px: None,
+            title_shadow: None,
+            cover_buttons: [44.0, 0.5, 1.0],
+            fullscreen_cover_buttons: None,
+            fullscreen_panel_frac: None,
+            fullscreen_padding: None,
+            header_autohide: false,
+            cover_play_px: 76.0,
+            cover_play_bare: false,
+            cover_progress: false,
+            fullscreen_progress_px: 0.0,
+            title_edge_fade: 0.0,
+            info_card_top: false,
+            info_card_margin: 0.0,
+            info_card_weights: None,
+            fullscreen_title_weight: None,
+            fullscreen_panel_inset: None,
+            fullscreen_progress_radius: 0.0,
+            cover_play_hover: 1.0,
+            info_card_fullscreen_only: false,
+            fullscreen_show_title: None,
+            fullscreen_text_px: None,
+            fullscreen_title_card: None,
+        }
     }
 }
 
@@ -1507,7 +1594,12 @@ pub struct InputLook {
 
 impl Default for InputLook {
     fn default() -> Self {
-        Self { fill: 0.08, radius: 8.0, focus_px: 0.0, focus_white: None }
+        Self {
+            fill: 0.08,
+            radius: 8.0,
+            focus_px: 0.0,
+            focus_white: None,
+        }
     }
 }
 
@@ -1523,7 +1615,11 @@ pub struct FocusRing {
 
 impl Default for FocusRing {
     fn default() -> Self {
-        Self { color: "white".into(), px: 2.0, inner_px: 0.0 }
+        Self {
+            color: "white".into(),
+            px: 2.0,
+            inner_px: 0.0,
+        }
     }
 }
 
@@ -1587,7 +1683,25 @@ pub struct Controls {
 
 impl Default for Controls {
     fn default() -> Self {
-        Self { idle_alpha: 1.0, ghost_outline: 0.0, press_scale: 0.9, hover_scale: 1.0, arrow_hover: None, button_fill: 0.10, button_hover: 0.08, accent_primary: false, hover_border: 0.0, press_fill: 0.0, shadow: None, press_cards: 1.0, press_chips: 1.0, press_rows: 1.0, play_hover_scale: 1.05, focus: None, spring: false }
+        Self {
+            idle_alpha: 1.0,
+            ghost_outline: 0.0,
+            press_scale: 0.9,
+            hover_scale: 1.0,
+            arrow_hover: None,
+            button_fill: 0.10,
+            button_hover: 0.08,
+            accent_primary: false,
+            hover_border: 0.0,
+            press_fill: 0.0,
+            shadow: None,
+            press_cards: 1.0,
+            press_chips: 1.0,
+            press_rows: 1.0,
+            play_hover_scale: 1.05,
+            focus: None,
+            spring: false,
+        }
     }
 }
 
@@ -1633,7 +1747,28 @@ pub struct NavItem {
 
 impl Default for NavItem {
     fn default() -> Self {
-        Self { radius: None, height: 42.0, hover: 0.05, selected: 0.10, slide: 0.0, rail: false, rail_px: 76.0, rail_labels: false, width: None, press: 0.0, hide_divider: false, scroll_fill: false, side_margin: 0.0, playlists_label: String::new(), playlists_plus: false, cover_tint: None, selected_fill: String::new(), bar_px: 20.0, rail_height: None, hover_zoom: 1.0 }
+        Self {
+            radius: None,
+            height: 42.0,
+            hover: 0.05,
+            selected: 0.10,
+            slide: 0.0,
+            rail: false,
+            rail_px: 76.0,
+            rail_labels: false,
+            width: None,
+            press: 0.0,
+            hide_divider: false,
+            scroll_fill: false,
+            side_margin: 0.0,
+            playlists_label: String::new(),
+            playlists_plus: false,
+            cover_tint: None,
+            selected_fill: String::new(),
+            bar_px: 20.0,
+            rail_height: None,
+            hover_zoom: 1.0,
+        }
     }
 }
 
@@ -1661,7 +1796,20 @@ pub struct ChipLook {
 
 impl Default for ChipLook {
     fn default() -> Self {
-        Self { height: 34.0, fill: None, hover: None, selected_fill: String::new(), selected_alpha: 1.0, selected_text: String::new(), weight: Weight::Semibold, border: 0.0, selected_weight: None, segmented: None, hover_lift: 0.0, text_color: String::new() }
+        Self {
+            height: 34.0,
+            fill: None,
+            hover: None,
+            selected_fill: String::new(),
+            selected_alpha: 1.0,
+            selected_text: String::new(),
+            weight: Weight::Semibold,
+            border: 0.0,
+            selected_weight: None,
+            segmented: None,
+            hover_lift: 0.0,
+            text_color: String::new(),
+        }
     }
 }
 
@@ -1703,7 +1851,30 @@ pub struct CardLook {
 
 impl Default for CardLook {
     fn default() -> Self {
-        Self { hover_scale: 1.0, shadow: None, title_px: 14.5, title_weight: Weight::Semibold, subtitle_alpha: 1.0, image_zoom: 0.06, image_dim: 0.28, image_outline: 0.0, play_px: 44.0, play_alpha: 0.62, play_hover_accent: false, shadow_rest: false, lift_px: 0.0, play_ring: 0.0, play_hover_scale: 1.0, menu_hover_accent: false, play_center: false, play_bare: false, play_color: String::new(), play_glyph_color: String::new(), play_hover_alpha: None, play_glyph_px: 10.0 }
+        Self {
+            hover_scale: 1.0,
+            shadow: None,
+            title_px: 14.5,
+            title_weight: Weight::Semibold,
+            subtitle_alpha: 1.0,
+            image_zoom: 0.06,
+            image_dim: 0.28,
+            image_outline: 0.0,
+            play_px: 44.0,
+            play_alpha: 0.62,
+            play_hover_accent: false,
+            shadow_rest: false,
+            lift_px: 0.0,
+            play_ring: 0.0,
+            play_hover_scale: 1.0,
+            menu_hover_accent: false,
+            play_center: false,
+            play_bare: false,
+            play_color: String::new(),
+            play_glyph_color: String::new(),
+            play_hover_alpha: None,
+            play_glyph_px: 10.0,
+        }
     }
 }
 
@@ -1775,7 +1946,26 @@ pub struct QueueLook {
 
 impl Default for RowLook {
     fn default() -> Self {
-        Self { height: 56.0, thumb_px: 40.0, radius: 8.0, hover: 0.07, current: 0.07, current_color: String::new(), current_bar: 0.0, separator: 0.0, hover_menu: false, menu_dots_across: false, hover_scale: 1.0, hover_border: 0.0, thumb_radius: None, image_zoom: 0.0, image_dim: 0.5, pad: 10.0, byline_alpha: 1.0, hover_lift: 0.0 }
+        Self {
+            height: 56.0,
+            thumb_px: 40.0,
+            radius: 8.0,
+            hover: 0.07,
+            current: 0.07,
+            current_color: String::new(),
+            current_bar: 0.0,
+            separator: 0.0,
+            hover_menu: false,
+            menu_dots_across: false,
+            hover_scale: 1.0,
+            hover_border: 0.0,
+            thumb_radius: None,
+            image_zoom: 0.0,
+            image_dim: 0.5,
+            pad: 10.0,
+            byline_alpha: 1.0,
+            hover_lift: 0.0,
+        }
     }
 }
 
@@ -1809,7 +1999,20 @@ pub struct MenuLook {
 
 impl Default for MenuLook {
     fn default() -> Self {
-        Self { row_px: 36.0, hover: 0.12, alpha: 1.0, icon_right: false, shadow: None, row_radius: None, pop: None, item_slide: 0.0, separator: 0.0, min_px: 260.0, row_slide: 0.0, dialog_alpha: None }
+        Self {
+            row_px: 36.0,
+            hover: 0.12,
+            alpha: 1.0,
+            icon_right: false,
+            shadow: None,
+            row_radius: None,
+            pop: None,
+            item_slide: 0.0,
+            separator: 0.0,
+            min_px: 260.0,
+            row_slide: 0.0,
+            dialog_alpha: None,
+        }
     }
 }
 
@@ -1842,7 +2045,22 @@ pub struct SearchLook {
 
 impl Default for SearchLook {
     fn default() -> Self {
-        Self { height: 42.0, max_px: 560.0, color: String::new(), focus_color: String::new(), focus_ring: 0.0, drop_radius: None, accent_icon: false, open_color: String::new(), attached: false, underline: false, drop_ring: 0.0, item_radius: 8.0, drop_grow: false, drop_alpha: None }
+        Self {
+            height: 42.0,
+            max_px: 560.0,
+            color: String::new(),
+            focus_color: String::new(),
+            focus_ring: 0.0,
+            drop_radius: None,
+            accent_icon: false,
+            open_color: String::new(),
+            attached: false,
+            underline: false,
+            drop_ring: 0.0,
+            item_radius: 8.0,
+            drop_grow: false,
+            drop_alpha: None,
+        }
     }
 }
 
@@ -1880,7 +2098,14 @@ pub struct ToastLook {
 
 impl Default for ToastLook {
     fn default() -> Self {
-        Self { color: String::new(), alpha: 1.0, border: [0.0, 0.0], radius: 12.0, secs: 4.1, text_color: String::new() }
+        Self {
+            color: String::new(),
+            alpha: 1.0,
+            border: [0.0, 0.0],
+            radius: 12.0,
+            secs: 4.1,
+            text_color: String::new(),
+        }
     }
 }
 
@@ -2104,7 +2329,9 @@ pub fn set_active(id: &str) {
 }
 
 pub fn active() -> &'static Preset {
-    &all()[ACTIVE.load(std::sync::atomic::Ordering::Relaxed).min(all().len() - 1)]
+    &all()[ACTIVE
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .min(all().len() - 1)]
 }
 
 /// The preset's cover thumbnail (JPEG), if it has one.
@@ -2126,15 +2353,34 @@ mod tests {
             let p: Preset = serde_json::from_str(json).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(p.id, *file, "{file}: id differs from the file name");
             assert!(ids.insert(p.id.clone()), "duplicate id {}", p.id);
-            assert!(!p.name.is_empty() && !p.creators.is_empty() && !p.blurb.is_empty() && !p.source.is_empty(), "{file} lacks name/creators/blurb/source");
-            assert!(matches!(p.accent.as_str(), "cover" | "system") || hex(&p.accent).is_some(), "{file} accent {}", p.accent);
+            assert!(
+                !p.name.is_empty()
+                    && !p.creators.is_empty()
+                    && !p.blurb.is_empty()
+                    && !p.source.is_empty(),
+                "{file} lacks name/creators/blurb/source"
+            );
+            assert!(
+                matches!(p.accent.as_str(), "cover" | "system") || hex(&p.accent).is_some(),
+                "{file} accent {}",
+                p.accent
+            );
             for c in [&p.background.solid, &p.app.text_dim] {
                 assert!(hex(c).is_some(), "{file}: bad colour {c}");
             }
             let l = &p.lyrics;
-            assert!(l.font_rem.windows(2).all(|w| w[0][0] < w[1][0]), "{file}: font_rem out of order");
-            assert!(!l.font_rem.is_empty() || l.font_vw.is_some(), "{file}: no lyric size");
-            assert!(p.cover.spin_secs > 0.0 && l.rem > 0.0, "{file}: zero rem or spin");
+            assert!(
+                l.font_rem.windows(2).all(|w| w[0][0] < w[1][0]),
+                "{file}: font_rem out of order"
+            );
+            assert!(
+                !l.font_rem.is_empty() || l.font_vw.is_some(),
+                "{file}: no lyric size"
+            );
+            assert!(
+                p.cover.spin_secs > 0.0 && l.rem > 0.0,
+                "{file}: zero rem or spin"
+            );
         }
         assert_eq!(all().len(), FILES.len());
         assert_eq!(get("nope").id, DEFAULT_ID);
@@ -2160,13 +2406,29 @@ mod tests {
                 let path = e.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if path.extension().is_some_and(|x| x == "rs") && !path.ends_with("preset.rs") {
+                } else if path.extension().is_some_and(|x| x == "rs")
+                    && !path.ends_with("preset.rs")
+                {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (file, _) in FILES {
-                        assert!(!text.contains(&format!("id == \"{file}\"")), "{} branches on the theme {file}", path.display());
+                        assert!(
+                            !text.contains(&format!("id == \"{file}\"")),
+                            "{} branches on the theme {file}",
+                            path.display()
+                        );
                     }
-                    assert!(!text.contains("has_light"), "{} has a per-theme switch", path.display());
-                    assert!(!text.contains("default_theme") || path.parent().is_some_and(|d| d.ends_with("ui")) && path.ends_with("mod.rs"), "{} has a per-theme switch", path.display());
+                    assert!(
+                        !text.contains("has_light"),
+                        "{} has a per-theme switch",
+                        path.display()
+                    );
+                    assert!(
+                        !text.contains("default_theme")
+                            || path.parent().is_some_and(|d| d.ends_with("ui"))
+                                && path.ends_with("mod.rs"),
+                        "{} has a per-theme switch",
+                        path.display()
+                    );
                 }
             }
         }

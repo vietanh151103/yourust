@@ -85,7 +85,11 @@ pub fn on_text() -> Color32 {
 
 /// Least important text: counts, hints, placeholders.
 pub fn text_faint() -> Color32 {
-    filed(F_TEXT_FAINT).unwrap_or(if light() { TEXT_FAINT_LIGHT } else { TEXT_FAINT })
+    filed(F_TEXT_FAINT).unwrap_or(if light() {
+        TEXT_FAINT_LIGHT
+    } else {
+        TEXT_FAINT
+    })
 }
 
 /// The window's base colour, under the background.
@@ -104,8 +108,17 @@ pub fn menu_fill() -> Color32 {
     }
     let look = &crate::preset::active().app;
     // See-through only when what's behind is really frosted: menus have to stay readable.
-    let alpha = if look.glass.menu.is_some() && crate::shader::glass_ready() { look.menu_look.alpha } else { look.menu_look.alpha.max(0.85) };
-    let color = crate::preset::hex(&look.menu_color).filter(|c| alpha >= look.menu_look.alpha.max(0.6) || c.r() as u32 + c.g() as u32 + c.b() as u32 <= 380).unwrap_or(Color32::from_rgb(38, 34, 42));
+    let alpha = if look.glass.menu.is_some() && crate::shader::glass_ready() {
+        look.menu_look.alpha
+    } else {
+        look.menu_look.alpha.max(0.85)
+    };
+    let color = crate::preset::hex(&look.menu_color)
+        .filter(|c| {
+            alpha >= look.menu_look.alpha.max(0.6)
+                || c.r() as u32 + c.g() as u32 + c.b() as u32 <= 380
+        })
+        .unwrap_or(Color32::from_rgb(38, 34, 42));
     with_alpha(color, alpha)
 }
 
@@ -130,7 +143,11 @@ pub fn menu_frame(style: &egui::Style) -> egui::Frame {
 
 /// Dialogs and cards that float over the page.
 pub fn surface_fill() -> Color32 {
-    filed(F_SURFACE).unwrap_or(if light() { Color32::from_rgb(252, 251, 253) } else { Color32::from_rgb(28, 24, 32) })
+    filed(F_SURFACE).unwrap_or(if light() {
+        Color32::from_rgb(252, 251, 253)
+    } else {
+        Color32::from_rgb(28, 24, 32)
+    })
 }
 
 pub fn luma(c: Color32) -> f32 {
@@ -167,14 +184,27 @@ pub struct FileTheme {
 impl FileTheme {
     fn parse(s: &str) -> Self {
         let mut t = Self::default();
-        for line in s.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')) {
+        for line in s
+            .lines()
+            .map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}'))
+        {
             // A line starting with # is a comment: names don't, only colours do.
             if line.starts_with('#') || line.starts_with("//") || line.starts_with(';') {
                 continue;
             }
-            let Some((name, value)) = line.split_once(['=', ':']) else { continue };
-            let Some(c) = parse_accent(value.trim().trim_matches(['"', '\'', ',', ';'])) else { continue };
-            let slot = match name.trim().trim_matches(['"', '\'']).to_ascii_lowercase().replace('_', "-").as_str() {
+            let Some((name, value)) = line.split_once(['=', ':']) else {
+                continue;
+            };
+            let Some(c) = parse_accent(value.trim().trim_matches(['"', '\'', ',', ';'])) else {
+                continue;
+            };
+            let slot = match name
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_ascii_lowercase()
+                .replace('_', "-")
+                .as_str()
+            {
                 "accent" => &mut t.accent,
                 "background" | "bg" => &mut t.background,
                 "surface" => &mut t.surface,
@@ -193,7 +223,9 @@ impl FileTheme {
     /// toward the text, and dimmer text a step off the text toward the background.
     fn filled(mut self) -> Self {
         if let Some(bg) = self.background {
-            let ink = self.text.unwrap_or(if luma(bg) > 140.0 { TEXT_LIGHT } else { TEXT });
+            let ink = self
+                .text
+                .unwrap_or(if luma(bg) > 140.0 { TEXT_LIGHT } else { TEXT });
             self.text = Some(ink);
             self.surface = self.surface.or(Some(lerp_color(bg, ink, 0.06)));
             self.menu = self.menu.or(Some(lerp_color(bg, ink, 0.11)));
@@ -264,7 +296,10 @@ pub fn open_in_editor(path: &std::path::Path) {
     #[cfg(windows)]
     let cmd = std::process::Command::new("notepad").arg(path).spawn();
     #[cfg(target_os = "macos")]
-    let cmd = std::process::Command::new("open").arg("-t").arg(path).spawn();
+    let cmd = std::process::Command::new("open")
+        .arg("-t")
+        .arg(path)
+        .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let cmd = crate::open::url(path);
     if let Err(e) = cmd {
@@ -279,7 +314,8 @@ const F_TEXT: usize = 3;
 const F_TEXT_DIM: usize = 4;
 const F_TEXT_FAINT: usize = 5;
 /// The theme file's colours in use (0: not given), read very often.
-static FILED: [std::sync::atomic::AtomicU32; 6] = [const { std::sync::atomic::AtomicU32::new(0) }; 6];
+static FILED: [std::sync::atomic::AtomicU32; 6] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 6];
 /// The mode the file's colours are for (its background's, else its text's). 0: either;
 /// 1: dark; 2: light.
 static FILED_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -305,7 +341,14 @@ fn filed(slot: usize) -> Option<Color32> {
 pub fn set_file_theme(ctx: &egui::Context, t: FileTheme) {
     use std::sync::atomic::Ordering::Relaxed;
     let t = t.filled();
-    let slots = [t.background, t.surface, t.menu, t.text, t.text_dim, t.text_faint];
+    let slots = [
+        t.background,
+        t.surface,
+        t.menu,
+        t.text,
+        t.text_dim,
+        t.text_faint,
+    ];
     let mode = match t.mode() {
         None => 0,
         Some(false) => 1,
@@ -345,7 +388,9 @@ pub fn file_theme(path: &std::path::Path) -> FileTheme {
     match *cached {
         Some((at, t)) if at.elapsed() < Duration::from_secs(2) => t,
         _ => {
-            let t = std::fs::read(path).map(|b| FileTheme::parse(&decode_text(&b))).unwrap_or_default();
+            let t = std::fs::read(path)
+                .map(|b| FileTheme::parse(&decode_text(&b)))
+                .unwrap_or_default();
             *cached = Some((Instant::now(), t));
             t
         }
@@ -355,8 +400,13 @@ pub fn file_theme(path: &std::path::Path) -> FileTheme {
 #[test]
 fn theme_files_name_their_colours() {
     let rgb = |v: u32| Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8));
-    let t = FileTheme::parse("# from wallust\naccent = #e0af68\nbackground: \"#1a1b26\"\nforeground = c0caf5\naux_foreground = #a9b1d6\nnonsense = #ffffff\ntext-faint = nope\n#565f89\n");
-    assert_eq!((t.accent, t.background, t.text, t.text_dim), (rgb(0xe0af68), rgb(0x1a1b26), rgb(0xc0caf5), rgb(0xa9b1d6)));
+    let t = FileTheme::parse(
+        "# from wallust\naccent = #e0af68\nbackground: \"#1a1b26\"\nforeground = c0caf5\naux_foreground = #a9b1d6\nnonsense = #ffffff\ntext-faint = nope\n#565f89\n",
+    );
+    assert_eq!(
+        (t.accent, t.background, t.text, t.text_dim),
+        (rgb(0xe0af68), rgb(0x1a1b26), rgb(0xc0caf5), rgb(0xa9b1d6))
+    );
     assert_eq!((t.text_faint, t.surface, t.menu), (None, None, None));
     assert_eq!(t.light(), Some(false));
     // What's missing is mixed from the background and the text.
@@ -371,9 +421,24 @@ fn theme_files_name_their_colours() {
     assert_eq!((ink.light(), ink.mode()), (None, Some(false)));
     // The starter file changes nothing: the app's own text colours, no background.
     let start = FileTheme::parse(&theme_template(Color32::from_rgb(0xe0, 0xaf, 0x68)));
-    assert_eq!(start, FileTheme { accent: rgb(0xe0af68), text: Some(TEXT), text_dim: Some(TEXT_DIM), text_faint: Some(TEXT_FAINT), ..Default::default() });
+    assert_eq!(
+        start,
+        FileTheme {
+            accent: rgb(0xe0af68),
+            text: Some(TEXT),
+            text_dim: Some(TEXT_DIM),
+            text_faint: Some(TEXT_FAINT),
+            ..Default::default()
+        }
+    );
     // Just an accent changes nothing else.
-    assert_eq!(FileTheme::parse("accent=#ff00aa").filled(), FileTheme { accent: rgb(0xff00aa), ..Default::default() });
+    assert_eq!(
+        FileTheme::parse("accent=#ff00aa").filled(),
+        FileTheme {
+            accent: rgb(0xff00aa),
+            ..Default::default()
+        }
+    );
     assert_eq!(FileTheme::parse(""), FileTheme::default());
 }
 
@@ -398,17 +463,26 @@ fn glass_scale() -> f32 {
 
 fn glass_at(a: f32) -> Color32 {
     let a = (a.min(1.0) * 255.0) as u8;
-    if light() { Color32::from_black_alpha(a) } else { Color32::from_white_alpha(a) }
+    if light() {
+        Color32::from_black_alpha(a)
+    } else {
+        Color32::from_white_alpha(a)
+    }
 }
 
 /// A panel over the background (sidebar, player bar, queue): darker than the page at
 /// `a`, or in light mode lighter.
 pub fn panel(a: f32) -> Color32 {
-    if light() { Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0) as u8) } else { shade(a) }
+    if light() {
+        Color32::from_white_alpha((a.clamp(0.0, 1.0) * 255.0) as u8)
+    } else {
+        shade(a)
+    }
 }
 
 /// The active theme's secondary text colour, set with its chrome (read very often).
-static DIM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::from_le_bytes(TEXT_DIM.to_array()));
+static DIM: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::from_le_bytes(TEXT_DIM.to_array()));
 
 /// Secondary text colour (themes may tint it).
 pub fn text_dim() -> Color32 {
@@ -451,7 +525,10 @@ impl Appearance {
     }
 
     pub fn from_key(s: &str) -> Self {
-        Self::ALL.into_iter().find(|a| a.key() == s).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|a| a.key() == s)
+            .unwrap_or_default()
     }
 
     /// Whether this means light, given the system's mode as eframe reports it.
@@ -459,7 +536,9 @@ impl Appearance {
         match self {
             Self::Light => true,
             Self::Dark => false,
-            Self::System => system_light().unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Light)),
+            Self::System => {
+                system_light().unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Light))
+            }
         }
     }
 }
@@ -489,9 +568,17 @@ fn read_system_light() -> Option<bool> {
     let mut size = 4u32;
     // SAFETY: a DWORD out-buffer of the size passed; the strings are static.
     unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut size))
-            .is_ok()
-            .then_some(v != 0)
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+        .is_ok()
+        .then_some(v != 0)
     }
 }
 
@@ -524,7 +611,8 @@ pub fn follow_system_scheme(wake: impl Fn() + Copy + Send + 'static) {
     use dbus::arg::{RefArg, Variant};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
-    let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("GNOME")));
+    let gnome = std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|d| d.split(':').any(|d| d.eq_ignore_ascii_case("GNOME")));
     let set = move |v: Option<u64>| {
         let s = scheme(v, gnome);
         if SCHEME.swap(s, Ordering::Relaxed) != s {
@@ -532,46 +620,58 @@ pub fn follow_system_scheme(wake: impl Fn() + Copy + Send + 'static) {
         }
     };
     let (asked, answer) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new().name("color-scheme".into()).spawn(move || {
-        let Ok(bus) = dbus::blocking::Connection::new_session() else { return };
-        let portal = bus.with_proxy("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", Duration::from_secs(2));
-        // Listening before the first read, so a change between the two isn't missed.
-        let rule = dbus::message::MatchRule::new_signal(SETTINGS, "SettingChanged").with_path("/org/freedesktop/portal/desktop");
-        let heard = bus
-            .add_match(rule, move |(namespace, key, v): (String, String, Variant<Box<dyn RefArg>>), _, _| {
-                if (namespace.as_str(), key.as_str()) == APPEARANCE {
-                    set(variant_number(&v));
-                }
-                true
-            })
-            .is_ok();
-        let first = portal_color_scheme(&portal);
-        set(first);
-        let _ = asked.send(());
-        // No portal, or one without the setting: nothing more to learn from it.
-        if first.is_none() {
-            return;
-        }
-        // Asked again now and then too: a portal that restarts doesn't tell what changed
-        // while it was gone. Every couple of seconds if it can't be listened to.
-        let every = Duration::from_secs(if heard { 30 } else { 2 });
-        let mut read = Instant::now();
-        loop {
-            match every.checked_sub(read.elapsed()) {
-                Some(left) => {
-                    if bus.process(left).is_err() {
-                        return;
+    let spawned = std::thread::Builder::new()
+        .name("color-scheme".into())
+        .spawn(move || {
+            let Ok(bus) = dbus::blocking::Connection::new_session() else {
+                return;
+            };
+            let portal = bus.with_proxy(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                Duration::from_secs(2),
+            );
+            // Listening before the first read, so a change between the two isn't missed.
+            let rule = dbus::message::MatchRule::new_signal(SETTINGS, "SettingChanged")
+                .with_path("/org/freedesktop/portal/desktop");
+            let heard = bus
+                .add_match(
+                    rule,
+                    move |(namespace, key, v): (String, String, Variant<Box<dyn RefArg>>), _, _| {
+                        if (namespace.as_str(), key.as_str()) == APPEARANCE {
+                            set(variant_number(&v));
+                        }
+                        true
+                    },
+                )
+                .is_ok();
+            let first = portal_color_scheme(&portal);
+            set(first);
+            let _ = asked.send(());
+            // No portal, or one without the setting: nothing more to learn from it.
+            if first.is_none() {
+                return;
+            }
+            // Asked again now and then too: a portal that restarts doesn't tell what changed
+            // while it was gone. Every couple of seconds if it can't be listened to.
+            let every = Duration::from_secs(if heard { 30 } else { 2 });
+            let mut read = Instant::now();
+            loop {
+                match every.checked_sub(read.elapsed()) {
+                    Some(left) => {
+                        if bus.process(left).is_err() {
+                            return;
+                        }
                     }
-                }
-                None => {
-                    if let Some(v) = portal_color_scheme(&portal) {
-                        set(Some(v));
+                    None => {
+                        if let Some(v) = portal_color_scheme(&portal) {
+                            set(Some(v));
+                        }
+                        read = Instant::now();
                     }
-                    read = Instant::now();
                 }
             }
-        }
-    });
+        });
     if spawned.is_ok() {
         let _ = answer.recv_timeout(Duration::from_millis(250));
     }
@@ -594,14 +694,18 @@ fn scheme(color_scheme: Option<u64>, gnome: bool) -> u8 {
 #[cfg(target_os = "linux")]
 fn portal_color_scheme(portal: &dbus::blocking::Proxy<&dbus::blocking::Connection>) -> Option<u64> {
     use dbus::arg::{RefArg, Variant};
-    let (v,): (Variant<Box<dyn RefArg>>,) = portal.method_call(SETTINGS, "ReadOne", APPEARANCE).or_else(|_| portal.method_call(SETTINGS, "Read", APPEARANCE)).ok()?;
+    let (v,): (Variant<Box<dyn RefArg>>,) = portal
+        .method_call(SETTINGS, "ReadOne", APPEARANCE)
+        .or_else(|_| portal.method_call(SETTINGS, "Read", APPEARANCE))
+        .ok()?;
     variant_number(&v)
 }
 
 /// The number in a variant, however many variants deep.
 #[cfg(target_os = "linux")]
 fn variant_number(a: &dyn dbus::arg::RefArg) -> Option<u64> {
-    a.as_u64().or_else(|| a.as_iter()?.next().and_then(variant_number))
+    a.as_u64()
+        .or_else(|| a.as_iter()?.next().and_then(variant_number))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -634,12 +738,15 @@ pub fn system_accent() -> Option<Color32> {
 /// rewriting the file. None while it's missing or doesn't hold a colour.
 pub fn file_accent(path: &std::path::Path) -> Option<Color32> {
     use std::time::{Duration, Instant};
-    static ACCENT: std::sync::Mutex<Option<(Instant, Option<Color32>)>> = std::sync::Mutex::new(None);
+    static ACCENT: std::sync::Mutex<Option<(Instant, Option<Color32>)>> =
+        std::sync::Mutex::new(None);
     let mut cached = ACCENT.lock().unwrap();
     match *cached {
         Some((at, c)) if at.elapsed() < Duration::from_secs(2) => c,
         _ => {
-            let c = std::fs::read(path).ok().and_then(|b| parse_accent(&decode_text(&b)));
+            let c = std::fs::read(path)
+                .ok()
+                .and_then(|b| parse_accent(&decode_text(&b)));
             *cached = Some((Instant::now(), c));
             c
         }
@@ -649,14 +756,25 @@ pub fn file_accent(path: &std::path::Path) -> Option<Color32> {
 /// UTF-8, or the UTF-16 Windows PowerShell's `>` writes.
 fn decode_text(bytes: &[u8]) -> String {
     match bytes {
-        [0xff, 0xfe, rest @ ..] => String::from_utf16_lossy(&rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()),
+        [0xff, 0xfe, rest @ ..] => String::from_utf16_lossy(
+            &rest
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+        ),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
 /// `#rrggbb` or `rrggbb`, with any whitespace or byte-order mark around it.
 fn parse_accent(s: &str) -> Option<Color32> {
-    crate::preset::hex(&format!("#{}", s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').trim_start_matches('#')))
+    crate::preset::hex(&format!(
+        "#{}",
+        s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .trim_start_matches('#')
+    ))
 }
 
 #[test]
@@ -665,7 +783,11 @@ fn accent_files_hold_one_colour() {
     assert_eq!(parse_accent("#ff00aa\n"), pink);
     assert_eq!(parse_accent("  ff00aa "), pink);
     assert_eq!(parse_accent(&decode_text(b"\xef\xbb\xbf#ff00aa\r\n")), pink);
-    let utf16: Vec<u8> = [0xfeffu16].into_iter().chain("#ff00aa\r\n".encode_utf16()).flat_map(u16::to_le_bytes).collect();
+    let utf16: Vec<u8> = [0xfeffu16]
+        .into_iter()
+        .chain("#ff00aa\r\n".encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
     assert_eq!(parse_accent(&decode_text(&utf16)), pink);
     assert_eq!(parse_accent("#ff00"), None);
     assert_eq!(parse_accent("not a colour"), None);
@@ -674,7 +796,9 @@ fn accent_files_hold_one_colour() {
 /// The accent's shades for dark and light surfaces.
 #[cfg(windows)]
 fn read_system_accent() -> Option<[Color32; 2]> {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+    };
     use windows::core::w;
     // SAFETY: out-buffers sized to what we pass; the strings are static.
     unsafe {
@@ -682,15 +806,37 @@ fn read_system_accent() -> Option<[Color32; 2]> {
         let mut palette = [0u8; 32];
         let mut size = palette.len() as u32;
         let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
-        if RegGetValueW(HKEY_CURRENT_USER, key, w!("AccentPalette"), RRF_RT_REG_BINARY, None, Some(palette.as_mut_ptr() as *mut _), Some(&mut size)).is_ok() && size >= 20 {
-            return Some([Color32::from_rgb(palette[4], palette[5], palette[6]), Color32::from_rgb(palette[16], palette[17], palette[18])]);
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(palette.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+        .is_ok()
+            && size >= 20
+        {
+            return Some([
+                Color32::from_rgb(palette[4], palette[5], palette[6]),
+                Color32::from_rgb(palette[16], palette[17], palette[18]),
+            ]);
         }
         // 0xAABBGGRR.
         let mut abgr = 0u32;
         let mut size = 4u32;
-        RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\DWM"), w!("AccentColor"), RRF_RT_REG_DWORD, None, Some(&mut abgr as *mut u32 as *mut _), Some(&mut size))
-            .is_ok()
-            .then(|| [Color32::from_rgb(abgr as u8, (abgr >> 8) as u8, (abgr >> 16) as u8); 2])
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\DWM"),
+            w!("AccentColor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut abgr as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+        .is_ok()
+        .then(|| [Color32::from_rgb(abgr as u8, (abgr >> 8) as u8, (abgr >> 16) as u8); 2])
     }
 }
 
@@ -721,7 +867,9 @@ pub const MENU_INSET: i8 = 6;
 /// its panels', but at least 12 so the rows inside still have a curve of their own.
 pub fn menu_radius() -> u8 {
     let a = &crate::preset::active().app;
-    a.menu_radius.unwrap_or(a.panel_radius.max(12.0)).clamp(0.0, 32.0) as u8
+    a.menu_radius
+        .unwrap_or(a.panel_radius.max(12.0))
+        .clamp(0.0, 32.0) as u8
 }
 
 /// Corner radius of a row or field inside a menu: the menu's less the inset, so the two
@@ -732,7 +880,11 @@ pub fn menu_item_radius() -> f32 {
 
 /// A hovered menu row's corner radius: the theme's own, else [`menu_item_radius`].
 pub fn menu_row_radius() -> f32 {
-    crate::preset::active().app.menu_look.row_radius.map_or_else(menu_item_radius, |r| r.clamp(0.0, 32.0))
+    crate::preset::active()
+        .app
+        .menu_look
+        .row_radius
+        .map_or_else(menu_item_radius, |r| r.clamp(0.0, 32.0))
 }
 
 /// A corner that is `px` in the default theme, scaled to this theme's menus, so boxes
@@ -762,7 +914,12 @@ pub fn with_alpha(c: Color32, a: f32) -> Color32 {
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+    Color32::from_rgba_premultiplied(
+        l(a.r(), b.r()),
+        l(a.g(), b.g()),
+        l(a.b(), b.b()),
+        l(a.a(), b.a()),
+    )
 }
 
 /// `fg` drawn over an opaque `bg`.
@@ -776,7 +933,11 @@ pub fn over(fg: Color32, bg: Color32) -> Color32 {
 fn luminance(c: Color32) -> f32 {
     let lin = |v: u8| {
         let s = v as f32 / 255.0;
-        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
     };
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
@@ -790,7 +951,11 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 /// Text and icons on a fill of this colour: dark or white, whichever reads better.
 pub fn on_fill(fill: Color32) -> Color32 {
     let dark = Color32::from_gray(15);
-    if contrast(dark, fill) > contrast(Color32::WHITE, fill) { dark } else { Color32::WHITE }
+    if contrast(dark, fill) > contrast(Color32::WHITE, fill) {
+        dark
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
@@ -819,7 +984,11 @@ pub fn ease_out(t: f32) -> f32 {
 
 pub fn ease_in_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 /// Every UI transition runs at this fraction of the time it's written with, at the
@@ -856,7 +1025,11 @@ pub fn speed() -> f32 {
 
 /// Set the listener's animation speed, and egui's own transitions with it.
 pub fn set_anim_speed(ctx: &egui::Context, factor: f32) {
-    let factor = if factor >= ANIM_OFF { ANIM_OFF } else { factor.clamp(ANIM_SPEED_RANGE.0, ANIM_SPEED_RANGE.1) };
+    let factor = if factor >= ANIM_OFF {
+        ANIM_OFF
+    } else {
+        factor.clamp(ANIM_SPEED_RANGE.0, ANIM_SPEED_RANGE.1)
+    };
     if ANIM_SPEED.swap(factor.to_bits(), std::sync::atomic::Ordering::Relaxed) != factor.to_bits() {
         ctx.global_style_mut(egui_timings);
     }
@@ -891,47 +1064,89 @@ fn egui_timings(s: &mut egui::Style) {
     s.animation_time = 0.18 * speed() * fade();
     let d = egui::style::ScrollAnimation::default();
     let k = anim_speed();
-    s.scroll_animation = egui::style::ScrollAnimation { points_per_second: d.points_per_second * k, duration: egui::Rangef::new(d.duration.min / k, d.duration.max / k) };
+    s.scroll_animation = egui::style::ScrollAnimation {
+        points_per_second: d.points_per_second * k,
+        duration: egui::Rangef::new(d.duration.min / k, d.duration.max / k),
+    };
 }
 
 /// Animate toward `target` (eased), keyed by `id`. Requests repaints while moving.
-pub fn anim(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, target: f32, secs: f32) -> f32 {
+pub fn anim(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    target: f32,
+    secs: f32,
+) -> f32 {
     ctx.animate_value_with_time(egui::Id::unique(id), target, secs * speed() * fade())
 }
 
-pub fn anim_bool(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
+pub fn anim_bool(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    on: bool,
+    secs: f32,
+) -> f32 {
     eased(anim_bool_linear(ctx, id, on, secs))
 }
 
 /// [`anim_bool`] uneased: a fade that leaves at once rather than lingering on the way out.
-pub fn anim_bool_linear(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
+pub fn anim_bool_linear(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    on: bool,
+    secs: f32,
+) -> f32 {
     ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * speed() * fade())
 }
 
 /// [`anim_bool`] eased in and out, never overshooting: for a slow, gentle change such as a dimming.
-pub fn anim_bool_soft(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
+pub fn anim_bool_soft(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    on: bool,
+    secs: f32,
+) -> f32 {
     ease_in_out(ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * speed() * fade()))
 }
 
 /// [`anim_bool`] for a fade the song's timing starts (a lyric line lighting up), which
 /// Animation speed leaves alone as it does the lyrics.
-pub fn anim_bool_song(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
+pub fn anim_bool_song(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    on: bool,
+    secs: f32,
+) -> f32 {
     eased(ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * SPEED * fade()))
 }
 
 /// [`anim`] for a change the song's timing starts (the credits brightening once the last line
 /// is sung), left alone by Animation speed like [`anim_bool_song`].
-pub fn anim_song(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, target: f32, secs: f32) -> f32 {
+pub fn anim_song(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    target: f32,
+    secs: f32,
+) -> f32 {
     ctx.animate_value_with_time(egui::Id::unique(id), target, secs * SPEED * fade())
 }
 
 /// [`anim_bool`] for a transition whose length the theme sets itself, so `ui_fade_secs` leaves it alone.
-pub fn anim_bool_timed(ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
+pub fn anim_bool_timed(
+    ctx: &egui::Context,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    on: bool,
+    secs: f32,
+) -> f32 {
     eased(ctx.animate_bool_with_time(egui::Id::unique(id), on, secs * speed()))
 }
 
 fn eased(t: f32) -> f32 {
-    if crate::preset::active().app.controls.spring { ease_back(t) } else { ease_out(t) }
+    if crate::preset::active().app.controls.spring {
+        ease_back(t)
+    } else {
+        ease_out(t)
+    }
 }
 
 /// Past the end and back: `ease-out-back`.
@@ -951,12 +1166,18 @@ pub fn regular(size: f32) -> FontId {
 }
 // Named families, made once: these are called hundreds of times a frame, and a
 // clone is a reference count instead of a new string.
-static SEMIBOLD: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name("semibold".into()));
-static BOLD: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name("bold".into()));
-static MEDIUM: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name("medium".into()));
-static LIGHT_FACE: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name("light".into()));
-static EXTRA_BOLD: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name("extrabold".into()));
-static ICONS: std::sync::LazyLock<FontFamily> = std::sync::LazyLock::new(|| FontFamily::Name("icons".into()));
+static SEMIBOLD: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("semibold".into()));
+static BOLD: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("bold".into()));
+static MEDIUM: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("medium".into()));
+static LIGHT_FACE: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("light".into()));
+static EXTRA_BOLD: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("extrabold".into()));
+static ICONS: std::sync::LazyLock<FontFamily> =
+    std::sync::LazyLock::new(|| FontFamily::Name("icons".into()));
 
 pub fn semibold(size: f32) -> FontId {
     if crate::preset::active().app.all_bold {
@@ -972,8 +1193,12 @@ pub fn weighted(w: crate::preset::Weight, size: f32) -> FontId {
         crate::preset::Weight::Regular => regular(size),
         crate::preset::Weight::Semibold => semibold(size),
         crate::preset::Weight::Bold => bold(size),
-        crate::preset::Weight::Medium if !crate::preset::active().app.all_bold => FontId::new(size, MEDIUM.clone()),
-        crate::preset::Weight::Light if !crate::preset::active().app.all_bold => FontId::new(size, LIGHT_FACE.clone()),
+        crate::preset::Weight::Medium if !crate::preset::active().app.all_bold => {
+            FontId::new(size, MEDIUM.clone())
+        }
+        crate::preset::Weight::Light if !crate::preset::active().app.all_bold => {
+            FontId::new(size, LIGHT_FACE.clone())
+        }
         _ => bold(size),
     }
 }
@@ -1062,38 +1287,56 @@ const LUCIDE: &[u8] = include_bytes!("../assets/fonts/lucide.ttf");
 /// Instrument Sans is only ever used at semibold (one preset), so its bold slot reuses
 /// that instead of shipping a weight nothing draws.
 const LYRIC_FONTS: &[(&str, [&[u8]; 5])] = &[
-    ("dmsans", [
-        include_bytes!("../assets/fonts/DMSans-Regular.ttf"),
-        include_bytes!("../assets/fonts/DMSans-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/DMSans-Bold.ttf"),
-        include_bytes!("../assets/fonts/DMSans-Medium.ttf"),
-        include_bytes!("../assets/fonts/DMSans-Regular.ttf"),
-    ]),
-    ("googlesansflex", [
-        include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
-        include_bytes!("../assets/fonts/GoogleSansFlex-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/GoogleSansFlex-Bold.ttf"),
-        include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf"),
-        include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
-    ]),
-    ("figtree", [
-        include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
-        include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/Figtree-ExtraBold.ttf"),
-        include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
-        include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
-    ]),
-    ("instrumentsans", [
-        include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
-        include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
-        include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf"),
-        include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
-    ]),
+    (
+        "dmsans",
+        [
+            include_bytes!("../assets/fonts/DMSans-Regular.ttf"),
+            include_bytes!("../assets/fonts/DMSans-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/DMSans-Bold.ttf"),
+            include_bytes!("../assets/fonts/DMSans-Medium.ttf"),
+            include_bytes!("../assets/fonts/DMSans-Regular.ttf"),
+        ],
+    ),
+    (
+        "googlesansflex",
+        [
+            include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-Bold.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf"),
+            include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf"),
+        ],
+    ),
+    (
+        "figtree",
+        [
+            include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
+            include_bytes!("../assets/fonts/Figtree-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/Figtree-ExtraBold.ttf"),
+            include_bytes!("../assets/fonts/Figtree-Medium.ttf"),
+            include_bytes!("../assets/fonts/Figtree-Regular.ttf"),
+        ],
+    ),
+    (
+        "instrumentsans",
+        [
+            include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-SemiBold.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-Medium.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-Regular.ttf"),
+        ],
+    ),
 ];
 
 /// The bundled faces, by the names the font setting shows and stores.
-pub const BUNDLED_FONTS: &[&str] = &["Inter", "DM Sans", "Figtree", "Google Sans Flex", "Instrument Sans"];
+pub const BUNDLED_FONTS: &[&str] = &[
+    "Inter",
+    "DM Sans",
+    "Figtree",
+    "Google Sans Flex",
+    "Instrument Sans",
+];
 
 /// The bundled font a preset font name refers to. Fonts that can't be bundled (SF Pro,
 /// Spotify's) map to the closest open one; unknown names to Inter.
@@ -1150,7 +1393,12 @@ struct Face {
 
 impl Face {
     const fn of(bytes: &'static [u8]) -> Self {
-        Self { bytes, index: 0, wght: None, opsz: None }
+        Self {
+            bytes,
+            index: 0,
+            wght: None,
+            opsz: None,
+        }
     }
 }
 
@@ -1170,7 +1418,11 @@ pub fn font_choice_is(name: &str) -> bool {
 /// The font name to draw with where a theme asks for `theme_font`.
 pub fn effective_font(theme_font: &str) -> String {
     let choice = FONT_CHOICE.read().unwrap();
-    if choice.is_empty() { theme_font.to_owned() } else { choice.clone() }
+    if choice.is_empty() {
+        theme_font.to_owned()
+    } else {
+        choice.clone()
+    }
 }
 
 /// The family key for a font name: a bundled face, "choice" for the installed font the
@@ -1184,7 +1436,12 @@ fn font_key(name: &str) -> &'static str {
     if CHOICE.read().unwrap().as_ref().is_some_and(named) {
         return "choice";
     }
-    EXTRAS.read().unwrap().iter().position(named).map_or("inter", |i| EXTRA_KEYS[i])
+    EXTRAS
+        .read()
+        .unwrap()
+        .iter()
+        .position(named)
+        .map_or("inter", |i| EXTRA_KEYS[i])
 }
 
 fn family(key: &str, weight: crate::preset::Weight, size: f32) -> FontId {
@@ -1210,7 +1467,11 @@ pub fn lyric_font(name: &str, weight: crate::preset::Weight, size: f32) -> FontI
 /// text is set in Inter rather than mixing two typefaces letter by letter.
 pub fn lyric_font_for(name: &str, weight: crate::preset::Weight, size: f32, text: &str) -> FontId {
     let key = font_key(name);
-    let key = if key != "inter" && lacks_letters(key, text) { "inter" } else { key };
+    let key = if key != "inter" && lacks_letters(key, text) {
+        "inter"
+    } else {
+        key
+    };
     family(key, weight, size)
 }
 
@@ -1221,7 +1482,11 @@ fn lacks_letters(key: &str, text: &str) -> bool {
             Some(c) => c.faces[0],
             None => return false,
         },
-        k if EXTRA_KEYS.contains(&k) => match EXTRA_KEYS.iter().position(|e| *e == k).and_then(|i| EXTRAS.read().unwrap().get(i).map(|c| c.faces[0])) {
+        k if EXTRA_KEYS.contains(&k) => match EXTRA_KEYS
+            .iter()
+            .position(|e| *e == k)
+            .and_then(|i| EXTRAS.read().unwrap().get(i).map(|c| c.faces[0]))
+        {
             Some(f) => f,
             None => return false,
         },
@@ -1230,9 +1495,15 @@ fn lacks_letters(key: &str, text: &str) -> bool {
             None => return false,
         },
     };
-    let (Ok(font), Ok(inter)) = (skrifa::FontRef::from_index(face.bytes, face.index), skrifa::FontRef::new(INTER[0])) else { return false };
+    let (Ok(font), Ok(inter)) = (
+        skrifa::FontRef::from_index(face.bytes, face.index),
+        skrifa::FontRef::new(INTER[0]),
+    ) else {
+        return false;
+    };
     let (has, inter) = (font.charmap(), inter.charmap());
-    text.chars().any(|c| c.is_alphabetic() && has.map(c).is_none() && inter.map(c).is_some())
+    text.chars()
+        .any(|c| c.is_alphabetic() && has.map(c).is_none() && inter.map(c).is_some())
 }
 
 // ------------------------------------------------------------------ installed fonts
@@ -1312,20 +1583,32 @@ fn scan_fonts() -> Vec<SysFamily> {
     let mut files = Vec::new();
     let mut dirs = font_dirs();
     while let Some(dir) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in entries.flatten() {
             let path = e.path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if path.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc")) {
+            } else if path.extension().and_then(|x| x.to_str()).is_some_and(|x| {
+                matches!(
+                    x.to_ascii_lowercase().as_str(),
+                    "ttf" | "otf" | "ttc" | "otc"
+                )
+            }) {
                 files.push(path);
             }
         }
     }
-    let mut families: std::collections::BTreeMap<String, SysFamily> = std::collections::BTreeMap::new();
+    let mut families: std::collections::BTreeMap<String, SysFamily> =
+        std::collections::BTreeMap::new();
     for path in files {
-        let Some(data) = MappedFile::open(&path) else { continue };
-        let Ok(fonts) = skrifa::raw::FileRef::new(&data) else { continue };
+        let Some(data) = MappedFile::open(&path) else {
+            continue;
+        };
+        let Ok(fonts) = skrifa::raw::FileRef::new(&data) else {
+            continue;
+        };
         for (index, font) in fonts.fonts().enumerate() {
             let Ok(font) = font else { continue };
             let cmap = font.charmap();
@@ -1341,11 +1624,39 @@ fn scan_fonts() -> Vec<SysFamily> {
                 .find_map(|id| font.localized_strings(id).english_or_first())
                 .map(|s| s.to_string().trim().to_owned());
             // "@" names are vertical CJK variants.
-            let Some(name) = name.filter(|n| !n.is_empty() && !n.starts_with('@') && lyric_key(n).is_none() && !n.eq_ignore_ascii_case("inter")) else { continue };
-            let wght = font.axes().iter().find(|a| a.tag() == skrifa::Tag::new(b"wght")).map(|a| (a.min_value(), a.max_value()));
-            let opsz = font.axes().iter().find(|a| a.tag() == skrifa::Tag::new(b"opsz")).map(|a| (a.min_value(), a.max_value()));
-            let face = SysFace { path: path.clone(), index: index as u32, weight: attrs.weight.value(), wght, opsz };
-            families.entry(name.to_lowercase()).or_insert_with(|| SysFamily { name, faces: Vec::new() }).faces.push(face);
+            let Some(name) = name.filter(|n| {
+                !n.is_empty()
+                    && !n.starts_with('@')
+                    && lyric_key(n).is_none()
+                    && !n.eq_ignore_ascii_case("inter")
+            }) else {
+                continue;
+            };
+            let wght = font
+                .axes()
+                .iter()
+                .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
+                .map(|a| (a.min_value(), a.max_value()));
+            let opsz = font
+                .axes()
+                .iter()
+                .find(|a| a.tag() == skrifa::Tag::new(b"opsz"))
+                .map(|a| (a.min_value(), a.max_value()));
+            let face = SysFace {
+                path: path.clone(),
+                index: index as u32,
+                weight: attrs.weight.value(),
+                wght,
+                opsz,
+            };
+            families
+                .entry(name.to_lowercase())
+                .or_insert_with(|| SysFamily {
+                    name,
+                    faces: Vec::new(),
+                })
+                .faces
+                .push(face);
         }
     }
     families.into_values().collect()
@@ -1374,7 +1685,12 @@ fn face_near(family: &SysFamily, target: f32) -> Option<Face> {
     let best = closest_face(family, target)?;
     let bytes = map(&best.path)?;
     // Interface text is about this big, where the axis is at its most legible.
-    Some(Face { bytes, index: best.index, wght: best.wght.map(|(lo, hi)| target.clamp(lo, hi)), opsz: best.opsz.map(|(lo, hi)| 14.0f32.clamp(lo, hi)) })
+    Some(Face {
+        bytes,
+        index: best.index,
+        wght: best.wght.map(|(lo, hi)| target.clamp(lo, hi)),
+        opsz: best.opsz.map(|(lo, hi)| 14.0f32.clamp(lo, hi)),
+    })
 }
 
 /// Load the faces of the installed fonts in use, if that's what they are: the listener's
@@ -1383,18 +1699,29 @@ fn face_near(family: &SysFamily, target: f32) -> Option<Face> {
 /// tried in order. Until the scan has finished they're all Inter; `fonts_became_ready`
 /// says when to come back.
 fn load_choice(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
-    let wanted = |n: &str| !n.is_empty() && lyric_key(n).is_none() && !n.eq_ignore_ascii_case("inter");
+    let wanted =
+        |n: &str| !n.is_empty() && lyric_key(n).is_none() && !n.eq_ignore_ascii_case("inter");
     let ui_name = effective_font(ui_font);
     let mut extras: Vec<String> = Vec::new();
     for other in others {
         let n = effective_font(other);
-        if wanted(&n) && !n.eq_ignore_ascii_case(&ui_name) && !extras.iter().any(|e| e.eq_ignore_ascii_case(&n)) {
+        if wanted(&n)
+            && !n.eq_ignore_ascii_case(&ui_name)
+            && !extras.iter().any(|e| e.eq_ignore_ascii_case(&n))
+        {
             extras.push(n);
         }
     }
     extras.truncate(EXTRA_KEYS.len());
     let name = wanted(&ui_name).then_some(ui_name);
-    if CHOICE.read().unwrap().as_ref().map(|c| &c.name) == name.as_ref() && EXTRAS.read().unwrap().iter().map(|c| &c.name).eq(extras.iter()) {
+    if CHOICE.read().unwrap().as_ref().map(|c| &c.name) == name.as_ref()
+        && EXTRAS
+            .read()
+            .unwrap()
+            .iter()
+            .map(|c| &c.name)
+            .eq(extras.iter())
+    {
         return;
     }
     let scan = if name.is_some() || !extras.is_empty() {
@@ -1409,15 +1736,26 @@ fn load_choice(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
         return;
     };
     *CHOICE.write().unwrap() = name.and_then(|n| load_installed(all, n));
-    *EXTRAS.write().unwrap() = extras.into_iter().filter_map(|n| load_installed(all, n)).collect();
+    *EXTRAS.write().unwrap() = extras
+        .into_iter()
+        .filter_map(|n| load_installed(all, n))
+        .collect();
 }
 
 fn load_installed(all: &[SysFamily], name: String) -> Option<Chosen> {
-    let faces = name.split(',').map(str::trim).find_map(|n| all.iter().find(|f| f.name.eq_ignore_ascii_case(n)).and_then(|f| Some((choose_faces(f)?, face_near(f, 800.0)?))));
+    let faces = name.split(',').map(str::trim).find_map(|n| {
+        all.iter()
+            .find(|f| f.name.eq_ignore_ascii_case(n))
+            .and_then(|f| Some((choose_faces(f)?, face_near(f, 800.0)?)))
+    });
     if faces.is_none() {
         log::warn!("font {name:?} isn't installed; using Inter");
     }
-    faces.map(|(faces, extra_bold)| Chosen { name, faces, extra_bold })
+    faces.map(|(faces, extra_bold)| Chosen {
+        name,
+        faces,
+        extra_bold,
+    })
 }
 
 // System fallbacks: egui's fonts cover Latin only, so CJK, Arabic, Indic, Thai,
@@ -1438,7 +1776,11 @@ fn cjk_order(locale: &str) -> Option<[(&'static str, u32); 4]> {
     let tag = lower.as_str();
     // Traditional Chinese (Taiwan, Hong Kong, Macau) uses Microsoft JhengHei before Simplified;
     // Simplified Chinese uses Microsoft YaHei; Japanese and Korean prefer Yu Gothic / Malgun Gothic.
-    if tag.starts_with("zh-tw") || tag.starts_with("zh-hk") || tag.starts_with("zh-mo") || tag.starts_with("zh-hant") {
+    if tag.starts_with("zh-tw")
+        || tag.starts_with("zh-hk")
+        || tag.starts_with("zh-mo")
+        || tag.starts_with("zh-hant")
+    {
         Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
     } else if tag == "zh" || tag.starts_with("zh-") {
         Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO])
@@ -1461,12 +1803,12 @@ fn windows_candidates() -> Vec<(&'static str, u32)> {
         .or_else(|| sys_locale::get_locales().find_map(|l| cjk_order(&l)))
         .unwrap_or([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
     let mut out = vec![
-        ("C:\\Windows\\Fonts\\segoeui.ttf", 0),  // Latin ext., Greek, Cyrillic, Arabic, Hebrew
+        ("C:\\Windows\\Fonts\\segoeui.ttf", 0), // Latin ext., Greek, Cyrillic, Arabic, Hebrew
         ("C:\\Windows\\Fonts\\seguisym.ttf", 0), // symbols, arrows, dingbats
     ];
     out.extend(cjk);
     out.extend([
-        ("C:\\Windows\\Fonts\\Nirmala.ttc", 0),  // Indic scripts
+        ("C:\\Windows\\Fonts\\Nirmala.ttc", 0), // Indic scripts
         ("C:\\Windows\\Fonts\\Nirmala.ttf", 0),
         ("C:\\Windows\\Fonts\\LeelawUI.ttf", 0), // Thai, Lao, Khmer
         ("C:\\Windows\\Fonts\\ebrima.ttf", 0),   // Ethiopic, N'Ko, etc.
@@ -1479,14 +1821,62 @@ fn windows_candidates() -> Vec<(&'static str, u32)> {
 /// (Better Lyrics uses Noto Sans CJK at the lyric weight).
 #[cfg(windows)]
 const HEAVIER: &[(&str, [(&str, u32); 2])] = &[
-    ("C:\\Windows\\Fonts\\segoeui.ttf", [("C:\\Windows\\Fonts\\seguisb.ttf", 0), ("C:\\Windows\\Fonts\\segoeuib.ttf", 0)]),
-    ("C:\\Windows\\Fonts\\YuGothM.ttc", [("C:\\Windows\\Fonts\\YuGothB.ttc", 0), ("C:\\Windows\\Fonts\\YuGothB.ttc", 0)]),
-    ("C:\\Windows\\Fonts\\msyh.ttc", [("C:\\Windows\\Fonts\\msyhbd.ttc", 0), ("C:\\Windows\\Fonts\\msyhbd.ttc", 0)]),
-    ("C:\\Windows\\Fonts\\msjh.ttc", [("C:\\Windows\\Fonts\\msjhbd.ttc", 0), ("C:\\Windows\\Fonts\\msjhbd.ttc", 0)]),
-    ("C:\\Windows\\Fonts\\malgun.ttf", [("C:\\Windows\\Fonts\\malgunbd.ttf", 0), ("C:\\Windows\\Fonts\\malgunbd.ttf", 0)]),
-    ("C:\\Windows\\Fonts\\Nirmala.ttc", [("C:\\Windows\\Fonts\\Nirmala.ttc", 1), ("C:\\Windows\\Fonts\\Nirmala.ttc", 1)]),
-    ("C:\\Windows\\Fonts\\LeelawUI.ttf", [("C:\\Windows\\Fonts\\LeelaUIb.ttf", 0), ("C:\\Windows\\Fonts\\LeelaUIb.ttf", 0)]),
-    ("C:\\Windows\\Fonts\\ebrima.ttf", [("C:\\Windows\\Fonts\\ebrimabd.ttf", 0), ("C:\\Windows\\Fonts\\ebrimabd.ttf", 0)]),
+    (
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        [
+            ("C:\\Windows\\Fonts\\seguisb.ttf", 0),
+            ("C:\\Windows\\Fonts\\segoeuib.ttf", 0),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\YuGothM.ttc",
+        [
+            ("C:\\Windows\\Fonts\\YuGothB.ttc", 0),
+            ("C:\\Windows\\Fonts\\YuGothB.ttc", 0),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        [
+            ("C:\\Windows\\Fonts\\msyhbd.ttc", 0),
+            ("C:\\Windows\\Fonts\\msyhbd.ttc", 0),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\msjh.ttc",
+        [
+            ("C:\\Windows\\Fonts\\msjhbd.ttc", 0),
+            ("C:\\Windows\\Fonts\\msjhbd.ttc", 0),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\malgun.ttf",
+        [
+            ("C:\\Windows\\Fonts\\malgunbd.ttf", 0),
+            ("C:\\Windows\\Fonts\\malgunbd.ttf", 0),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\Nirmala.ttc",
+        [
+            ("C:\\Windows\\Fonts\\Nirmala.ttc", 1),
+            ("C:\\Windows\\Fonts\\Nirmala.ttc", 1),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\LeelawUI.ttf",
+        [
+            ("C:\\Windows\\Fonts\\LeelaUIb.ttf", 0),
+            ("C:\\Windows\\Fonts\\LeelaUIb.ttf", 0),
+        ],
+    ),
+    (
+        "C:\\Windows\\Fonts\\ebrima.ttf",
+        [
+            ("C:\\Windows\\Fonts\\ebrimabd.ttf", 0),
+            ("C:\\Windows\\Fonts\\ebrimabd.ttf", 0),
+        ],
+    ),
 ];
 #[cfg(not(windows))]
 const HEAVIER: &[(&str, [(&str, u32); 2])] = &[];
@@ -1505,8 +1895,14 @@ const CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", 0),
     ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
-    ("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc", 0),
-    ("/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf", 0),
+    (
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        0,
+    ),
+    (
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        0,
+    ),
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
 ];
 
@@ -1530,20 +1926,30 @@ const COLOR_EMOJI: &[&str] = &[
 fn em_metrics(bytes: &[u8], index: u32) -> Option<(f32, f32)> {
     use skrifa::MetadataProvider;
     let font = skrifa::FontRef::from_index(bytes, index).ok()?;
-    let m = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+    let m = font.metrics(
+        skrifa::instance::Size::unscaled(),
+        skrifa::instance::LocationRef::default(),
+    );
     let upem = m.units_per_em.max(1) as f32;
     Some((m.ascent / upem, (m.ascent - m.descent + m.leading) / upem))
 }
 
 fn font_data(face: Face, y_offset_factor: f32) -> FontData {
-    let mut tweak = egui::FontTweak { y_offset_factor, ..Default::default() };
+    let mut tweak = egui::FontTweak {
+        y_offset_factor,
+        ..Default::default()
+    };
     if let Some(w) = face.wght {
         tweak.coords.push(b"wght", w);
     }
     if let Some(o) = face.opsz {
         tweak.coords.push(b"opsz", o);
     }
-    FontData { index: face.index, ..FontData::from_static(face.bytes) }.tweak(tweak)
+    FontData {
+        index: face.index,
+        ..FontData::from_static(face.bytes)
+    }
+    .tweak(tweak)
 }
 
 /// Install fonts. `ui_font` is the theme's font name for all interface text ("inter"
@@ -1562,9 +1968,20 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     load_choice(ctx, ui_font, others);
     let ui_key = font_key(ui_font);
     // Installing rebuilds the font atlas; most themes share a UI font, so skip repeats.
-    static INSTALLED: std::sync::Mutex<Option<(&'static str, String, Vec<String>)>> = std::sync::Mutex::new(None);
-    let loaded = CHOICE.read().unwrap().as_ref().map(|c| c.name.clone()).unwrap_or_default();
-    let extras = EXTRAS.read().unwrap().iter().map(|c| c.name.clone()).collect();
+    static INSTALLED: std::sync::Mutex<Option<(&'static str, String, Vec<String>)>> =
+        std::sync::Mutex::new(None);
+    let loaded = CHOICE
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let extras = EXTRAS
+        .read()
+        .unwrap()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
     let state = Some((ui_key, loaded, extras));
     {
         let mut installed = INSTALLED.lock().unwrap();
@@ -1575,9 +1992,20 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     }
     FONTS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut defs = FontDefinitions::default();
-    let egui_default = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    defs.font_data.insert("lucide".into(), Arc::new(FontData::from_static(LUCIDE).tweak(egui::FontTweak { y_offset_factor: 0.0, ..Default::default() })));
-    defs.families.insert(FontFamily::Name("icons".into()), vec!["lucide".to_owned()]);
+    let egui_default = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    defs.font_data.insert(
+        "lucide".into(),
+        Arc::new(FontData::from_static(LUCIDE).tweak(egui::FontTweak {
+            y_offset_factor: 0.0,
+            ..Default::default()
+        })),
+    );
+    defs.families
+        .insert(FontFamily::Name("icons".into()), vec!["lucide".to_owned()]);
 
     // Mapped once for the life of the process, however often fonts are installed:
     // the fallback list at each weight.
@@ -1596,8 +2024,23 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
                 .copied()
                 .chain(COLOR_EMOJI.iter().map(|&path| (path, 0)))
                 .filter_map(|(path, index)| {
-                    let heavy = (w > 0).then(|| HEAVIER.iter().find(|(base, _)| *base == path)).flatten().map(|(_, v)| v[w - 1]);
-                    let mapped = |(p, i): (&str, u32)| map(p).map(|bytes| (format!("sys:{p}#{i}"), Face { bytes, index: i, wght: None, opsz: None }));
+                    let heavy = (w > 0)
+                        .then(|| HEAVIER.iter().find(|(base, _)| *base == path))
+                        .flatten()
+                        .map(|(_, v)| v[w - 1]);
+                    let mapped = |(p, i): (&str, u32)| {
+                        map(p).map(|bytes| {
+                            (
+                                format!("sys:{p}#{i}"),
+                                Face {
+                                    bytes,
+                                    index: i,
+                                    wght: None,
+                                    opsz: None,
+                                },
+                            )
+                        })
+                    };
                     heavy.and_then(mapped).or_else(|| mapped((path, index)))
                 })
                 .collect()
@@ -1605,34 +2048,59 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     });
     // Primary fonts: Inter, each lyric font, and the installed fonts in use, these with
     // their own 800.
-    let mut groups: Vec<(&str, [Face; 5], Option<Face>)> = vec![("inter", INTER.map(Face::of), None)];
+    let mut groups: Vec<(&str, [Face; 5], Option<Face>)> =
+        vec![("inter", INTER.map(Face::of), None)];
     groups.extend(LYRIC_FONTS.iter().map(|(k, w)| (*k, w.map(Face::of), None)));
-    groups.extend(CHOICE.read().unwrap().as_ref().map(|c| ("choice", c.faces, Some(c.extra_bold))));
-    groups.extend(EXTRAS.read().unwrap().iter().zip(EXTRA_KEYS).map(|(c, key)| (key, c.faces, Some(c.extra_bold))));
+    groups.extend(
+        CHOICE
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|c| ("choice", c.faces, Some(c.extra_bold))),
+    );
+    groups.extend(
+        EXTRAS
+            .read()
+            .unwrap()
+            .iter()
+            .zip(EXTRA_KEYS)
+            .map(|(c, key)| (key, c.faces, Some(c.extra_bold))),
+    );
     for (key, faces, _) in &groups {
         let (asc_p, h_p) = em_metrics(faces[0].bytes, faces[0].index).unwrap_or((0.97, 1.21));
         for (w, face) in faces.iter().enumerate() {
             let name = format!("{key}-{w}");
-            defs.font_data.insert(name.clone(), Arc::new(font_data(*face, 0.0)));
+            defs.font_data
+                .insert(name.clone(), Arc::new(font_data(*face, 0.0)));
             let mut chain = vec![name.clone()];
             let inter = (*key != "inter").then(|| ("inter".to_owned(), Face::of(INTER[w])));
             for (fallback, f) in inter.iter().chain(&system[fallback_w(w)]) {
-                let Some((asc_f, h_f)) = em_metrics(f.bytes, f.index) else { continue };
+                let Some((asc_f, h_f)) = em_metrics(f.bytes, f.index) else {
+                    continue;
+                };
                 let shift = asc_p - (asc_f + 0.5 * (h_p - h_f));
                 let id = format!("{fallback}-{w}@{key}");
                 if !defs.font_data.contains_key(&id) {
-                    defs.font_data.insert(id.clone(), Arc::new(font_data(*f, shift)));
+                    defs.font_data
+                        .insert(id.clone(), Arc::new(font_data(*f, shift)));
                 }
                 chain.push(id);
             }
-            if *key == "inter" && w == 0
+            if *key == "inter"
+                && w == 0
                 && let Some(mono) = defs.families.get_mut(&FontFamily::Monospace)
             {
                 mono.extend(chain[1..].iter().cloned());
             }
             // egui's bundled emoji/icon font stays as a last resort.
-            chain.extend(egui_default.iter().filter(|n| n.as_str() != "Ubuntu-Light").cloned());
-            defs.families.insert(FontFamily::Name(name.clone().into()), chain.clone());
+            chain.extend(
+                egui_default
+                    .iter()
+                    .filter(|n| n.as_str() != "Ubuntu-Light")
+                    .cloned(),
+            );
+            defs.families
+                .insert(FontFamily::Name(name.clone().into()), chain.clone());
             if *key == ui_key {
                 let family = match w {
                     0 => FontFamily::Proportional,
@@ -1650,13 +2118,16 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     for (key, _, extra_bold) in &groups {
         let mut chain = defs.families[&FontFamily::Name(format!("{key}-2").into())].clone();
         if let Some(face) = extra_bold {
-            defs.font_data.insert(format!("{key}-5"), Arc::new(font_data(*face, 0.0)));
+            defs.font_data
+                .insert(format!("{key}-5"), Arc::new(font_data(*face, 0.0)));
             chain[0] = format!("{key}-5");
         }
         if *key == ui_key {
-            defs.families.insert(FontFamily::Name("extrabold".into()), chain.clone());
+            defs.families
+                .insert(FontFamily::Name("extrabold".into()), chain.clone());
         }
-        defs.families.insert(FontFamily::Name(format!("{key}-5").into()), chain);
+        defs.families
+            .insert(FontFamily::Name(format!("{key}-5").into()), chain);
     }
     // With no installed font there, its families are Inter's, so they always exist
     // without a second copy of Inter and its fallbacks.
@@ -1666,7 +2137,8 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
         }
         for w in 0..6 {
             let inter = defs.families[&FontFamily::Name(format!("inter-{w}").into())].clone();
-            defs.families.insert(FontFamily::Name(format!("{slot}-{w}").into()), inter);
+            defs.families
+                .insert(FontFamily::Name(format!("{slot}-{w}").into()), inter);
         }
     }
     // The same bytes get the same `Arc` on every install, so comparing these definitions
@@ -1674,7 +2146,10 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     for data in defs.font_data.values_mut() {
         let font = shared_bytes(&data.font);
         if !Arc::ptr_eq(&font, &data.font) {
-            *data = Arc::new(FontData { font, ..(**data).clone() });
+            *data = Arc::new(FontData {
+                font,
+                ..(**data).clone()
+            });
         }
     }
     ctx.set_fonts(defs);
@@ -1683,7 +2158,8 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
 /// The first `Blob` seen for these bytes. Font bytes here are all `'static` (bundled, or
 /// mapped for the rest of the process), so the address identifies them for good.
 fn shared_bytes(blob: &egui::epaint::text::Blob) -> egui::epaint::text::Blob {
-    static SEEN: std::sync::Mutex<Vec<egui::epaint::text::Blob>> = std::sync::Mutex::new(Vec::new());
+    static SEEN: std::sync::Mutex<Vec<egui::epaint::text::Blob>> =
+        std::sync::Mutex::new(Vec::new());
     let bytes = (**blob).as_ref();
     let mut seen = SEEN.lock().unwrap();
     if let Some(b) = seen.iter().find(|b| std::ptr::eq((***b).as_ref(), bytes)) {
@@ -1714,19 +2190,32 @@ impl MappedFile {
         {
             use std::os::windows::io::AsRawHandle;
             use windows::Win32::Foundation::{CloseHandle, HANDLE};
-            use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+            use windows::Win32::System::Memory::{
+                CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+            };
 
             let file = std::fs::File::open(path).ok()?;
             let len_u64 = file.metadata().ok()?.len();
             let len = usize::try_from(len_u64).ok().filter(|&n| n > 0)?;
             unsafe {
-                let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+                let mapping = CreateFileMappingW(
+                    HANDLE(file.as_raw_handle()),
+                    None,
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    None,
+                )
+                .ok()?;
                 let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
                 let _ = CloseHandle(mapping);
                 if view.Value.is_null() {
                     return None;
                 }
-                Some(Self { ptr: view.Value.cast::<u8>(), len })
+                Some(Self {
+                    ptr: view.Value.cast::<u8>(),
+                    len,
+                })
             }
         }
         #[cfg(not(windows))]
@@ -1777,7 +2266,9 @@ impl Drop for MappedFile {
         use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         if !self.ptr.is_null() {
             unsafe {
-                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr as *mut std::ffi::c_void });
+                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.ptr as *mut std::ffi::c_void,
+                });
             }
             self.ptr = std::ptr::null();
         }
@@ -1788,7 +2279,8 @@ impl Drop for MappedFile {
 /// mapped once however many weights, faces or installed-font picks use it, and whichever
 /// spelling names it (the installed-font scan's C:\WINDOWS, the fallback list's C:\Windows).
 fn map(path: impl AsRef<std::path::Path>) -> Option<&'static [u8]> {
-    static MAPPED: std::sync::Mutex<Vec<(std::path::PathBuf, &'static [u8])>> = std::sync::Mutex::new(Vec::new());
+    static MAPPED: std::sync::Mutex<Vec<(std::path::PathBuf, &'static [u8])>> =
+        std::sync::Mutex::new(Vec::new());
     let path = std::fs::canonicalize(path).ok()?;
     let mut mapped = MAPPED.lock().unwrap();
     if let Some((_, bytes)) = mapped.iter().find(|(p, _)| *p == path) {
@@ -1802,12 +2294,31 @@ fn map(path: impl AsRef<std::path::Path>) -> Option<&'static [u8]> {
 /// Apply a theme preset's chrome: how strong glass surfaces are and how round
 /// buttons, pills and fields are.
 /// `lyrics`: the lyrics look in use, another theme's when the listener picked one.
-pub fn apply_chrome(ctx: &egui::Context, p: &crate::preset::Preset, lyrics: &crate::preset::LyricStyle) {
-    GLASS.store(p.chrome.glass.clamp(0.0, 2.5).to_bits(), std::sync::atomic::Ordering::Relaxed);
+pub fn apply_chrome(
+    ctx: &egui::Context,
+    p: &crate::preset::Preset,
+    lyrics: &crate::preset::LyricStyle,
+) {
+    GLASS.store(
+        p.chrome.glass.clamp(0.0, 2.5).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let dim = crate::preset::hex(&p.app.text_dim).unwrap_or(TEXT_DIM);
-    DIM.store(u32::from_le_bytes(dim.to_array()), std::sync::atomic::Ordering::Relaxed);
-    TEXT_OVER.store(crate::preset::hex(&p.app.text_color).map_or(0, |c| u32::from_le_bytes(c.to_array())), std::sync::atomic::Ordering::Relaxed);
-    FADE.store(p.app.ui_fade_secs.map_or(1.0, |s| (s / 0.18).clamp(0.3, 3.0)).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    DIM.store(
+        u32::from_le_bytes(dim.to_array()),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    TEXT_OVER.store(
+        crate::preset::hex(&p.app.text_color).map_or(0, |c| u32::from_le_bytes(c.to_array())),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    FADE.store(
+        p.app
+            .ui_fade_secs
+            .map_or(1.0, |s| (s / 0.18).clamp(0.3, 3.0))
+            .to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     install_style(ctx);
     install_fonts(ctx, &p.app.font, &[&p.lyrics.font, &lyrics.font]);
 }
@@ -1821,7 +2332,11 @@ pub fn sync_window_theme(ctx: &egui::Context, light: bool) {
     let id = egui::Id::unique("window-theme-light");
     if ctx.data(|d| d.get_temp::<bool>(id)) != Some(light) {
         ctx.data_mut(|d| d.insert_temp(id, light));
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if light {
+            egui::SystemTheme::Light
+        } else {
+            egui::SystemTheme::Dark
+        }));
     }
 }
 
@@ -1845,17 +2360,30 @@ pub fn install_style(ctx: &egui::Context) {
         s.spacing.scroll.kinetic.rubber_band = rubber_band();
         if crate::preset::active().app.hide_scrollbars {
             let bar = &mut s.spacing.scroll;
-            (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
-            (bar.dormant_background_opacity, bar.active_background_opacity, bar.interact_background_opacity) = (0.0, 0.0, 0.0);
+            (
+                bar.dormant_handle_opacity,
+                bar.active_handle_opacity,
+                bar.interact_handle_opacity,
+            ) = (0.0, 0.0, 0.0);
+            (
+                bar.dormant_background_opacity,
+                bar.active_background_opacity,
+                bar.interact_background_opacity,
+            ) = (0.0, 0.0, 0.0);
         }
         if let Some([w, a]) = crate::preset::active().app.scrollbar {
             let bar = &mut s.spacing.scroll;
             bar.bar_width = w;
-            (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (a * 0.6, a, (a * 2.0).min(1.0));
+            (
+                bar.dormant_handle_opacity,
+                bar.active_handle_opacity,
+                bar.interact_handle_opacity,
+            ) = (a * 0.6, a, (a * 2.0).min(1.0));
         }
 
         s.text_styles.insert(egui::TextStyle::Body, regular(14.0));
-        s.text_styles.insert(egui::TextStyle::Button, semibold(14.0));
+        s.text_styles
+            .insert(egui::TextStyle::Button, semibold(14.0));
         s.text_styles.insert(egui::TextStyle::Heading, bold(22.0));
         s.text_styles.insert(egui::TextStyle::Small, regular(12.0));
         s.visuals = visuals();
@@ -1867,7 +2395,11 @@ pub fn install_style(ctx: &egui::Context) {
 /// egui's colours and shapes for the current mode and the active preset's chrome.
 fn visuals() -> egui::Visuals {
     let p = crate::preset::active();
-    let mut v = if light() { egui::Visuals::light() } else { egui::Visuals::dark() };
+    let mut v = if light() {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     v.panel_fill = bg();
     v.window_fill = surface_fill();
     v.extreme_bg_color = glass(0.08);
@@ -1878,10 +2410,34 @@ fn visuals() -> egui::Visuals {
     let pr = egui::CornerRadius::same(p.app.panel_radius.clamp(0.0, 32.0) as u8);
     v.window_corner_radius = pr;
     v.menu_corner_radius = egui::CornerRadius::same(menu_radius());
-    v.window_stroke = egui::Stroke::new(1.0, if p.app.menu_border > 0.0 { with_alpha(if light() { Color32::BLACK } else { Color32::WHITE }, p.app.menu_border) } else { glass(0.08) });
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 28, spread: 0, color: shade(if light() { 0.16 } else { 0.5 }) };
+    v.window_stroke = egui::Stroke::new(
+        1.0,
+        if p.app.menu_border > 0.0 {
+            with_alpha(
+                if light() {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                },
+                p.app.menu_border,
+            )
+        } else {
+            glass(0.08)
+        },
+    );
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 28,
+        spread: 0,
+        color: shade(if light() { 0.16 } else { 0.5 }),
+    };
     if let Some([y, blur, a]) = p.app.menu_look.shadow {
-        v.popup_shadow = egui::epaint::Shadow { offset: [0, y as i8], blur: blur.min(255.0) as u8, spread: 0, color: shade(a) };
+        v.popup_shadow = egui::epaint::Shadow {
+            offset: [0, y as i8],
+            blur: blur.min(255.0) as u8,
+            spread: 0,
+            color: shade(a),
+        };
     }
     let r = egui::CornerRadius::same(p.chrome.radius.clamp(2.0, 28.0) as u8);
     for (w, fill) in [
@@ -1906,9 +2462,15 @@ fn visuals() -> egui::Visuals {
     if let Some(i) = p.app.input {
         v.extreme_bg_color = glass(i.fill);
         v.text_edit_bg_color = Some(glass(i.fill));
-        v.widgets.inactive.corner_radius = egui::CornerRadius::same(i.radius.clamp(0.0, 28.0) as u8);
+        v.widgets.inactive.corner_radius =
+            egui::CornerRadius::same(i.radius.clamp(0.0, 28.0) as u8);
         if i.focus_px > 0.0 {
-            v.selection.stroke = egui::Stroke::new(i.focus_px, i.focus_white.filter(|_| !light()).map_or(p.accent(RED), |a| with_alpha(Color32::WHITE, a)));
+            v.selection.stroke = egui::Stroke::new(
+                i.focus_px,
+                i.focus_white
+                    .filter(|_| !light())
+                    .map_or(p.accent(RED), |a| with_alpha(Color32::WHITE, a)),
+            );
         }
     }
     v
@@ -1927,7 +2489,13 @@ mod tests {
         let mut s = egui::Style::default();
         egui_timings(&mut s);
         let d = egui::style::ScrollAnimation::default();
-        assert_eq!((s.scroll_animation.points_per_second, s.scroll_animation.duration), (d.points_per_second, d.duration));
+        assert_eq!(
+            (
+                s.scroll_animation.points_per_second,
+                s.scroll_animation.duration
+            ),
+            (d.points_per_second, d.duration)
+        );
     }
 
     /// The window isn't told a theme, so it keeps following the system's light or dark (#412).
@@ -1938,7 +2506,11 @@ mod tests {
         install_style(&ctx);
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
         out.textures_delta.clear();
-        let sent = out.viewport_output.values().flat_map(|v| &v.commands).any(|c| matches!(c, egui::ViewportCommand::SetTheme(_)));
+        let sent = out
+            .viewport_output
+            .values()
+            .flat_map(|v| &v.commands)
+            .any(|c| matches!(c, egui::ViewportCommand::SetTheme(_)));
         assert!(!sent);
     }
 
@@ -1949,9 +2521,21 @@ mod tests {
         install_fonts(&ctx, "", &[]);
         install_style(&ctx);
         let sent = |light: bool| {
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| sync_window_theme(ui.ctx(), light));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                sync_window_theme(ui.ctx(), light)
+            });
             out.textures_delta.clear();
-            out.viewport_output.values().flat_map(|v| &v.commands).filter_map(|c| if let egui::ViewportCommand::SetTheme(t) = c { Some(*t) } else { None }).collect::<Vec<_>>()
+            out.viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .filter_map(|c| {
+                    if let egui::ViewportCommand::SetTheme(t) = c {
+                        Some(*t)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
         };
         assert_eq!(sent(false), [egui::SystemTheme::Dark]);
         assert_eq!(sent(false), []);
@@ -1962,7 +2546,10 @@ mod tests {
     /// How far past the top a page goes while a finger pulls it down from there and holds.
     #[cfg(not(target_os = "macos"))]
     fn pulled_past_top(styled: bool) -> f32 {
-        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase, pos2, vec2};
+        use egui::{
+            Event, Modifiers, PointerButton, Pos2, RawInput, Rect, TouchDeviceId, TouchId,
+            TouchPhase, pos2, vec2,
+        };
         let ctx = egui::Context::default();
         install_fonts(&ctx, "", &[]);
         if styled {
@@ -1970,17 +2557,36 @@ mod tests {
         }
         let (mut time, mut past) = (0.0, 0.0_f32);
         let mut frame = |events: Vec<Event>| {
-            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
             time += 1.0 / 60.0;
             let mut out = ctx.run_ui(raw, |ui| {
-                let area = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| ui.allocate_space(vec2(700.0, 3000.0)));
+                let area = egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| ui.allocate_space(vec2(700.0, 3000.0)));
                 past = past.max(-area.state.overscroll().y);
             });
             out.textures_delta.clear();
         };
         let mut touch = |phase, p: Pos2| {
-            let t = Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos: p, force: None };
-            let press = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let t = Event::Touch {
+                device_id: TouchDeviceId(1),
+                id: TouchId(1),
+                phase,
+                pos: p,
+                force: None,
+            };
+            let press = |pressed| Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
             frame(match phase {
                 TouchPhase::Start => vec![t, Event::PointerMoved(p), press(true)],
                 TouchPhase::Move => vec![t, Event::PointerMoved(p)],
@@ -2029,7 +2635,10 @@ mod tests {
         let twice: Box<dyn RefArg> = Box::new(Variant(Box::new(1u32) as Box<dyn RefArg>));
         assert_eq!(variant_number(&Variant(once)), Some(2));
         assert_eq!(variant_number(&Variant(twice)), Some(1));
-        assert_eq!(variant_number(&Variant(Box::new("dark".to_owned()) as Box<dyn RefArg>)), None);
+        assert_eq!(
+            variant_number(&Variant(Box::new("dark".to_owned()) as Box<dyn RefArg>)),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2062,30 +2671,72 @@ mod tests {
     }
 
     fn fixed(weight: f32) -> SysFace {
-        SysFace { path: std::path::PathBuf::new(), index: 0, weight, wght: None, opsz: None }
+        SysFace {
+            path: std::path::PathBuf::new(),
+            index: 0,
+            weight,
+            wght: None,
+            opsz: None,
+        }
     }
 
     #[test]
     fn extra_bold_takes_the_nearest_face_to_800() {
-        let family = SysFamily { name: "Test".into(), faces: vec![fixed(400.0), fixed(700.0), fixed(800.0), fixed(900.0)] };
+        let family = SysFamily {
+            name: "Test".into(),
+            faces: vec![fixed(400.0), fixed(700.0), fixed(800.0), fixed(900.0)],
+        };
         assert_eq!(closest_face(&family, 800.0).unwrap().weight, 800.0);
-        let lighter = SysFamily { name: "Test".into(), faces: vec![fixed(400.0), fixed(700.0)] };
+        let lighter = SysFamily {
+            name: "Test".into(),
+            faces: vec![fixed(400.0), fixed(700.0)],
+        };
         assert_eq!(closest_face(&lighter, 800.0).unwrap().weight, 700.0);
         // A variable font that reaches it is as close as it gets.
-        let variable = SysFamily { name: "Test".into(), faces: vec![SysFace { wght: Some((100.0, 900.0)), ..fixed(400.0) }] };
-        assert_eq!(closest_face(&variable, 800.0).unwrap().wght, Some((100.0, 900.0)));
+        let variable = SysFamily {
+            name: "Test".into(),
+            faces: vec![SysFace {
+                wght: Some((100.0, 900.0)),
+                ..fixed(400.0)
+            }],
+        };
+        assert_eq!(
+            closest_face(&variable, 800.0).unwrap().wght,
+            Some((100.0, 900.0))
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_cjk_fallback_prefers_the_active_scripts_font() {
-        assert_eq!(cjk_order("zh-CN"), Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-Hans-CN"), Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-TW"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-HK"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-Hant"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("ja-JP"), Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]));
-        assert_eq!(cjk_order("ko-KR"), Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW]));
+        assert_eq!(
+            cjk_order("zh-CN"),
+            Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO])
+        );
+        assert_eq!(
+            cjk_order("zh-Hans-CN"),
+            Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO])
+        );
+        assert_eq!(
+            cjk_order("zh-TW"),
+            Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
+        );
+        assert_eq!(
+            cjk_order("zh-HK"),
+            Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
+        );
+        assert_eq!(
+            cjk_order("zh-Hant"),
+            Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
+        );
+        assert_eq!(
+            cjk_order("ja-JP"),
+            Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO])
+        );
+        assert_eq!(
+            cjk_order("ko-KR"),
+            Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW])
+        );
         assert_eq!(cjk_order("en-US"), None);
     }
 
@@ -2114,7 +2765,10 @@ mod tests {
     #[ignore = "uses upstream epaint 0.37.0 (16384 max texture side) instead of vendored epaint (4096)"]
     fn the_font_atlas_is_at_most_4096_wide() {
         let ctx = egui::Context::default();
-        let input = egui::RawInput { max_texture_side: Some(16384), ..Default::default() };
+        let input = egui::RawInput {
+            max_texture_side: Some(16384),
+            ..Default::default()
+        };
         ctx.run_ui(input, |ui| {
             ui.label("x");
         })

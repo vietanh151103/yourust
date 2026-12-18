@@ -41,7 +41,14 @@ pub(super) fn frame(ctx: &egui::Context) {
     };
     let mut st = STATE.lock().unwrap();
     let now = Instant::now();
-    let p = st.get_or_insert_with(|| Pace { last: now, gap: gap(), gap_checked: now, window: now, frames: 0, worst: Duration::ZERO });
+    let p = st.get_or_insert_with(|| Pace {
+        last: now,
+        gap: gap(),
+        gap_checked: now,
+        window: now,
+        frames: 0,
+        worst: Duration::ZERO,
+    });
     // The window may have moved to a screen with another refresh rate.
     if now - p.gap_checked >= Duration::from_secs(1) {
         p.gap = gap();
@@ -59,7 +66,11 @@ pub(super) fn frame(ctx: &egui::Context) {
     let span = p.last.duration_since(p.window).as_secs_f64();
     if span >= 5.0 {
         if std::env::var_os("YTM_FPS_LOG").is_some() {
-            log::info!("fps {:.1}, longest frame {} ms", p.frames as f64 / span, p.worst.as_millis());
+            log::info!(
+                "fps {:.1}, longest frame {} ms",
+                p.frames as f64 / span,
+                p.worst.as_millis()
+            );
         }
         p.window = p.last;
         p.frames = 0;
@@ -71,6 +82,10 @@ pub(super) fn frame(ctx: &egui::Context) {
 /// the moment it's asked, partway through the frame, so a whole frame's work and the
 /// drawing would add to it and miss the screen's refresh.
 pub(super) fn repaint_after(ctx: &egui::Context, gap: Duration) {
-    let began = STATE.lock().unwrap().as_ref().map_or_else(Instant::now, |p| p.last);
+    let began = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or_else(Instant::now, |p| p.last);
     ctx.request_repaint_after(gap.saturating_sub(began.elapsed()));
 }

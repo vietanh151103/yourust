@@ -514,6 +514,7 @@ fn run_cli_playback(config: &AppConfig, args: CliPlaybackArgs) -> Result<(), Box
         initial_audio_device: None,
         cache_dir: Some(cache_dir),
         enable_prefetch: true,
+        high_quality: true,
     };
 
     let (mut player, events) = if yt_dlp_only {

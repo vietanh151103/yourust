@@ -1,11 +1,14 @@
 //! Direct YouTube InnerTube `/youtubei/v1/player` stream URL extraction without spawning `yt-dlp`.
 
+use crate::auth::AuthCookies;
 use crate::http::HttpTransport;
 use crate::rate_limit::RateLimiter;
 use crate::SourceError;
 use log::debug;
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -13,6 +16,10 @@ const YT_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?
 const YT_ORIGIN: &str = "https://www.youtube.com";
 const DEFAULT_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(300);
+const FMP4_CACHE_MAX_ENTRIES: usize = 32;
+const FMP4_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Standard audio ceiling (~128-160 kbps) used when High Quality Audio (256 kbps) is turned off.
+const STANDARD_AUDIO_MAX_BPS: u64 = 170_000;
 
 /// Media playback flavor requested from InnerTube `/player`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +41,41 @@ pub struct DirectStream {
     pub is_hls: bool,
     pub itag: Option<u32>,
     pub bitrate: Option<u64>,
+}
+
+/// Fragmented MP4 H.264 stream metadata (`moov` init + `sidx` byte ranges) for native DASH playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFmp4Stream {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub init_end: u64,
+    pub index: (u64, u64),
+    pub user_agent: String,
+    pub client_name: &'static str,
+    pub itag: Option<u32>,
+}
+
+/// Fragmented MP4 AAC audio stream metadata (`moov` init + `sidx` byte ranges) for native DASH playback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFmp4Stream {
+    pub url: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate: u64,
+    pub duration_ms: Option<u64>,
+    pub init_end: u64,
+    pub index: (u64, u64),
+    pub user_agent: String,
+    pub client_name: &'static str,
+    pub itag: Option<u32>,
+}
+
+/// Playable video stream resolution result: chunked fMP4 H.264 or a direct/HLS stream fallback.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedVideo {
+    Fmp4(VideoFmp4Stream),
+    Direct(DirectStream),
 }
 
 #[derive(Clone, Copy)]
@@ -153,12 +195,21 @@ impl InnerTubeClientProfile {
     }
 }
 
+type CachedFmp4List = (Instant, Vec<(u32, VideoFmp4Stream)>);
+type CachedAudioFmp4List = (Instant, Vec<(bool, AudioFmp4Stream)>);
+
 /// Direct InnerTube `/youtubei/v1/player` client using a pluggable [`HttpTransport`].
 pub struct InnerTubeStreamClient<T: HttpTransport> {
     transport: T,
     limiter: RateLimiter,
     rate_limited_until: Mutex<Option<Instant>>,
     visitor_data: Mutex<Option<String>>,
+    fmp4_cache: Mutex<HashMap<String, CachedFmp4List>>,
+    audio_fmp4_cache: Mutex<HashMap<String, CachedAudioFmp4List>>,
+    high_quality: AtomicBool,
+    auth: RwLock<Option<AuthCookies>>,
+    auth_stream_rejected: AtomicBool,
+    visionos_audio_throttled: AtomicBool,
 }
 
 #[cfg(windows)]
@@ -187,7 +238,67 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             limiter: RateLimiter::new(min_interval),
             rate_limited_until: Mutex::new(None),
             visitor_data: Mutex::new(None),
+            fmp4_cache: Mutex::new(HashMap::new()),
+            audio_fmp4_cache: Mutex::new(HashMap::new()),
+            high_quality: AtomicBool::new(true),
+            auth: RwLock::new(None),
+            auth_stream_rejected: AtomicBool::new(false),
+            visionos_audio_throttled: AtomicBool::new(false),
         }
+    }
+
+    /// Configures whether audio resolution prefers 256 kbps Premium streams over ~128 kbps standard streams.
+    pub fn set_high_quality(&self, high_quality: bool) {
+        let prev = self.high_quality.swap(high_quality, Ordering::Relaxed);
+        if prev != high_quality {
+            self.audio_fmp4_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+    }
+
+    /// Returns whether high quality audio (256 kbps when available) is enabled.
+    pub fn high_quality(&self) -> bool {
+        self.high_quality.load(Ordering::Relaxed)
+    }
+
+    /// Updates or clears authenticated YouTube cookies used when resolving Premium audio streams.
+    pub fn set_auth_cookies(&self, auth: Option<AuthCookies>) {
+        let mut guard = self.auth.write().unwrap_or_else(|p| p.into_inner());
+        *guard = auth;
+        self.auth_stream_rejected.store(false, Ordering::Relaxed);
+        self.visionos_audio_throttled
+            .store(false, Ordering::Relaxed);
+        self.audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// Marks authenticated InnerTube audio `/player` requests as rejected/non-Premium so subsequent
+    /// resolves omit web cookies and avoid cookie-tainted `googlevideo.com` 403 URLs.
+    pub fn mark_auth_stream_rejected(&self) {
+        self.auth_stream_rejected.store(true, Ordering::Relaxed);
+        self.audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// Remembers that `VISIONOS` audio URLs get cut off mid-track (HTTP 403) so later
+    /// resolves skip that profile and evicts its cached streams.
+    pub fn mark_visionos_audio_throttled(&self) {
+        self.visionos_audio_throttled.store(true, Ordering::Relaxed);
+        let mut guard = self
+            .audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (_, list)| list.iter().any(|(_, s)| s.client_name != "VISIONOS"));
+    }
+
+    fn auth_snapshot(&self) -> Option<AuthCookies> {
+        self.auth.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Returns total HTTP requests sent by this client so far.
@@ -286,6 +397,115 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         video_id: &str,
         kind: StreamMediaKind,
     ) -> Result<DirectStream, SourceError> {
+        self.resolve_stream_for_height(video_id, kind, 1080)
+    }
+
+    /// Resolves a direct video stream capped at `max_height` pixels (falling back cleanly to smaller/next height).
+    pub fn resolve_video_stream(
+        &self,
+        video_id: &str,
+        max_height: u32,
+    ) -> Result<DirectStream, SourceError> {
+        self.resolve_stream_for_height(video_id, StreamMediaKind::Video, max_height)
+    }
+
+    fn cache_fmp4_streams(
+        &self,
+        video_id: &str,
+        root: &Value,
+        client_name: &'static str,
+        user_agent: &str,
+    ) -> Vec<(u32, VideoFmp4Stream)> {
+        let streams = extract_all_video_fmp4_from_player_response(root, client_name, user_agent);
+        if streams.is_empty() {
+            return streams;
+        }
+        let now = Instant::now();
+        let mut guard = self.fmp4_cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (exp, _)| *exp > now);
+        if guard.len() >= FMP4_CACHE_MAX_ENTRIES && !guard.contains_key(video_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            video_id.to_string(),
+            (now + FMP4_CACHE_TTL, streams.clone()),
+        );
+        streams
+    }
+
+    fn cached_fmp4(&self, video_id: &str, max_height: u32) -> Option<VideoFmp4Stream> {
+        let now = Instant::now();
+        let mut guard = self.fmp4_cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (exp, _)| *exp > now);
+        guard
+            .get(video_id)
+            .and_then(|(_, streams)| select_best_fmp4(streams, max_height))
+    }
+
+    fn cache_audio_fmp4_streams(
+        &self,
+        video_id: &str,
+        root: &Value,
+        client_name: &'static str,
+        user_agent: &str,
+    ) -> Vec<(bool, AudioFmp4Stream)> {
+        let streams = extract_all_audio_fmp4_from_player_response(root, client_name, user_agent);
+        if streams.is_empty() {
+            return streams;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (exp, _)| *exp > now);
+        if guard.len() >= FMP4_CACHE_MAX_ENTRIES && !guard.contains_key(video_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            video_id.to_string(),
+            (now + FMP4_CACHE_TTL, streams.clone()),
+        );
+        streams
+    }
+
+    fn cached_audio_fmp4(&self, video_id: &str, high_quality: bool) -> Option<AudioFmp4Stream> {
+        let throttled = self.visionos_audio_throttled.load(Ordering::Relaxed);
+        let now = Instant::now();
+        let mut guard = self
+            .audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (exp, _)| *exp > now);
+        guard.get(video_id).and_then(|(_, streams)| {
+            if throttled {
+                let kept: Vec<(bool, AudioFmp4Stream)> = streams
+                    .iter()
+                    .filter(|(_, s)| s.client_name != "VISIONOS")
+                    .cloned()
+                    .collect();
+                select_best_audio_fmp4(&kept, high_quality)
+            } else {
+                select_best_audio_fmp4(streams, high_quality)
+            }
+        })
+    }
+
+    /// Resolves a fragmented MP4 AAC (`mp4a`) audio stream with byte-range `initRange`/`indexRange`
+    /// metadata via InnerTube clients, ready for chunked native decoding.
+    pub fn resolve_audio_fmp4(&self, video_id: &str) -> Result<AudioFmp4Stream, SourceError> {
         let trimmed = video_id.trim();
         if trimmed.is_empty() {
             return Err(SourceError::InvalidInput(
@@ -296,10 +516,513 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             return Err(SourceError::RateLimited);
         }
 
+        let high_quality = self.high_quality();
+        if let Some(cached) = self.cached_audio_fmp4(trimmed, high_quality) {
+            return Ok(cached);
+        }
+
+        let active_auth = (high_quality && !self.auth_stream_rejected.load(Ordering::Relaxed))
+            .then(|| self.auth_snapshot())
+            .flatten();
+        let base_skip: &[&str] = if self.visionos_audio_throttled.load(Ordering::Relaxed) {
+            &["VISIONOS"]
+        } else {
+            &[]
+        };
+        match self.resolve_audio_fmp4_with_profiles(
+            trimmed,
+            high_quality,
+            active_auth.as_ref(),
+            &CLIENT_PROFILES,
+            base_skip,
+        ) {
+            Ok(stream) => Ok(stream),
+            Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => Err(err),
+            Err(err) if active_auth.is_some() => {
+                debug!(
+                    "authenticated fMP4 audio resolution missed {trimmed} ({err}); retrying anonymously"
+                );
+                self.resolve_audio_fmp4_with_profiles(
+                    trimmed,
+                    high_quality,
+                    None,
+                    &CLIENT_PROFILES,
+                    base_skip,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Re-resolves a fragmented MP4 AAC audio stream anonymously, evicting any cached entry and
+    /// optionally skipping a client profile whose media URL failed (e.g. HTTP 403).
+    pub fn resolve_audio_fmp4_retry(
+        &self,
+        video_id: &str,
+        skip_client: Option<&str>,
+    ) -> Result<AudioFmp4Stream, SourceError> {
+        let slice: Vec<&str> = skip_client.into_iter().collect();
+        self.resolve_audio_fmp4_excluding(video_id, &slice)
+    }
+
+    /// Like [`Self::resolve_audio_fmp4_retry`], skipping every client in `skip_clients`.
+    pub fn resolve_audio_fmp4_excluding(
+        &self,
+        video_id: &str,
+        skip_clients: &[&str],
+    ) -> Result<AudioFmp4Stream, SourceError> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "video id cannot be empty".to_string(),
+            ));
+        }
+        if self.is_rate_limited() {
+            return Err(SourceError::RateLimited);
+        }
+        self.audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(trimmed);
+        self.resolve_audio_fmp4_with_profiles(
+            trimmed,
+            self.high_quality(),
+            None,
+            &CLIENT_PROFILES,
+            skip_clients,
+        )
+    }
+
+    fn resolve_audio_fmp4_with_profiles(
+        &self,
+        trimmed: &str,
+        high_quality: bool,
+        auth: Option<&AuthCookies>,
+        profiles: &[InnerTubeClientProfile],
+        skip_clients: &[&str],
+    ) -> Result<AudioFmp4Stream, SourceError> {
         let mut last_err: Option<SourceError> = None;
         let mut cached_visitor_data: Option<Option<String>> = None;
 
-        for profile in CLIENT_PROFILES {
+        for profile in profiles {
+            if skip_clients.contains(&profile.client_name) {
+                continue;
+            }
+            let visitor_data = if profile.needs_visitor_data {
+                let fetched = match cached_visitor_data {
+                    Some(ref cached) => cached.clone(),
+                    None => {
+                        let v = self.get_or_fetch_visitor_data()?;
+                        cached_visitor_data = Some(v.clone());
+                        v
+                    }
+                };
+                match fetched {
+                    Some(vd) => Some(vd),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+
+            self.limiter.acquire();
+            let payload_body =
+                serde_json::to_string(&profile.payload(trimmed, visitor_data.as_deref()))?;
+            let sapi_header = auth.and_then(|cookies| cookies.current_sapisidhash(YT_ORIGIN));
+            let mut headers = vec![
+                ("User-Agent", profile.user_agent),
+                ("X-YouTube-Client-Name", profile.client_id_header),
+                ("X-YouTube-Client-Version", profile.client_version),
+                ("Origin", YT_ORIGIN),
+            ];
+            if let Some(ref vd) = visitor_data {
+                headers.push(("X-Goog-Visitor-Id", vd.as_str()));
+            }
+            if let Some(cookies) = auth {
+                headers.push(("Cookie", cookies.cookie_header()));
+                if let Some(ref sapi) = sapi_header {
+                    headers.push(("Authorization", sapi.as_str()));
+                }
+            }
+
+            let resp = match self
+                .transport
+                .post_json(YT_PLAYER_URL, &headers, &payload_body)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            if let Err(err) = check_player_http_safety(resp.status, &resp.body) {
+                if matches!(
+                    err,
+                    SourceError::RateLimited | SourceError::BlockedByChallenge(_)
+                ) {
+                    self.mark_rate_limited();
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+            let root: Value = match serde_json::from_str(&resp.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    last_err = Some(SourceError::Json(err));
+                    continue;
+                }
+            };
+            if let Err(err) = check_playability(&root) {
+                if matches!(err, SourceError::BlockedByChallenge(_)) {
+                    self.mark_rate_limited();
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+
+            let extracted = extract_all_audio_fmp4_from_player_response(
+                &root,
+                profile.client_name,
+                profile.user_agent,
+            );
+            if let Some(stream) = select_best_audio_fmp4(&extracted, high_quality) {
+                if auth.is_some() && stream.bitrate <= STANDARD_AUDIO_MAX_BPS {
+                    debug!(
+                        "authenticated {} audio for {trimmed} stayed standard ({} bps); falling back to clean anonymous resolution",
+                        profile.client_name, stream.bitrate
+                    );
+                    self.mark_auth_stream_rejected();
+                    return Err(SourceError::Parse(
+                        "cookie auth did not unlock high quality audio".to_string(),
+                    ));
+                }
+                let _ = self.cache_fmp4_streams(
+                    trimmed,
+                    &root,
+                    profile.client_name,
+                    profile.user_agent,
+                );
+                let _ = self.cache_audio_fmp4_streams(
+                    trimmed,
+                    &root,
+                    profile.client_name,
+                    profile.user_agent,
+                );
+                return Ok(stream);
+            }
+            let _ =
+                self.cache_fmp4_streams(trimmed, &root, profile.client_name, profile.user_agent);
+            last_err = Some(SourceError::Parse(format!(
+                "InnerTube {} returned no fMP4 AAC audio stream",
+                profile.client_name
+            )));
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            SourceError::Parse("no fMP4 AAC audio stream available".to_string())
+        }))
+    }
+
+    /// Resolves a fragmented MP4 H.264 (`avc1`) video stream with byte-range `initRange`/`indexRange`
+    /// metadata via InnerTube clients, ready for chunked native decoding.
+    pub fn resolve_video_fmp4(
+        &self,
+        video_id: &str,
+        max_height: u32,
+    ) -> Result<VideoFmp4Stream, SourceError> {
+        match self.resolve_video_fmp4_inner(video_id, max_height, false)? {
+            ResolvedVideo::Fmp4(fmp4) => Ok(fmp4),
+            ResolvedVideo::Direct(_) => Err(SourceError::Parse(
+                "no fMP4 H.264 video stream available".to_string(),
+            )),
+        }
+    }
+
+    /// Resolves an fMP4 H.264 video stream from cache or InnerTube in a single pass, returning a
+    /// direct/HLS stream fallback immediately if the server omits `initRange`/`indexRange`.
+    pub fn resolve_video_fmp4_or_direct(
+        &self,
+        video_id: &str,
+        max_height: u32,
+    ) -> Result<ResolvedVideo, SourceError> {
+        self.resolve_video_fmp4_inner(video_id, max_height, true)
+    }
+
+    fn resolve_video_fmp4_inner(
+        &self,
+        video_id: &str,
+        max_height: u32,
+        allow_direct_fallback: bool,
+    ) -> Result<ResolvedVideo, SourceError> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "video id cannot be empty".to_string(),
+            ));
+        }
+        if self.is_rate_limited() {
+            return Err(SourceError::RateLimited);
+        }
+        if let Some(cached) = self.cached_fmp4(trimmed, max_height) {
+            return Ok(ResolvedVideo::Fmp4(cached));
+        }
+
+        let mut last_err: Option<SourceError> = None;
+        let mut fallback_direct: Option<DirectStream> = None;
+        let mut cached_visitor_data: Option<Option<String>> = None;
+
+        for profile in &CLIENT_PROFILES {
+            let visitor_data = if profile.needs_visitor_data {
+                let fetched = match cached_visitor_data {
+                    Some(ref cached) => cached.clone(),
+                    None => {
+                        let v = self.get_or_fetch_visitor_data()?;
+                        cached_visitor_data = Some(v.clone());
+                        v
+                    }
+                };
+                match fetched {
+                    Some(vd) => Some(vd),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+
+            self.limiter.acquire();
+            let payload_body =
+                serde_json::to_string(&profile.payload(trimmed, visitor_data.as_deref()))?;
+            let mut headers = vec![
+                ("User-Agent", profile.user_agent),
+                ("X-YouTube-Client-Name", profile.client_id_header),
+                ("X-YouTube-Client-Version", profile.client_version),
+                ("Origin", YT_ORIGIN),
+            ];
+            if let Some(ref vd) = visitor_data {
+                headers.push(("X-Goog-Visitor-Id", vd.as_str()));
+            }
+            let resp = match self
+                .transport
+                .post_json(YT_PLAYER_URL, &headers, &payload_body)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            if let Err(err) = check_player_http_safety(resp.status, &resp.body) {
+                if matches!(
+                    err,
+                    SourceError::RateLimited | SourceError::BlockedByChallenge(_)
+                ) {
+                    self.mark_rate_limited();
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+            let root: Value = match serde_json::from_str(&resp.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    last_err = Some(SourceError::Json(err));
+                    continue;
+                }
+            };
+            if let Err(err) = check_playability(&root) {
+                if matches!(err, SourceError::BlockedByChallenge(_)) {
+                    self.mark_rate_limited();
+                    return Err(err);
+                }
+                last_err = Some(err);
+                continue;
+            }
+            let cached =
+                self.cache_fmp4_streams(trimmed, &root, profile.client_name, profile.user_agent);
+            let _ = self.cache_audio_fmp4_streams(
+                trimmed,
+                &root,
+                profile.client_name,
+                profile.user_agent,
+            );
+            if let Some(stream) = select_best_fmp4(&cached, max_height) {
+                return Ok(ResolvedVideo::Fmp4(stream));
+            }
+            if allow_direct_fallback && fallback_direct.is_none() {
+                if let Ok(stream) = parse_innertube_player_response_opts(
+                    trimmed,
+                    &root,
+                    StreamMediaKind::Video,
+                    profile.client_name,
+                    profile.user_agent,
+                    profile.prefer_hls_manifest,
+                    true,
+                    max_height,
+                ) {
+                    match self.finalize_stream(
+                        trimmed,
+                        profile,
+                        StreamMediaKind::Video,
+                        max_height,
+                        stream,
+                    ) {
+                        Ok(valid) => fallback_direct = Some(valid),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+            }
+            if last_err.is_none() {
+                last_err = Some(SourceError::Parse(format!(
+                    "{} returned no fMP4 H.264 stream with initRange/indexRange",
+                    profile.client_name
+                )));
+            }
+        }
+
+        if let Some(direct) = fallback_direct {
+            return Ok(ResolvedVideo::Direct(direct));
+        }
+        Err(last_err.unwrap_or_else(|| {
+            SourceError::Parse("no fMP4 H.264 video stream available".to_string())
+        }))
+    }
+
+    fn finalize_stream(
+        &self,
+        trimmed: &str,
+        profile: &InnerTubeClientProfile,
+        kind: StreamMediaKind,
+        max_video_height: u32,
+        mut stream: DirectStream,
+    ) -> Result<DirectStream, SourceError> {
+        if stream.is_hls {
+            let headers = [("User-Agent", stream.user_agent.as_str())];
+            match self.transport.get_bytes(&stream.stream_url, &headers) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if let Ok(m3u8_text) = std::str::from_utf8(&resp.bytes) {
+                        if let Some((selected_url, selected_audio)) =
+                            select_hls_media_variant_for_height(m3u8_text, kind, max_video_height)
+                        {
+                            debug!(
+                                "Extracted {} HLS sub-playlist for {trimmed} (external_audio={})",
+                                profile.client_name,
+                                selected_audio.is_some()
+                            );
+                            stream.stream_url = selected_url;
+                            stream.audio_url = selected_audio;
+                        }
+                    }
+                }
+                Ok(resp) => {
+                    debug!(
+                        "HLS master playlist fetch for {trimmed} returned HTTP {}; keeping manifest URL",
+                        resp.status
+                    );
+                }
+                Err(err) => {
+                    debug!(
+                        "HLS master playlist fetch for {trimmed} failed ({err}); keeping manifest URL"
+                    );
+                }
+            }
+            if url_has_epbp_flag(&stream.stream_url)
+                || stream.audio_url.as_deref().is_some_and(url_has_epbp_flag)
+            {
+                if kind == StreamMediaKind::Video {
+                    debug!(
+                        "InnerTube {} HLS video stream for {trimmed} carries epbp=1; trying next profile",
+                        profile.client_name
+                    );
+                } else {
+                    debug!(
+                        "InnerTube {} HLS stream for {trimmed} carries epbp=1 (broken 404); deferring to fallback",
+                        profile.client_name
+                    );
+                }
+                return Err(SourceError::Parse(
+                    "InnerTube HLS stream carries epbp=1; deferring to fallback".to_string(),
+                ));
+            }
+        } else if kind == StreamMediaKind::Video
+            && url_has_epbp_flag(&stream.stream_url)
+            && !matches!(profile.client_name, "VISIONOS" | "IOS_PRODUCER")
+        {
+            debug!(
+                "InnerTube {} direct video stream for {trimmed} carries epbp=1; trying next profile",
+                profile.client_name
+            );
+            return Err(SourceError::Parse(
+                "InnerTube direct video stream carries epbp=1".to_string(),
+            ));
+        }
+        Ok(stream)
+    }
+
+    fn resolve_stream_for_height(
+        &self,
+        video_id: &str,
+        kind: StreamMediaKind,
+        max_height: u32,
+    ) -> Result<DirectStream, SourceError> {
+        let trimmed = video_id.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "video id cannot be empty".to_string(),
+            ));
+        }
+        if self.is_rate_limited() {
+            return Err(SourceError::RateLimited);
+        }
+
+        let high_quality = self.high_quality();
+        let active_auth = (kind == StreamMediaKind::Audio
+            && high_quality
+            && !self.auth_stream_rejected.load(Ordering::Relaxed))
+        .then(|| self.auth_snapshot())
+        .flatten();
+
+        match self.resolve_with_profiles(
+            trimmed,
+            kind,
+            high_quality,
+            max_height,
+            active_auth.as_ref(),
+            &CLIENT_PROFILES,
+        ) {
+            Ok(stream) => Ok(stream),
+            Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => Err(err),
+            Err(err) if active_auth.is_some() => {
+                debug!(
+                    "authenticated InnerTube resolution missed {trimmed} ({err}); retrying anonymously"
+                );
+                self.resolve_with_profiles(
+                    trimmed,
+                    kind,
+                    high_quality,
+                    max_height,
+                    None,
+                    &CLIENT_PROFILES,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn resolve_with_profiles(
+        &self,
+        trimmed: &str,
+        kind: StreamMediaKind,
+        high_quality: bool,
+        max_video_height: u32,
+        auth: Option<&AuthCookies>,
+        profiles: &[InnerTubeClientProfile],
+    ) -> Result<DirectStream, SourceError> {
+        let mut last_err: Option<SourceError> = None;
+        let mut cached_visitor_data: Option<Option<String>> = None;
+
+        for profile in profiles {
             let visitor_data = if profile.needs_visitor_data {
                 let fetched = match cached_visitor_data {
                     Some(ref cached) => cached.clone(),
@@ -326,6 +1049,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             self.limiter.acquire();
             let payload_body =
                 serde_json::to_string(&profile.payload(trimmed, visitor_data.as_deref()))?;
+            let sapi_header = auth.and_then(|cookies| cookies.current_sapisidhash(YT_ORIGIN));
             let mut headers = vec![
                 ("User-Agent", profile.user_agent),
                 ("X-YouTube-Client-Name", profile.client_id_header),
@@ -334,6 +1058,12 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             ];
             if let Some(ref vd) = visitor_data {
                 headers.push(("X-Goog-Visitor-Id", vd.as_str()));
+            }
+            if let Some(cookies) = auth {
+                headers.push(("Cookie", cookies.cookie_header()));
+                if let Some(ref sapi) = sapi_header {
+                    headers.push(("Authorization", sapi.as_str()));
+                }
             }
 
             let resp = match self
@@ -376,59 +1106,49 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
                 }
             };
 
-            match parse_innertube_player_response(
+            if check_playability(&root).is_ok() {
+                self.cache_fmp4_streams(trimmed, &root, profile.client_name, profile.user_agent);
+                self.cache_audio_fmp4_streams(
+                    trimmed,
+                    &root,
+                    profile.client_name,
+                    profile.user_agent,
+                );
+            }
+
+            match parse_innertube_player_response_opts(
                 trimmed,
                 &root,
                 kind,
                 profile.client_name,
                 profile.user_agent,
                 profile.prefer_hls_manifest,
+                high_quality,
+                max_video_height,
             ) {
-                Ok(mut stream) => {
-                    if stream.is_hls {
-                        let headers = [("User-Agent", stream.user_agent.as_str())];
-                        match self.transport.get_bytes(&stream.stream_url, &headers) {
-                            Ok(resp) if (200..300).contains(&resp.status) => {
-                                if let Ok(m3u8_text) = std::str::from_utf8(&resp.bytes) {
-                                    if let Some((selected_url, selected_audio)) =
-                                        select_hls_media_variant(m3u8_text, kind)
-                                    {
-                                        debug!(
-                                            "Extracted {} HLS sub-playlist for {trimmed} (external_audio={})",
-                                            profile.client_name,
-                                            selected_audio.is_some()
-                                        );
-                                        stream.stream_url = selected_url;
-                                        stream.audio_url = selected_audio;
-                                    }
-                                }
-                            }
-                            Ok(resp) => {
-                                debug!(
-                                    "HLS master playlist fetch for {trimmed} returned HTTP {}; keeping manifest URL",
-                                    resp.status
-                                );
-                            }
-                            Err(err) => {
-                                debug!(
-                                    "HLS master playlist fetch for {trimmed} failed ({err}); keeping manifest URL"
-                                );
-                            }
-                        }
-                        if url_has_epbp_flag(&stream.stream_url)
-                            || stream.audio_url.as_deref().is_some_and(url_has_epbp_flag)
-                        {
-                            debug!(
-                                "InnerTube {} HLS stream for {trimmed} carries epbp=1 (broken 404); deferring to fallback",
-                                profile.client_name
-                            );
-                            return Err(SourceError::Parse(
-                                "InnerTube HLS stream carries epbp=1; deferring to fallback"
-                                    .to_string(),
-                            ));
+                Ok(stream) => {
+                    if auth.is_some()
+                        && kind == StreamMediaKind::Audio
+                        && stream.bitrate.unwrap_or(0) <= STANDARD_AUDIO_MAX_BPS
+                    {
+                        debug!(
+                            "authenticated {} direct audio for {trimmed} stayed standard ({:?} bps); falling back cleanly to anonymous",
+                            profile.client_name, stream.bitrate
+                        );
+                        self.mark_auth_stream_rejected();
+                        return Err(SourceError::Parse(
+                            "cookie auth did not unlock high quality audio".to_string(),
+                        ));
+                    }
+                    let is_hls = stream.is_hls;
+                    match self.finalize_stream(trimmed, profile, kind, max_video_height, stream) {
+                        Ok(finalized) => return Ok(finalized),
+                        Err(err) if is_hls && kind != StreamMediaKind::Video => return Err(err),
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
                         }
                     }
-                    return Ok(stream);
                 }
                 Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
                     self.mark_rate_limited();
@@ -457,6 +1177,7 @@ struct FormatCandidate {
     mime_type: String,
     bitrate: u64,
     height: u32,
+    fps: Option<u32>,
     approx_duration_ms: Option<u64>,
     is_default_audio: bool,
 }
@@ -469,6 +1190,50 @@ pub fn parse_innertube_player_response(
     client_name: &'static str,
     user_agent: &str,
     prefer_hls_manifest: bool,
+) -> Result<DirectStream, SourceError> {
+    parse_innertube_player_response_with_quality(
+        video_id,
+        root,
+        kind,
+        client_name,
+        user_agent,
+        prefer_hls_manifest,
+        true,
+    )
+}
+
+/// Parses an InnerTube `/youtubei/v1/player` JSON payload with explicit audio quality preference.
+pub fn parse_innertube_player_response_with_quality(
+    video_id: &str,
+    root: &Value,
+    kind: StreamMediaKind,
+    client_name: &'static str,
+    user_agent: &str,
+    prefer_hls_manifest: bool,
+    high_quality: bool,
+) -> Result<DirectStream, SourceError> {
+    parse_innertube_player_response_opts(
+        video_id,
+        root,
+        kind,
+        client_name,
+        user_agent,
+        prefer_hls_manifest,
+        high_quality,
+        1080,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_innertube_player_response_opts(
+    video_id: &str,
+    root: &Value,
+    kind: StreamMediaKind,
+    client_name: &'static str,
+    user_agent: &str,
+    prefer_hls_manifest: bool,
+    high_quality: bool,
+    max_video_height: u32,
 ) -> Result<DirectStream, SourceError> {
     check_playability(root)?;
 
@@ -519,8 +1284,8 @@ pub fn parse_innertube_player_response(
         .filter(|d| d.is_finite() && *d > 0.0);
     let duration_secs = video_duration_secs.or(fallback_duration);
 
-    let best_audio = select_best_audio(&adaptive);
-    let best_video = select_best_video(&adaptive);
+    let best_audio = select_best_audio(&adaptive, high_quality);
+    let best_video = select_best_video(&adaptive, max_video_height);
 
     match kind {
         StreamMediaKind::Audio => {
@@ -552,7 +1317,7 @@ pub fn parse_innertube_player_response(
                     bitrate: None,
                 });
             }
-            if let Some(m) = select_best_muxed(&muxed) {
+            if let Some(m) = select_best_muxed(&muxed, max_video_height) {
                 return Ok(DirectStream {
                     video_id: video_id.to_string(),
                     stream_url: m.url.clone(),
@@ -599,7 +1364,7 @@ pub fn parse_innertube_player_response(
                     bitrate: None,
                 });
             }
-            if let Some(m) = select_best_muxed(&muxed) {
+            if let Some(m) = select_best_muxed(&muxed, max_video_height) {
                 return Ok(DirectStream {
                     video_id: video_id.to_string(),
                     stream_url: m.url.clone(),
@@ -720,6 +1485,7 @@ fn extract_direct_formats(val: Option<&Value>) -> Vec<FormatCandidate> {
             let height = parse_u64_field(obj.get("height"))
                 .and_then(|n| u32::try_from(n).ok())
                 .unwrap_or(0);
+            let fps = parse_u64_field(obj.get("fps")).and_then(|n| u32::try_from(n).ok());
             let approx_duration_ms = parse_u64_field(obj.get("approxDurationMs"));
             let is_default_audio = obj
                 .get("audioTrack")
@@ -733,6 +1499,7 @@ fn extract_direct_formats(val: Option<&Value>) -> Vec<FormatCandidate> {
                 mime_type,
                 bitrate,
                 height,
+                fps,
                 approx_duration_ms,
                 is_default_audio,
             })
@@ -740,38 +1507,303 @@ fn extract_direct_formats(val: Option<&Value>) -> Vec<FormatCandidate> {
         .collect()
 }
 
-fn select_best_audio(formats: &[FormatCandidate]) -> Option<&FormatCandidate> {
+fn audio_format_score(f: &FormatCandidate) -> (bool, u64, u64) {
+    let effective_score = if f.mime_type.contains("opus") {
+        f.bitrate.saturating_mul(115) / 100
+    } else if f.mime_type.contains("mp4a") {
+        f.bitrate
+    } else {
+        f.bitrate.saturating_mul(90) / 100
+    };
+    (f.is_default_audio, effective_score, f.bitrate)
+}
+
+fn select_best_audio(formats: &[FormatCandidate], high_quality: bool) -> Option<&FormatCandidate> {
+    if high_quality {
+        return formats
+            .iter()
+            .filter(|f| f.mime_type.starts_with("audio/"))
+            .max_by_key(|f| audio_format_score(f));
+    }
+
+    if let Some(standard) = formats
+        .iter()
+        .filter(|f| {
+            f.mime_type.starts_with("audio/")
+                && (f.bitrate == 0 || f.bitrate <= STANDARD_AUDIO_MAX_BPS)
+        })
+        .max_by_key(|f| audio_format_score(f))
+    {
+        return Some(standard);
+    }
+
     formats
         .iter()
         .filter(|f| f.mime_type.starts_with("audio/"))
-        .max_by_key(|f| {
-            let effective_score = if f.mime_type.contains("opus") {
-                f.bitrate.saturating_mul(115) / 100
-            } else if f.mime_type.contains("mp4a") {
-                f.bitrate
-            } else {
-                f.bitrate.saturating_mul(90) / 100
-            };
-            (f.is_default_audio, effective_score, f.bitrate)
-        })
+        .min_by_key(|f| (!f.is_default_audio, f.bitrate))
 }
 
-fn select_best_video(formats: &[FormatCandidate]) -> Option<&FormatCandidate> {
+fn video_height_rank(height: u32, max_height: u32) -> (bool, u32) {
+    let cap = if max_height == 0 {
+        1080
+    } else {
+        max_height.clamp(144, 2160)
+    };
+    let within_cap = height > 0 && height <= cap;
+    let height_score = if height == 0 {
+        0
+    } else if within_cap {
+        height
+    } else {
+        u32::MAX - height
+    };
+    (within_cap, height_score)
+}
+
+fn select_best_video(formats: &[FormatCandidate], max_height: u32) -> Option<&FormatCandidate> {
     formats
         .iter()
         .filter(|f| f.mime_type.starts_with("video/"))
         .max_by_key(|f| {
-            let within_cap = f.height > 0 && f.height <= 1080;
+            let (within_cap, height_score) = video_height_rank(f.height, max_height);
             let non_av1 = !f.mime_type.contains("av01");
-            (within_cap, non_av1, f.height, f.bitrate)
+            (
+                within_cap,
+                non_av1,
+                height_score,
+                std::cmp::Reverse(f.fps.unwrap_or(30)),
+                f.bitrate,
+            )
         })
 }
 
-fn select_best_muxed(formats: &[FormatCandidate]) -> Option<&FormatCandidate> {
+fn parse_byte_range(val: Option<&Value>) -> Option<(u64, u64)> {
+    let obj = val?;
+    let start = parse_u64_field(obj.get("start"))?;
+    let end = parse_u64_field(obj.get("end"))?;
+    Some((start, end))
+}
+
+fn extract_all_video_fmp4_from_player_response(
+    root: &Value,
+    client_name: &'static str,
+    user_agent: &str,
+) -> Vec<(u32, VideoFmp4Stream)> {
+    let Some(formats) = root
+        .get("streamingData")
+        .and_then(|s| s.get("adaptiveFormats"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    formats
+        .iter()
+        .filter_map(|entry| {
+            let obj = entry.as_object()?;
+            if obj
+                .get("drmFamilies")
+                .and_then(Value::as_array)
+                .is_some_and(|drm| !drm.is_empty())
+            {
+                return None;
+            }
+            let mime = obj
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !mime.starts_with("video/mp4") || !mime.contains("avc1") {
+                return None;
+            }
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| is_http_url(u))?;
+            let width = parse_u64_field(obj.get("width"))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&w| w > 0)?;
+            let height = parse_u64_field(obj.get("height"))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&h| h > 0)?;
+            let fps = parse_u64_field(obj.get("fps")).and_then(|n| u32::try_from(n).ok());
+            let (_, init_end) = parse_byte_range(obj.get("initRange"))?;
+            if init_end == 0 {
+                return None;
+            }
+            let index = parse_byte_range(obj.get("indexRange"))?;
+            if index.1 <= index.0 {
+                return None;
+            }
+            let itag = parse_u64_field(obj.get("itag")).and_then(|n| u32::try_from(n).ok());
+            Some((
+                fps.unwrap_or(30),
+                VideoFmp4Stream {
+                    url: url.to_string(),
+                    width,
+                    height,
+                    init_end,
+                    index,
+                    user_agent: user_agent.to_string(),
+                    client_name,
+                    itag,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn select_best_fmp4(
+    streams: &[(u32, VideoFmp4Stream)],
+    max_height: u32,
+) -> Option<VideoFmp4Stream> {
+    let cap = if max_height == 0 {
+        720
+    } else {
+        max_height.clamp(144, 1080)
+    };
+    streams
+        .iter()
+        .max_by_key(|(fps, s)| {
+            let (within_cap, height_score) = video_height_rank(s.height, cap);
+            (within_cap, height_score, std::cmp::Reverse(*fps))
+        })
+        .map(|(_, stream)| stream.clone())
+}
+
+#[allow(dead_code)]
+fn parse_video_fmp4_from_player_response(
+    root: &Value,
+    max_height: u32,
+    client_name: &'static str,
+    user_agent: &str,
+) -> Option<VideoFmp4Stream> {
+    let streams = extract_all_video_fmp4_from_player_response(root, client_name, user_agent);
+    select_best_fmp4(&streams, max_height)
+}
+
+fn extract_all_audio_fmp4_from_player_response(
+    root: &Value,
+    client_name: &'static str,
+    user_agent: &str,
+) -> Vec<(bool, AudioFmp4Stream)> {
+    let Some(formats) = root
+        .get("streamingData")
+        .and_then(|s| s.get("adaptiveFormats"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let details_duration_ms = root
+        .get("videoDetails")
+        .and_then(|d| parse_u64_field(d.get("lengthSeconds")))
+        .filter(|&s| s > 0)
+        .map(|s| s.saturating_mul(1000));
+
+    formats
+        .iter()
+        .filter_map(|entry| {
+            let obj = entry.as_object()?;
+            if obj
+                .get("drmFamilies")
+                .and_then(Value::as_array)
+                .is_some_and(|drm| !drm.is_empty())
+            {
+                return None;
+            }
+            let mime = obj
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !mime.starts_with("audio/mp4") || !mime.contains("mp4a") {
+                return None;
+            }
+            let url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| is_http_url(u))?;
+            if url_has_epbp_flag(url) && !matches!(client_name, "VISIONOS" | "IOS_PRODUCER") {
+                return None;
+            }
+            let (_, init_end) = parse_byte_range(obj.get("initRange"))?;
+            if init_end == 0 {
+                return None;
+            }
+            let index = parse_byte_range(obj.get("indexRange"))?;
+            if index.1 <= index.0 {
+                return None;
+            }
+            let bitrate = parse_u64_field(obj.get("averageBitrate"))
+                .or_else(|| parse_u64_field(obj.get("bitrate")))
+                .unwrap_or(0);
+            let sample_rate = parse_u64_field(obj.get("audioSampleRate"))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&r| r > 0)
+                .unwrap_or(44_100);
+            let channels = parse_u64_field(obj.get("audioChannels"))
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&c| c > 0)
+                .unwrap_or(2);
+            let duration_ms = parse_u64_field(obj.get("approxDurationMs"))
+                .filter(|&d| d > 0)
+                .or(details_duration_ms);
+            let is_default_audio = obj
+                .get("audioTrack")
+                .and_then(|t| t.get("audioIsDefault"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let itag = parse_u64_field(obj.get("itag")).and_then(|n| u32::try_from(n).ok());
+
+            Some((
+                is_default_audio,
+                AudioFmp4Stream {
+                    url: url.to_string(),
+                    sample_rate,
+                    channels,
+                    bitrate,
+                    duration_ms,
+                    init_end,
+                    index,
+                    user_agent: user_agent.to_string(),
+                    client_name,
+                    itag,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn select_best_audio_fmp4(
+    streams: &[(bool, AudioFmp4Stream)],
+    high_quality: bool,
+) -> Option<AudioFmp4Stream> {
+    if high_quality {
+        return streams
+            .iter()
+            .max_by_key(|(is_default, s)| (*is_default, s.bitrate))
+            .map(|(_, s)| s.clone());
+    }
+    if let Some((_, standard)) = streams
+        .iter()
+        .filter(|(_, s)| s.bitrate == 0 || s.bitrate <= STANDARD_AUDIO_MAX_BPS)
+        .max_by_key(|(is_default, s)| (*is_default, s.bitrate))
+    {
+        return Some(standard.clone());
+    }
+    streams
+        .iter()
+        .min_by_key(|(is_default, s)| (!*is_default, s.bitrate))
+        .map(|(_, s)| s.clone())
+}
+
+fn select_best_muxed(formats: &[FormatCandidate], max_height: u32) -> Option<&FormatCandidate> {
     formats.iter().max_by_key(|f| {
-        let within_cap = f.height <= 1080;
+        let (within_cap, height_score) = video_height_rank(f.height, max_height);
         let non_av1 = !f.mime_type.contains("av01");
-        (within_cap, non_av1, f.height, f.bitrate)
+        (within_cap, non_av1, height_score, f.bitrate)
     })
 }
 
@@ -819,6 +1851,15 @@ struct HlsVideoVariant {
 pub fn select_hls_media_variant(
     master_m3u8: &str,
     kind: StreamMediaKind,
+) -> Option<(String, Option<String>)> {
+    select_hls_media_variant_for_height(master_m3u8, kind, 1080)
+}
+
+/// Variant of [`select_hls_media_variant`] that caps video height at `max_height`.
+pub fn select_hls_media_variant_for_height(
+    master_m3u8: &str,
+    kind: StreamMediaKind,
+    max_height: u32,
 ) -> Option<(String, Option<String>)> {
     let lines: Vec<&str> = master_m3u8.lines().map(str::trim).collect();
     let mut audio_tracks = Vec::new();
@@ -891,8 +1932,8 @@ pub fn select_hls_media_variant(
         StreamMediaKind::Audio => best_audio(None).map(|audio| (audio.uri.clone(), None)),
         StreamMediaKind::Video => {
             if let Some(video) = video_variants.iter().max_by_key(|v| {
-                let within_cap = v.height > 0 && v.height <= 1080;
-                (within_cap, v.non_av1, v.height, v.bandwidth)
+                let (within_cap, height_score) = video_height_rank(v.height, max_height);
+                (within_cap, v.non_av1, height_score, v.bandwidth)
             }) {
                 let matched_audio = video
                     .audio_group
@@ -1006,6 +2047,8 @@ mod tests {
         responses: Mutex<VecDeque<Result<HttpResponse, SourceError>>>,
         bytes_responses: Mutex<VecDeque<Result<HttpBytesResponse, SourceError>>>,
         captured_ua: Mutex<Vec<Option<String>>>,
+        captured_cookie: Mutex<Vec<Option<String>>>,
+        captured_auth: Mutex<Vec<Option<String>>>,
     }
 
     impl QueueMockTransport {
@@ -1014,6 +2057,8 @@ mod tests {
                 responses: Mutex::new(VecDeque::from(responses)),
                 bytes_responses: Mutex::new(VecDeque::new()),
                 captured_ua: Mutex::new(Vec::new()),
+                captured_cookie: Mutex::new(Vec::new()),
+                captured_auth: Mutex::new(Vec::new()),
             }
         }
 
@@ -1025,6 +2070,8 @@ mod tests {
                 responses: Mutex::new(VecDeque::from(responses)),
                 bytes_responses: Mutex::new(VecDeque::from(bytes_responses)),
                 captured_ua: Mutex::new(Vec::new()),
+                captured_cookie: Mutex::new(Vec::new()),
+                captured_auth: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1036,14 +2083,24 @@ mod tests {
             headers: &[(&str, &str)],
             _body: &str,
         ) -> Result<HttpResponse, SourceError> {
-            let ua = headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-                .map(|(_, v)| (*v).to_string());
+            let find_header = |name: &str| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| (*v).to_string())
+            };
             self.captured_ua
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push(ua);
+                .push(find_header("user-agent"));
+            self.captured_cookie
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(find_header("cookie"));
+            self.captured_auth
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(find_header("authorization"));
             self.responses
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1412,7 +2469,9 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/401/playlist/ind
         );
         assert_eq!(
             video.1.as_deref(),
-            Some("https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/index.m3u8")
+            Some(
+                "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/playlist/index.m3u8"
+            )
         );
 
         let visionos_payload = json!({
@@ -1589,5 +2648,692 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/epbp/1/playl
         assert_eq!(fb_stream.client_name, "IOS_PRODUCER");
         assert_eq!(fb_stream.itag, Some(140));
         assert_eq!(client_fb.network_requests(), 3);
+    }
+
+    #[test]
+    fn high_quality_toggle_selects_256k_premium_vs_128k_standard_audio() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "215" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 129000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    },
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 145000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251"
+                    },
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 256000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=141"
+                    },
+                    {
+                        "itag": 774,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 256000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=774"
+                    }
+                ]
+            }
+        });
+
+        let hq = parse_innertube_player_response_with_quality(
+            "HQ123",
+            &payload,
+            StreamMediaKind::Audio,
+            "VISIONOS",
+            "ua",
+            false,
+            true,
+        )
+        .expect("high quality parse");
+        assert_eq!(hq.itag, Some(774));
+        assert_eq!(hq.bitrate, Some(256000));
+
+        let std = parse_innertube_player_response_with_quality(
+            "HQ123",
+            &payload,
+            StreamMediaKind::Audio,
+            "VISIONOS",
+            "ua",
+            false,
+            false,
+        )
+        .expect("standard quality parse");
+        assert_eq!(std.itag, Some(251));
+        assert_eq!(std.bitrate, Some(145000));
+    }
+
+    #[test]
+    fn high_quality_with_auth_injects_cookie_and_sapisidhash_headers() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "averageBitrate": 140000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251"
+                    },
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 256000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=141"
+                    }
+                ]
+            }
+        });
+        let netscape = "\
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsecret-sapisid
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tsecret-sid
+";
+        let cookies = AuthCookies::from_netscape_text(netscape).expect("valid cookies");
+        let transport = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        client.set_auth_cookies(Some(cookies));
+
+        // With high_quality = true, Cookie + Authorization: SAPISIDHASH are sent on /player.
+        client.set_high_quality(true);
+        let hq = client
+            .resolve_stream("PREM1", StreamMediaKind::Audio)
+            .expect("hq stream");
+        assert_eq!(hq.itag, Some(141));
+
+        // With high_quality = false, auth headers are omitted and 140k stream is picked.
+        client.set_high_quality(false);
+        let std = client
+            .resolve_stream("PREM1", StreamMediaKind::Audio)
+            .expect("standard stream");
+        assert_eq!(std.itag, Some(251));
+
+        let sent_cookies = client
+            .transport
+            .captured_cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let sent_auth = client
+            .transport
+            .captured_auth
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(sent_cookies.len(), 3);
+        assert!(sent_cookies[0].is_none());
+        assert!(sent_cookies[1]
+            .as_deref()
+            .is_some_and(|c| c.contains("SAPISID=secret-sapisid")));
+        assert!(sent_auth[1]
+            .as_deref()
+            .is_some_and(|a| a.starts_with("SAPISIDHASH ")));
+        assert!(sent_cookies[2].is_none());
+        assert!(sent_auth[2].is_none());
+    }
+
+    #[test]
+    fn resolve_video_stream_respects_max_height_and_skips_epbp_hls_profiles() {
+        let m3u8_master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS=\"avc1.4d401e\"
+https://manifest.googlevideo.com/360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480,CODECS=\"avc1.4d401f\"
+https://manifest.googlevideo.com/480.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\"
+https://manifest.googlevideo.com/1080.m3u8
+";
+        let (picked_480, _) =
+            select_hls_media_variant_for_height(m3u8_master, StreamMediaKind::Video, 480)
+                .expect("hls 480p variant");
+        assert!(picked_480.ends_with("/480.m3u8"));
+
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let epbp_hls_master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"
+https://rr1.googlevideo.com/videoplayback?epbp=1&id=bad
+";
+        let visionos_epbp_hls = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "hlsManifestUrl": "https://manifest.googlevideo.com/master_bad.m3u8"
+            }
+        });
+        let ios_producer_direct_video = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "averageBitrate": 129000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    },
+                    {
+                        "itag": 135,
+                        "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
+                        "height": 480,
+                        "bitrate": 900000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=135"
+                    },
+                    {
+                        "itag": 137,
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "height": 1080,
+                        "bitrate": 3200000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=137"
+                    }
+                ]
+            }
+        });
+        let transport = QueueMockTransport::with_bytes(
+            vec![
+                Ok(HttpResponse {
+                    status: 200,
+                    body: visitor_resp.to_string(),
+                }),
+                Ok(HttpResponse {
+                    status: 200,
+                    body: visionos_epbp_hls.to_string(),
+                }),
+                Ok(HttpResponse {
+                    status: 200,
+                    body: ios_producer_direct_video.to_string(),
+                }),
+            ],
+            vec![Ok(HttpBytesResponse {
+                status: 200,
+                bytes: epbp_hls_master.as_bytes().to_vec(),
+            })],
+        );
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        let stream = client
+            .resolve_video_stream("VID480", 480)
+            .expect("should skip VISIONOS epbp=1 HLS and use IOS_PRODUCER 480p");
+        assert_eq!(stream.client_name, "IOS_PRODUCER");
+        assert_eq!(stream.itag, Some(135));
+    }
+
+    #[test]
+    fn resolve_video_fmp4_picks_tallest_h264_30fps_within_cap_and_keeps_visionos_epbp() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 298,
+                        "mimeType": "video/mp4; codecs=\"avc1.4D4020\"",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 60,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=298&c=VISIONOS&epbp=1",
+                        "initRange": { "start": "0", "end": "740" },
+                        "indexRange": { "start": "741", "end": "1999" }
+                    },
+                    {
+                        "itag": 136,
+                        "mimeType": "video/mp4; codecs=\"avc1.4D401F\"",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 30,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=136&c=VISIONOS&epbp=1",
+                        "initRange": { "start": "0", "end": "738" },
+                        "indexRange": { "start": "739", "end": "1950" }
+                    },
+                    {
+                        "itag": 137,
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=137&c=VISIONOS&epbp=1",
+                        "initRange": { "start": "0", "end": "742" },
+                        "indexRange": { "start": "743", "end": "2050" }
+                    },
+                    {
+                        "itag": 398,
+                        "mimeType": "video/mp4; codecs=\"av01.0.05M.08\"",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 30,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=398&c=VISIONOS",
+                        "initRange": { "start": "0", "end": "700" },
+                        "indexRange": { "start": "701", "end": "1800" }
+                    }
+                ]
+            }
+        });
+        let transport = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        let fmp4 = client
+            .resolve_video_fmp4("FMP4TEST", 720)
+            .expect("should pick 720p30 avc1 itag 136");
+        assert_eq!(fmp4.client_name, "VISIONOS");
+        assert_eq!(fmp4.itag, Some(136));
+        assert_eq!(fmp4.width, 1280);
+        assert_eq!(fmp4.height, 720);
+        assert_eq!(fmp4.init_end, 738);
+        assert_eq!(fmp4.index, (739, 1950));
+    }
+
+    #[test]
+    fn audio_resolve_caches_fmp4_video_streams_for_zero_http_video_lookup() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 135000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS"
+                    },
+                    {
+                        "itag": 135,
+                        "mimeType": "video/mp4; codecs=\"avc1.4D401F\"",
+                        "width": 854,
+                        "height": 480,
+                        "fps": 30,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=135&c=VISIONOS",
+                        "initRange": { "start": "0", "end": "700" },
+                        "indexRange": { "start": "701", "end": "1800" }
+                    },
+                    {
+                        "itag": 136,
+                        "mimeType": "video/mp4; codecs=\"avc1.4D401F\"",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 30,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=136&c=VISIONOS",
+                        "initRange": { "start": "0", "end": "738" },
+                        "indexRange": { "start": "739", "end": "1950" }
+                    }
+                ]
+            }
+        });
+        let transport = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        let audio = client
+            .resolve_stream("CACHEFMP4", StreamMediaKind::Audio)
+            .expect("audio stream should resolve");
+        assert_eq!(audio.itag, Some(251));
+        let reqs_after_audio = client.network_requests();
+        assert_eq!(reqs_after_audio, 2);
+
+        let v480 = client
+            .resolve_video_fmp4_or_direct("CACHEFMP4", 480)
+            .expect("480p video should hit fMP4 cache");
+        match v480 {
+            ResolvedVideo::Fmp4(s) => {
+                assert_eq!(s.height, 480);
+                assert_eq!(s.itag, Some(135));
+            }
+            ResolvedVideo::Direct(_) => panic!("expected Fmp4 variant"),
+        }
+
+        let v720 = client
+            .resolve_video_fmp4_or_direct("CACHEFMP4", 720)
+            .expect("720p video should hit fMP4 cache");
+        match v720 {
+            ResolvedVideo::Fmp4(s) => {
+                assert_eq!(s.height, 720);
+                assert_eq!(s.itag, Some(136));
+            }
+            ResolvedVideo::Direct(_) => panic!("expected Fmp4 variant"),
+        }
+        assert_eq!(client.network_requests(), reqs_after_audio);
+    }
+
+    #[test]
+    fn resolve_video_fmp4_or_direct_falls_back_to_direct_in_single_pass() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 135000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS"
+                    },
+                    {
+                        "itag": 136,
+                        "mimeType": "video/mp4; codecs=\"avc1.4D401F\"",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 30,
+                        "bitrate": 1500000,
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=136&c=VISIONOS"
+                    }
+                ]
+            }
+        });
+        let transport = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        let resolved = client
+            .resolve_video_fmp4_or_direct("NOINIT", 720)
+            .expect("should fall back to direct stream in single pass");
+        match resolved {
+            ResolvedVideo::Direct(d) => {
+                assert_eq!(d.itag, Some(136));
+                assert_eq!(d.client_name, "VISIONOS");
+            }
+            ResolvedVideo::Fmp4(_) => panic!("expected Direct fallback when initRange missing"),
+        }
+        // Single pass across the 4 profiles (1 visitor_id + 4 /player attempts) with zero duplicate fallback pass.
+        assert_eq!(client.network_requests(), 5);
+    }
+
+    #[test]
+    fn resolve_audio_fmp4_selects_256k_vs_128k_and_caches_video_together() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "240" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129800,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "approxDurationMs": "240120",
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    },
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256400,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "approxDurationMs": "240120",
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=141"
+                    },
+                    {
+                        "itag": 136,
+                        "mimeType": "video/mp4; codecs=\"avc1.4D401F\"",
+                        "width": 1280,
+                        "height": 720,
+                        "fps": 30,
+                        "bitrate": 1500000,
+                        "initRange": { "start": "0", "end": "740" },
+                        "indexRange": { "start": "741", "end": "1900" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=136"
+                    }
+                ]
+            }
+        });
+        let transport = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: player_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+
+        let hq = client
+            .resolve_audio_fmp4("FMP4AUD")
+            .expect("should resolve 256k fMP4 AAC audio");
+        assert_eq!(hq.itag, Some(141));
+        assert_eq!(hq.bitrate, 256_400);
+        assert_eq!(hq.sample_rate, 44_100);
+        assert_eq!(hq.channels, 2);
+        assert_eq!(hq.duration_ms, Some(240_120));
+        assert_eq!(client.network_requests(), 2);
+
+        // Video fMP4 cache was warmed by the same /player response (zero extra network calls).
+        let video = client
+            .resolve_video_fmp4("FMP4AUD", 720)
+            .expect("video fMP4 should hit cache");
+        assert_eq!(video.itag, Some(136));
+        assert_eq!(client.network_requests(), 2);
+
+        // Switching high_quality to false re-resolves and picks standard 128k itag 140.
+        client.set_high_quality(false);
+        let std_stream = client
+            .resolve_audio_fmp4("FMP4AUD")
+            .expect("should select standard ~128k AAC audio");
+        assert_eq!(std_stream.itag, Some(140));
+        assert_eq!(std_stream.bitrate, 129_800);
+    }
+
+    #[test]
+    fn throttled_visionos_audio_is_skipped_for_later_resolves() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "240" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129800,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "approxDurationMs": "240120",
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    }
+                ]
+            }
+        });
+        let ok = |body: &Value| {
+            Ok(HttpResponse {
+                status: 200,
+                body: body.to_string(),
+            })
+        };
+        let transport = QueueMockTransport::new(vec![
+            ok(&visitor_resp),
+            ok(&player_resp),
+            ok(&player_resp),
+            ok(&player_resp),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        client.set_high_quality(false);
+        let first = client
+            .resolve_audio_fmp4("THROTTLE1")
+            .expect("VISIONOS resolves first");
+        assert_eq!(first.client_name, "VISIONOS");
+
+        client.mark_visionos_audio_throttled();
+        let next = client
+            .resolve_audio_fmp4("THROTTLE1")
+            .expect("another profile resolves once VISIONOS is throttled");
+        assert_ne!(next.client_name, "VISIONOS");
+
+        let excl = client
+            .resolve_audio_fmp4_excluding("THROTTLE1", &["VISIONOS", next.client_name])
+            .expect("excluding two clients still resolves");
+        assert_ne!(excl.client_name, "VISIONOS");
+        assert_ne!(excl.client_name, next.client_name);
+    }
+
+    #[test]
+    fn non_premium_auth_falls_back_to_anonymous_and_skips_cookies_next_time() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let free_player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129800,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    }
+                ]
+            }
+        });
+        let netscape = "\
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsecret-sapisid
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tsecret-sid
+";
+        let cookies = AuthCookies::from_netscape_text(netscape).expect("valid cookies");
+        let transport = QueueMockTransport::new(vec![
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            // Attempt 1 (authenticated, detects <=170k non-Premium and rejects cookies)
+            Ok(HttpResponse {
+                status: 200,
+                body: free_player_resp.to_string(),
+            }),
+            // Attempt 2 (anonymous retry for TRACK1)
+            Ok(HttpResponse {
+                status: 200,
+                body: free_player_resp.to_string(),
+            }),
+            // Attempt 3 (TRACK2 skips cookies immediately -> 1 request)
+            Ok(HttpResponse {
+                status: 200,
+                body: free_player_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        client.set_auth_cookies(Some(cookies));
+
+        let s1 = client
+            .resolve_audio_fmp4("TRACK1")
+            .expect("should fall back to anonymous 128k stream");
+        assert_eq!(s1.itag, Some(140));
+
+        let s2 = client
+            .resolve_audio_fmp4("TRACK2")
+            .expect("second track should resolve anonymously");
+        assert_eq!(s2.itag, Some(140));
+
+        let sent_cookies = client
+            .transport
+            .captured_cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let sent_auth = client
+            .transport
+            .captured_auth
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(sent_cookies.len(), 4);
+        assert_eq!(sent_cookies[0], None); // visitor_id request
+        assert!(sent_cookies[1].is_some()); // authenticated probe for TRACK1
+        assert!(sent_auth[1].is_some());
+        // Anonymous retry for TRACK1 + subsequent TRACK2 send zero cookies / SAPISIDHASH.
+        assert_eq!(sent_cookies[2], None);
+        assert_eq!(sent_auth[2], None);
+        assert_eq!(sent_cookies[3], None);
+        assert_eq!(sent_auth[3], None);
     }
 }

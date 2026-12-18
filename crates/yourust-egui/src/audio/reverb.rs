@@ -41,7 +41,10 @@ impl RoomSize {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|r| r.key() == key).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|r| r.key() == key)
+            .unwrap_or_default()
     }
 
     /// The combs' feedback (how long it rings) and damping (how soon the highs die out:
@@ -62,7 +65,10 @@ pub struct ReverbParams(AtomicU32);
 
 impl ReverbParams {
     pub fn set(&self, amount: u8, room: RoomSize) {
-        self.0.store(amount.min(100) as u32 | (room as u32) << 8, Ordering::Relaxed);
+        self.0.store(
+            amount.min(100) as u32 | (room as u32) << 8,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -93,14 +99,22 @@ struct Comb {
 
 impl Comb {
     fn new(len: usize) -> Self {
-        Self { line: vec![0.0; len], at: 0, store: 0.0 }
+        Self {
+            line: vec![0.0; len],
+            at: 0,
+            store: 0.0,
+        }
     }
 
     fn run(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
         let out = self.line[self.at];
         self.store = out + (self.store - out) * damp;
         self.line[self.at] = input + self.store * feedback;
-        self.at = if self.at + 1 == self.line.len() { 0 } else { self.at + 1 };
+        self.at = if self.at + 1 == self.line.len() {
+            0
+        } else {
+            self.at + 1
+        };
         out
     }
 }
@@ -113,13 +127,20 @@ struct Allpass {
 
 impl Allpass {
     fn new(len: usize) -> Self {
-        Self { line: vec![0.0; len], at: 0 }
+        Self {
+            line: vec![0.0; len],
+            at: 0,
+        }
     }
 
     fn run(&mut self, input: f32) -> f32 {
         let delayed = self.line[self.at];
         self.line[self.at] = input + delayed * 0.5;
-        self.at = if self.at + 1 == self.line.len() { 0 } else { self.at + 1 };
+        self.at = if self.at + 1 == self.line.len() {
+            0
+        } else {
+            self.at + 1
+        };
         delayed - input
     }
 }
@@ -133,11 +154,18 @@ impl Side {
     /// `scale` is the rate over 44.1 kHz.
     fn new(scale: f64, spread: usize) -> Self {
         let len = |n: usize| (((n + spread) as f64 * scale).round() as usize).max(1);
-        Self { combs: COMBS.map(|n| Comb::new(len(n))), allpasses: ALLPASSES.map(|n| Allpass::new(len(n))) }
+        Self {
+            combs: COMBS.map(|n| Comb::new(len(n))),
+            allpasses: ALLPASSES.map(|n| Allpass::new(len(n))),
+        }
     }
 
     fn run(&mut self, input: f32, feedback: f32, damp: f32) -> f32 {
-        let wet = self.combs.iter_mut().map(|c| c.run(input, feedback, damp)).sum();
+        let wet = self
+            .combs
+            .iter_mut()
+            .map(|c| c.run(input, feedback, damp))
+            .sum();
         self.allpasses.iter_mut().fold(wet, |s, a| a.run(s))
     }
 }
@@ -180,7 +208,10 @@ impl Reverb {
     fn read(&mut self, bits: u32) {
         self.bits = bits;
         self.want = (bits & 0xff).min(100) as f32 / 100.0 * MAX_WET;
-        let room = RoomSize::ALL.get((bits >> 8 & 0xff) as usize).copied().unwrap_or_default();
+        let room = RoomSize::ALL
+            .get((bits >> 8 & 0xff) as usize)
+            .copied()
+            .unwrap_or_default();
         (self.feedback, self.damp) = room.feedback_damp();
     }
 
@@ -191,7 +222,11 @@ impl Reverb {
             self.read(bits);
         }
         if self.mix != self.want {
-            self.mix = if self.mix < self.want { (self.mix + self.step).min(self.want) } else { (self.mix - self.step).max(self.want) };
+            self.mix = if self.mix < self.want {
+                (self.mix + self.step).min(self.want)
+            } else {
+                (self.mix - self.step).max(self.want)
+            };
         }
         if self.mix == 0.0 {
             self.sides = None;
@@ -204,8 +239,13 @@ impl Reverb {
         };
         let input = (l + r) * INPUT_GAIN + NOT_DENORMAL;
         let (scale, feedback, damp) = (self.scale, self.feedback, self.damp);
-        let sides = self.sides.get_or_insert_with(|| Box::new([Side::new(scale, 0), Side::new(scale, SPREAD)]));
-        let wet = [sides[0].run(input, feedback, damp), sides[1].run(input, feedback, damp)];
+        let sides = self
+            .sides
+            .get_or_insert_with(|| Box::new([Side::new(scale, 0), Side::new(scale, SPREAD)]));
+        let wet = [
+            sides[0].run(input, feedback, damp),
+            sides[1].run(input, feedback, damp),
+        ];
         let dry = 1.0 - DRY_DIP * self.mix / MAX_WET;
         match frame {
             [m] => *m = *m * dry + self.mix * (wet[0] + wet[1]) * 0.5,
@@ -253,8 +293,15 @@ mod tests {
             }
             energy
         };
-        let (room, hall, big) = (tail(RoomSize::Room), tail(RoomSize::Hall), tail(RoomSize::BigHall));
-        assert!(room > 0.0 && room < hall && hall < big, "{room} {hall} {big}");
+        let (room, hall, big) = (
+            tail(RoomSize::Room),
+            tail(RoomSize::Hall),
+            tail(RoomSize::BigHall),
+        );
+        assert!(
+            room > 0.0 && room < hall && hall < big,
+            "{room} {hall} {big}"
+        );
     }
 
     /// Turned off, it glides out over `RAMP_MS`, then lets its delay lines go and

@@ -27,7 +27,10 @@ impl FileLyrics {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|v| v.key() == key).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|v| v.key() == key)
+            .unwrap_or_default()
     }
 
     pub fn label(self) -> &'static str {
@@ -57,7 +60,10 @@ impl FileFormat {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|f| f.key() == key).unwrap_or(Self::Aac)
+        Self::ALL
+            .into_iter()
+            .find(|f| f.key() == key)
+            .unwrap_or(Self::Aac)
     }
 
     pub fn label(self) -> &'static str {

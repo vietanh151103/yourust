@@ -35,7 +35,9 @@ impl Tray {
         _icon: &crate::appicon::Variant,
         _wake: impl Fn() + Send + Sync + Clone + 'static,
     ) -> anyhow::Result<Self> {
-        Err(anyhow::Error::new(Unsupported("Tray is not enabled in this build".into())))
+        Err(anyhow::Error::new(Unsupported(
+            "Tray is not enabled in this build".into(),
+        )))
     }
 
     pub fn set_shown(&mut self, _shown: bool) {}

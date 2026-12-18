@@ -535,12 +535,16 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
         no_lyrics,
         now,
     );
-    // Show the Song/Video switch only for MV uploads or tracks already playing as a video.
-    let songs_only = app.play_songs && !app.show_video && track.stands_for.is_none();
-    let song_video_found = false;
+    // Look up a song's official Music Video once (cached) when Now Playing is open so
+    // songs with an MV counterpart (e.g. "Magnetic - ILLIT") can toggle Song <-> Video
+    // at the same timestamp without auto-switching away from audio.
+    let song_video_found = !track.has_video() && app.song_video().is_some();
+    if track.music_video {
+        let _ = app.video_song_version();
+    }
     let switch = look.now_playing.show_video_switch
         && super::playback::shows_video_switch(
-            songs_only,
+            false,
             app.video_choice(),
             track.has_video(),
             app.playing_as().is_some(),
@@ -3990,7 +3994,7 @@ pub(super) fn video_frame(
     }
     if app.playing() {
         super::pace::repaint_after(ctx, std::time::Duration::from_millis(16));
-    } else if app.video_frame.is_none() {
+    } else if app.video_frame.is_none() || app.buffering {
         // Paused or still loading: the first frame shows when it's here, or after a seek.
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }

@@ -52,7 +52,12 @@ pub fn visual(text: &str) -> Cow<'_, str> {
     if !has_rtl(text) {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(text.split('\n').map(|l| visual_pieces(l, rtl_base(l)).concat()).collect::<Vec<_>>().join("\n"))
+    Cow::Owned(
+        text.split('\n')
+            .map(|l| visual_pieces(l, rtl_base(l)).concat())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// A layout job showing `text` in display order. Each RTL word is a section of its own:
@@ -68,7 +73,12 @@ pub fn job(text: &str, font: egui::FontId, color: egui::Color32) -> egui::text::
 /// (`Some(false)`) whatever it starts with: the interface's own sentences go its
 /// language's way, and a wrapped paragraph's rows go the paragraph's. `None`: each
 /// line by its first letter with a direction.
-pub fn job_based(text: &str, font: egui::FontId, color: egui::Color32, base: Option<bool>) -> egui::text::LayoutJob {
+pub fn job_based(
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    base: Option<bool>,
+) -> egui::text::LayoutJob {
     use egui::epaint::text::{ByteIndex, LayoutSection};
     let mut job = egui::text::LayoutJob::default();
     let format = egui::TextFormat::simple(font, color);
@@ -76,7 +86,11 @@ pub fn job_based(text: &str, font: egui::FontId, color: egui::Color32, base: Opt
     let push = |job: &mut egui::text::LayoutJob, s: &str| {
         let start = job.text.len();
         job.text.push_str(s);
-        job.sections.push(LayoutSection { leading_space: 0.0, byte_range: ByteIndex(start)..ByteIndex(job.text.len()), format: format.clone() });
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(start)..ByteIndex(job.text.len()),
+            format: format.clone(),
+        });
     };
     for (i, line) in text.split('\n').enumerate() {
         if i > 0 {
@@ -161,7 +175,13 @@ mod tests {
     }
 
     fn display(text: &str, rtl: bool) -> String {
-        job_based(text, egui::FontId::default(), egui::Color32::WHITE, Some(rtl)).text
+        job_based(
+            text,
+            egui::FontId::default(),
+            egui::Color32::WHITE,
+            Some(rtl),
+        )
+        .text
     }
 
     #[test]
@@ -175,6 +195,9 @@ mod tests {
         // the number and unit each read right to left too: "kbps 256").
         let rtl = display(line, true);
         assert!(rtl.starts_with('.') && rtl.ends_with("kbps 256"), "{rtl}");
-        assert_eq!(display("الصق الرمز في ListenBrainz", true), "ListenBrainz في الرمز الصق");
+        assert_eq!(
+            display("الصق الرمز في ListenBrainz", true),
+            "ListenBrainz في الرمز الصق"
+        );
     }
 }

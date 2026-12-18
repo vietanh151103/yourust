@@ -23,7 +23,8 @@ static FILES: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/locales.r
 /// `lang`'s messages, read the first time they're asked for. A run reads only its own
 /// language and English: each language read keeps over a megabyte.
 fn bundle(lang: &str) -> Option<&'static FluentBundle<FluentResource>> {
-    static BUNDLES: [OnceLock<FluentBundle<FluentResource>>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
+    static BUNDLES: [OnceLock<FluentBundle<FluentResource>>; FILES.len()] =
+        [const { OnceLock::new() }; FILES.len()];
     let i = FILES.iter().position(|(l, _)| *l == lang)?;
     Some(BUNDLES[i].get_or_init(|| {
         let mut bundle = FluentBundle::new_concurrent(vec![lang.parse().unwrap_or_default()]);
@@ -32,7 +33,8 @@ fn bundle(lang: &str) -> Option<&'static FluentBundle<FluentResource>> {
         bundle.set_use_isolating(false);
         for src in FILES[i].1 {
             // A test checks every file reads cleanly; a mistake still keeps the messages around it.
-            let resource = FluentResource::try_new((*src).to_owned()).unwrap_or_else(|(resource, _)| resource);
+            let resource =
+                FluentResource::try_new((*src).to_owned()).unwrap_or_else(|(resource, _)| resource);
             let _ = bundle.add_resource(resource);
         }
         bundle
@@ -41,12 +43,16 @@ fn bundle(lang: &str) -> Option<&'static FluentBundle<FluentResource>> {
 
 /// The message `id` in `lang`, else in English.
 fn lookup(lang: &str, id: &str, args: Option<&FluentArgs>) -> String {
-    [lang, "en-US"].into_iter().filter_map(bundle).find_map(|bundle| {
-        let pattern = bundle.get_message(id)?.value()?;
-        let mut errors = Vec::new();
-        let text = bundle.format_pattern(pattern, args, &mut errors);
-        errors.is_empty().then(|| text.into_owned())
-    }).unwrap_or_else(|| format!("Unknown localization key: {id:?}"))
+    [lang, "en-US"]
+        .into_iter()
+        .filter_map(bundle)
+        .find_map(|bundle| {
+            let pattern = bundle.get_message(id)?.value()?;
+            let mut errors = Vec::new();
+            let text = bundle.format_pattern(pattern, args, &mut errors);
+            errors.is_empty().then(|| text.into_owned())
+        })
+        .unwrap_or_else(|| format!("Unknown localization key: {id:?}"))
 }
 
 pub struct Language {
@@ -102,7 +108,10 @@ static ACTIVE: OnceLock<Active> = OnceLock::new();
 pub fn init(picked: Option<&str>) {
     let lang = resolve(picked);
     log::info!("language: {lang}");
-    let _ = ACTIVE.set(Active { lang, pseudo: std::env::var_os(PSEUDO).is_some() });
+    let _ = ACTIVE.set(Active {
+        lang,
+        pseudo: std::env::var_os(PSEUDO).is_some(),
+    });
 }
 
 /// The language a start with `picked` shows (see [`init`]).
@@ -111,7 +120,10 @@ pub fn resolve(picked: Option<&str>) -> &'static str {
 }
 
 fn active() -> &'static Active {
-    ACTIVE.get_or_init(|| Active { lang: "en-US", pseudo: false })
+    ACTIVE.get_or_init(|| Active {
+        lang: "en-US",
+        pseudo: false,
+    })
 }
 
 /// The language this run shows (one of [`LANGUAGES`]).
@@ -122,7 +134,10 @@ pub fn current() -> String {
 /// Whether this run's language reads right to left: its sentences do, even one that
 /// starts with a Latin name ("YouTube Premium …").
 pub fn rtl() -> bool {
-    matches!(primary(), "ar" | "fa" | "he" | "ur" | "ps" | "sd" | "ug" | "ckb" | "dv" | "yi")
+    matches!(
+        primary(),
+        "ar" | "fa" | "he" | "ur" | "ps" | "sd" | "ug" | "ckb" | "dv" | "yi"
+    )
 }
 
 /// `n`, written with a decimal point ("1.5", "1.2M"), with this run's language's decimal
@@ -138,7 +153,14 @@ fn primary() -> &'static str {
 
 fn decimal_in(language: &str, n: &str) -> String {
     // The languages offered that write a decimal comma (CLDR); Arabic here uses Western digits and a point.
-    if matches!(language, "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru" | "tr" | "uk" | "vi") { n.replace('.', ",") } else { n.to_owned() }
+    if matches!(
+        language,
+        "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru" | "tr" | "uk" | "vi"
+    ) {
+        n.replace('.', ",")
+    } else {
+        n.to_owned()
+    }
 }
 
 /// Of [`LANGUAGES`]: `picked`, else the first of the system's languages offered (its
@@ -149,7 +171,12 @@ fn choose(picked: Option<&str>, system: &[String]) -> &'static str {
     if let Some(l) = picked.and_then(offered) {
         return l;
     }
-    let base = |tag: &str| tag.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    let base = |tag: &str| {
+        tag.split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
     for want in system {
         // Some systems say pt_BR, or add an encoding (en_US.UTF-8).
         let want = want.split('.').next().unwrap_or_default().replace('_', "-");
@@ -160,7 +187,11 @@ fn choose(picked: Option<&str>, system: &[String]) -> &'static str {
         if primary == "zh" {
             // A script subtag takes priority. Without one, Hong Kong and Macau use
             // the same Traditional Chinese catalog as Taiwan.
-            let second = want.split('-').nth(1).unwrap_or_default().to_ascii_lowercase();
+            let second = want
+                .split('-')
+                .nth(1)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             return match second.as_str() {
                 "hant" | "tw" | "hk" | "mo" => "zh-TW",
                 _ => "zh-CN",
@@ -176,24 +207,43 @@ fn choose(picked: Option<&str>, system: &[String]) -> &'static str {
 /// A language's own name for itself, for the picker. Found by its line in the files, so
 /// listing every language doesn't read them all.
 pub fn name(lang: &str) -> String {
-    let files = FILES.iter().find(|(l, _)| *l == lang).map_or(&[][..], |(_, files)| *files);
-    files.iter().flat_map(|src| src.lines()).find_map(|line| line.strip_prefix("language-name ="))
-        .map_or_else(|| lookup("en-US", "language-name", None), |name| name.trim().to_owned())
+    let files = FILES
+        .iter()
+        .find(|(l, _)| *l == lang)
+        .map_or(&[][..], |(_, files)| *files);
+    files
+        .iter()
+        .flat_map(|src| src.lines())
+        .find_map(|line| line.strip_prefix("language-name ="))
+        .map_or_else(
+            || lookup("en-US", "language-name", None),
+            |name| name.trim().to_owned(),
+        )
 }
 
 /// The same name in the lyrics picker and the player's translation tooltip.
 pub fn lyrics_name(code: &str) -> Cow<'_, str> {
-    LANGUAGES.iter().find(|lang| lang.lyrics == code)
+    LANGUAGES
+        .iter()
+        .find(|lang| lang.lyrics == code)
         .map_or(Cow::Borrowed(code), |lang| Cow::Owned(name(lang.locale)))
 }
 
 /// Names in the Song info pickers, in the interface language.
 pub fn content_language_name(code: &str) -> String {
-    shown(lookup(active().lang, &format!("content-language-{}", code.to_ascii_lowercase()), None))
+    shown(lookup(
+        active().lang,
+        &format!("content-language-{}", code.to_ascii_lowercase()),
+        None,
+    ))
 }
 
 pub fn country_name(code: &str) -> String {
-    shown(lookup(active().lang, &format!("content-country-{}", code.to_ascii_lowercase()), None))
+    shown(lookup(
+        active().lang,
+        &format!("content-country-{}", code.to_ascii_lowercase()),
+        None,
+    ))
 }
 
 /// The message `id`. Each is looked up once a run and kept, so it's cheap every frame.
@@ -228,7 +278,10 @@ fn shown(t: String) -> String {
 fn pseudo(t: &str) -> String {
     const FROM: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const TO: &str = "ȧƀçđéƒĝĥîĵķĺɱñŏƥǫŕšţûṽŵẋýžÅƁÇĐÉƑĜĤÎĴĶĹṀÑÖƤǪŔŠŢÛṼŴẊÝŽ";
-    let body: String = t.chars().map(|c| FROM.find(c).and_then(|i| TO.chars().nth(i)).unwrap_or(c)).collect();
+    let body: String = t
+        .chars()
+        .map(|c| FROM.find(c).and_then(|i| TO.chars().nth(i)).unwrap_or(c))
+        .collect();
     let pad = "~".repeat((t.chars().count() * 2 / 5).max(1));
     format!("[{body} {pad}]")
 }
@@ -270,18 +323,36 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut out,
+        );
         // The Song info pickers construct their IDs from the offered service codes.
-        out.extend(crate::locale::LANGUAGES.iter().map(|l| (format!("content-language-{}", l.0.to_ascii_lowercase()), "src/locale.rs".to_owned())));
-        out.extend(crate::locale::COUNTRIES.iter().map(|c| (format!("content-country-{}", c.0.to_ascii_lowercase()), "src/locale.rs".to_owned())));
+        out.extend(crate::locale::LANGUAGES.iter().map(|l| {
+            (
+                format!("content-language-{}", l.0.to_ascii_lowercase()),
+                "src/locale.rs".to_owned(),
+            )
+        }));
+        out.extend(crate::locale::COUNTRIES.iter().map(|c| {
+            (
+                format!("content-country-{}", c.0.to_ascii_lowercase()),
+                "src/locale.rs".to_owned(),
+            )
+        }));
         out
     }
 
     /// The ids a language's files define.
     fn defined_ids(lang: &str) -> Vec<String> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales").join(lang);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("locales")
+            .join(lang);
         let mut ids = Vec::new();
-        for e in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).flatten() {
+        for e in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .flatten()
+        {
             let src = std::fs::read_to_string(e.path()).unwrap();
             // A message starts a line with its id; its value's other lines are indented.
             for line in src.lines() {
@@ -300,13 +371,25 @@ mod tests {
     fn every_id_used_is_in_english_and_every_english_id_is_used() {
         let used = used_ids();
         let english = defined_ids("en-US");
-        let missing: Vec<_> = used.iter().filter(|(id, _)| !english.contains(id)).collect();
+        let missing: Vec<_> = used
+            .iter()
+            .filter(|(id, _)| !english.contains(id))
+            .collect();
         assert!(missing.is_empty(), "not in locales/en-US: {missing:?}");
-        let unused: Vec<_> = english.iter().filter(|id| *id != "language-name" && !used.iter().any(|(u, _)| u == *id)).collect();
-        assert!(unused.is_empty(), "in locales/en-US but not used: {unused:?}");
+        let unused: Vec<_> = english
+            .iter()
+            .filter(|id| *id != "language-name" && !used.iter().any(|(u, _)| u == *id))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "in locales/en-US but not used: {unused:?}"
+        );
         let mut seen = std::collections::HashSet::new();
         let twice: Vec<_> = english.iter().filter(|id| !seen.insert(*id)).collect();
-        assert!(twice.is_empty(), "defined twice in locales/en-US: {twice:?}");
+        assert!(
+            twice.is_empty(),
+            "defined twice in locales/en-US: {twice:?}"
+        );
     }
 
     #[test]
@@ -315,7 +398,9 @@ mod tests {
         for lang in std::fs::read_dir(&root).unwrap().flatten() {
             for file in std::fs::read_dir(lang.path()).unwrap().flatten() {
                 let src = std::fs::read_to_string(file.path()).unwrap();
-                if let Err((_, errors)) = fluent_templates::fluent_bundle::FluentResource::try_new(src) {
+                if let Err((_, errors)) =
+                    fluent_templates::fluent_bundle::FluentResource::try_new(src)
+                {
                     panic!("{}: {errors:?}", file.path().display());
                 }
             }
@@ -335,7 +420,11 @@ mod tests {
         for language in LANGUAGES {
             let lang = language.locale;
             assert!(locales.insert(lang), "duplicate locale {lang}");
-            assert!(lyrics.insert(language.lyrics), "duplicate lyrics code {}", language.lyrics);
+            assert!(
+                lyrics.insert(language.lyrics),
+                "duplicate lyrics code {}",
+                language.lyrics
+            );
             let ids = defined_ids(lang);
             let distinct = ids.iter().cloned().collect::<HashSet<_>>();
             assert_eq!(ids.len(), distinct.len(), "{lang} has duplicate messages");
@@ -344,8 +433,13 @@ mod tests {
             assert!(extra.is_empty(), "{lang}: unknown messages {extra:?}");
             // The picker's quick read of the name matches Fluent's.
             let bundle = bundle(lang).unwrap();
-            let pattern = bundle.get_message("language-name").and_then(|m| m.value()).unwrap_or_else(|| panic!("{lang}: no language-name"));
-            let label = bundle.format_pattern(pattern, None, &mut Vec::new()).into_owned();
+            let pattern = bundle
+                .get_message("language-name")
+                .and_then(|m| m.value())
+                .unwrap_or_else(|| panic!("{lang}: no language-name"));
+            let label = bundle
+                .format_pattern(pattern, None, &mut Vec::new())
+                .into_owned();
             assert!(!label.is_empty(), "{lang} has an empty picker label");
             assert_eq!(name(lang), label);
             assert_eq!(lyrics_name(language.lyrics), label);
@@ -374,8 +468,14 @@ mod tests {
 
     #[test]
     fn variables_and_plurals_fill_in() {
-        assert_eq!(format("likes-removed", &[("count", arg(1))]), "Removed 1 like");
-        assert_eq!(format("likes-removed", &[("count", arg(3))]), "Removed 3 likes");
+        assert_eq!(
+            format("likes-removed", &[("count", arg(1))]),
+            "Removed 1 like"
+        );
+        assert_eq!(
+            format("likes-removed", &[("count", arg(3))]),
+            "Removed 3 likes"
+        );
 
         for (count, expected) in [
             (1, "Cofnięto 1 polubienie"),
@@ -390,12 +490,19 @@ mod tests {
     /// The plural follows the count, not its short form, which Fluent can't read as a number.
     #[test]
     fn a_short_count_still_picks_its_plural() {
-        for (count, shown, expected) in [(1_u64, "1", "1 Wiedergabe"), (5, "5", "5 Wiedergaben"), (1_500, "1,5K", "1,5K Wiedergaben")] {
+        for (count, shown, expected) in [
+            (1_u64, "1", "1 Wiedergabe"),
+            (5, "5", "5 Wiedergaben"),
+            (1_500, "1,5K", "1,5K Wiedergaben"),
+        ] {
             let args = FluentArgs::from_iter([("count", arg(count)), ("shown", arg(shown))]);
             assert_eq!(lookup("de-DE", "status-plays", Some(&args)), expected);
         }
         let args = FluentArgs::from_iter([("count", arg(1_u64)), ("shown", arg("1"))]);
-        assert_eq!(lookup("en-US", "status-subscribers", Some(&args)), "1 subscriber");
+        assert_eq!(
+            lookup("en-US", "status-subscribers", Some(&args)),
+            "1 subscriber"
+        );
     }
 
     #[test]
@@ -410,7 +517,10 @@ mod tests {
     #[test]
     fn pseudo_is_longer_and_bracketed() {
         let p = pseudo("Keep on top");
-        assert!(p.starts_with('[') && p.ends_with(']') && p.chars().count() > "Keep on top".len() + 4, "{p}");
+        assert!(
+            p.starts_with('[') && p.ends_with(']') && p.chars().count() > "Keep on top".len() + 4,
+            "{p}"
+        );
         assert!(!p.contains('K'));
     }
 }

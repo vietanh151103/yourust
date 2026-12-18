@@ -23,20 +23,36 @@ impl RateLimiter {
         }
     }
 
-    /// Blocks if needed until `min_interval` has elapsed since the previous request.
-    pub fn acquire(&self) {
-        let mut guard = match self.last_request.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    /// Returns the configured minimum interval between outgoing requests.
+    pub fn min_interval(&self) -> Duration {
+        self.min_interval
+    }
 
-        if let Some(prev) = *guard {
-            let elapsed = prev.elapsed();
-            if elapsed < self.min_interval {
-                thread::sleep(self.min_interval - elapsed);
-            }
+    /// Blocks if needed until `min_interval` has elapsed since the previous reserved slot.
+    pub fn acquire(&self) {
+        let sleep_dur = {
+            let mut guard = match self.last_request.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let now = Instant::now();
+            let target = match *guard {
+                Some(prev) => {
+                    let next = prev + self.min_interval;
+                    if next > now {
+                        next
+                    } else {
+                        now
+                    }
+                }
+                None => now,
+            };
+            *guard = Some(target);
+            target.saturating_duration_since(now)
+        };
+        if !sleep_dur.is_zero() {
+            thread::sleep(sleep_dur);
         }
-        *guard = Some(Instant::now());
         self.count.fetch_add(1, Ordering::Relaxed);
     }
 

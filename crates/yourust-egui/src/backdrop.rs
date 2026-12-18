@@ -41,7 +41,10 @@ static ACTIVE: OnceLock<Backdrop> = OnceLock::new();
 
 pub fn load(data_dir: &Path) -> Backdrop {
     let saved = std::fs::read_to_string(data_dir.join("backdrop")).unwrap_or_default();
-    Backdrop::ALL.into_iter().find(|b| b.key() == saved.trim()).unwrap_or_default()
+    Backdrop::ALL
+        .into_iter()
+        .find(|b| b.key() == saved.trim())
+        .unwrap_or_default()
 }
 
 pub fn save(data_dir: &Path, b: Backdrop) -> std::io::Result<()> {
@@ -51,7 +54,11 @@ pub fn save(data_dir: &Path, b: Backdrop) -> std::io::Result<()> {
 /// Settle this run's material, before the window opens. Returns whether the window has
 /// to be see-through.
 pub fn init(data_dir: &Path, renderer: crate::renderer::Renderer) -> bool {
-    let b = if supported() && renderer == crate::renderer::Renderer::OpenGl { load(data_dir) } else { Backdrop::None };
+    let b = if supported() && renderer == crate::renderer::Renderer::OpenGl {
+        load(data_dir)
+    } else {
+        Backdrop::None
+    };
     log::info!("backdrop: {b:?}");
     let _ = ACTIVE.set(b);
     b != Backdrop::None
@@ -81,7 +88,17 @@ pub fn windows_build() -> Option<u32> {
     let mut buf = [0u16; 16];
     let mut size = std::mem::size_of_val(&buf) as u32;
     // SAFETY: an out-buffer of the size passed; the strings are static.
-    let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    };
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     if read.is_err() {
         return None;
@@ -113,7 +130,8 @@ pub fn prepare(hwnd: *mut std::ffi::c_void) {
 pub fn prepare(_hwnd: *mut std::ffi::c_void) {}
 
 #[cfg(windows)]
-static WINDOW: std::sync::atomic::AtomicPtr<std::ffi::c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static WINDOW: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// What was last sent to Windows: `show` and `light` as bits, `u8::MAX` for nothing yet.
 #[cfg(windows)]
@@ -136,7 +154,14 @@ pub fn follow(show: bool, light: bool) {
     // the material stayed dark (#109). So a window that lost ours counts as a change.
     let mut now = windows::core::BOOL::default();
     // SAFETY: the app's own window; the attribute is a BOOL, the size passed.
-    let read = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &mut now as *mut _ as *mut _, std::mem::size_of_val(&now) as u32) };
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut now as *mut _ as *mut _,
+            std::mem::size_of_val(&now) as u32,
+        )
+    };
     let kept = read.is_err() || now.as_bool() != light;
     let state = show as u8 | (light as u8) << 1;
     if LAST.swap(state, Ordering::Relaxed) != state || !kept {
@@ -147,7 +172,14 @@ pub fn follow(show: bool, light: bool) {
 /// winit sets the system's light or dark on the window at every settings change, and
 /// Windows sends one for many settings: put ours back straight away, drawing or not.
 #[cfg(windows)]
-unsafe extern "system" fn settings_changed(hwnd: windows::Win32::Foundation::HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
+unsafe extern "system" fn settings_changed(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _: usize,
+    _: usize,
+) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
     // SAFETY: the window's own message, passed on as it came.
     let result = unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam) };
@@ -161,7 +193,11 @@ unsafe extern "system" fn settings_changed(hwnd: windows::Win32::Foundation::HWN
 /// Send a `follow` state to Windows.
 #[cfg(windows)]
 fn apply(hwnd: windows::Win32::Foundation::HWND, state: u8) {
-    use windows::Win32::Graphics::Dwm::{DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{
+        DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
+        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DwmSetWindowAttribute,
+    };
     let (show, light) = (state & 1 != 0, state & 2 != 0);
     let kind: DWM_SYSTEMBACKDROP_TYPE = match active() {
         _ if !show => DWMSBT_NONE,
@@ -173,8 +209,18 @@ fn apply(hwnd: windows::Win32::Foundation::HWND, state: u8) {
     let dark = windows::core::BOOL::from(!light);
     // SAFETY: the app's own window; each attribute is a value of the size passed.
     unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, std::mem::size_of_val(&dark) as u32);
-        if let Err(e) = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as *const _, std::mem::size_of_val(&kind) as u32) {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of_val(&dark) as u32,
+        );
+        if let Err(e) = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &kind as *const _ as *const _,
+            std::mem::size_of_val(&kind) as u32,
+        ) {
             log::warn!("backdrop: {e}");
         }
     }

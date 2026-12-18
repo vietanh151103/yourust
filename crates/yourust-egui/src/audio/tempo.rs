@@ -53,7 +53,8 @@ impl Speed {
     }
 
     pub fn set_pitch(&self, semitones: i32) {
-        self.pitch.store(pitch_ratio(semitones).to_bits(), Ordering::Relaxed);
+        self.pitch
+            .store(pitch_ratio(semitones).to_bits(), Ordering::Relaxed);
     }
 
     pub fn pitch(&self) -> f32 {

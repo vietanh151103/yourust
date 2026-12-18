@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use egui::{Color32, Context, Id, Key, LayerId, Order, PointerButton, Rect, Response, Sense, Ui, pos2, vec2};
+use egui::{
+    Color32, Context, Id, Key, LayerId, Order, PointerButton, Rect, Response, Sense, Ui, pos2, vec2,
+};
 
 use crate::backend::{Backend, Req};
 use crate::model::Track;
@@ -38,15 +40,22 @@ pub(super) struct Settings {
 impl Settings {
     pub fn load(get: impl Fn(&str) -> Option<String>) -> Self {
         let on = |key| get(key).is_none_or(|v| v == "1");
-        let number = |key| get(key).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
-        let hold = number(UNLIKE_MS).or_else(|| number("ratings_unlike_hold_seconds").map(|s| s * 1000.0));
+        let number = |key| {
+            get(key)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let hold =
+            number(UNLIKE_MS).or_else(|| number("ratings_unlike_hold_seconds").map(|s| s * 1000.0));
         Self {
             player_button: on("ratings_player_button"),
             list_icons: on("ratings_list_icons"),
             dim_disliked: on("ratings_dim_disliked"),
             skip_disliked: get("ratings_skip_disliked").is_some_and(|v| v == "1"),
             confirm_unlike: on("ratings_confirm_unlike"),
-            unlike_hold_ms: hold.map_or(DEFAULT_UNLIKE_MS, |v| v.round().clamp(MIN_UNLIKE_MS, MAX_UNLIKE_MS)),
+            unlike_hold_ms: hold.map_or(DEFAULT_UNLIKE_MS, |v| {
+                v.round().clamp(MIN_UNLIKE_MS, MAX_UNLIKE_MS)
+            }),
             unlike_notices: on("ratings_unlike_notices"),
             dislike_notices: on("ratings_dislike_notices"),
         }
@@ -68,7 +77,16 @@ impl Settings {
     }
 
     pub fn share_unlike_settings(&self, ctx: &Context, account: u64) {
-        ctx.data_mut(|d| d.insert_temp(Id::unique("unlike-gesture-settings"), (self.confirm_unlike, f64::from(self.unlike_hold_ms) / 1000.0, account)));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::unique("unlike-gesture-settings"),
+                (
+                    self.confirm_unlike,
+                    f64::from(self.unlike_hold_ms) / 1000.0,
+                    account,
+                ),
+            )
+        });
     }
 }
 
@@ -96,7 +114,14 @@ struct UnlikeHold {
 }
 
 impl UnlikeHold {
-    fn update(&mut self, now: f64, seconds: f64, down: bool, released_here: bool, clicked: bool) -> bool {
+    fn update(
+        &mut self,
+        now: f64,
+        seconds: f64,
+        down: bool,
+        released_here: bool,
+        clicked: bool,
+    ) -> bool {
         match self.phase {
             HoldPhase::Pressed(start) => {
                 let elapsed = ((now - start) / seconds).clamp(0.0, 1.0) as f32;
@@ -114,14 +139,21 @@ impl UnlikeHold {
                     if released_here {
                         self.progress = elapsed;
                     }
-                    self.phase = HoldPhase::Returning { since: now, from: self.progress };
+                    self.phase = HoldPhase::Returning {
+                        since: now,
+                        from: self.progress,
+                    };
                 }
             }
             HoldPhase::Accepted(_) if !down => {
-                self.phase = HoldPhase::Returning { since: now, from: 1.0 };
+                self.phase = HoldPhase::Returning {
+                    since: now,
+                    from: 1.0,
+                };
             }
             HoldPhase::Returning { since, from } => {
-                self.progress = from * (1.0 - ((now - since) / theme::secs(1.0)).clamp(0.0, 1.0) as f32);
+                self.progress =
+                    from * (1.0 - ((now - since) / theme::secs(1.0)).clamp(0.0, 1.0) as f32);
                 if clicked {
                     self.hint_until = now + 3.0;
                 }
@@ -149,7 +181,9 @@ pub(super) fn like_gesture(
     selected_enter_press: Option<bool>,
 ) -> LikeGesture {
     let ctx = ui.ctx();
-    let (enabled, seconds, account) = ctx.data(|d| d.get_temp::<(bool, f64, u64)>(Id::unique("unlike-gesture-settings"))).unwrap_or_default();
+    let (enabled, seconds, account) = ctx
+        .data(|d| d.get_temp::<(bool, f64, u64)>(Id::unique("unlike-gesture-settings")))
+        .unwrap_or_default();
     let target = response.id.with((target, account));
     let state = Id::unique("unlike-gesture");
     let pass = ctx.cumulative_pass_nr();
@@ -185,7 +219,9 @@ pub(super) fn like_gesture(
     let clicked = response.clicked_by(PointerButton::Primary) || (focused && key_released);
     let regular_click = response.clicked();
     let (activate, progress, hint) = ctx.data_mut(|d| {
-        let existing = d.get_temp::<UnlikeHold>(state).filter(|hold| hold.target == target && pass - hold.last_pass <= 1);
+        let existing = d
+            .get_temp::<UnlikeHold>(state)
+            .filter(|hold| hold.target == target && pass - hold.last_pass <= 1);
         if !enabled || !liked {
             // A completed hold already drew the outline. Keep that look while the
             // player's ordinary unlike animation catches up with the new state.
@@ -212,11 +248,28 @@ pub(super) fn like_gesture(
             return (regular_click && !finish_press, progress, false);
         }
         let mut hold = if let Some(input) = start {
-            UnlikeHold { target, last_pass: pass, input, phase: HoldPhase::Pressed(now), progress: 0.0, hint_until: 0.0 }
+            UnlikeHold {
+                target,
+                last_pass: pass,
+                input,
+                phase: HoldPhase::Pressed(now),
+                progress: 0.0,
+                hint_until: 0.0,
+            }
         } else if let Some(hold) = existing {
             hold
         } else if clicked {
-            UnlikeHold { target, last_pass: pass, input: HoldInput::Pointer, phase: HoldPhase::Returning { since: now, from: 0.0 }, progress: 0.0, hint_until: now + 3.0 }
+            UnlikeHold {
+                target,
+                last_pass: pass,
+                input: HoldInput::Pointer,
+                phase: HoldPhase::Returning {
+                    since: now,
+                    from: 0.0,
+                },
+                progress: 0.0,
+                hint_until: now + 3.0,
+            }
         } else {
             return (false, 0.0, false);
         };
@@ -235,19 +288,31 @@ pub(super) fn like_gesture(
     if start.is_some() || progress > 0.0 || hint || activate {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
-    LikeGesture { activate, progress, hint }
+    LikeGesture {
+        activate,
+        progress,
+        hint,
+    }
 }
 
 pub(super) fn unlike_hint(ui: &Ui, response: &Response) {
     let ctx = ui.ctx();
     let layer = LayerId::new(Order::Tooltip, response.id.with("unlike-hint"));
     let painter = ctx.layer_painter(layer);
-    let anchor = ctx.layer_transform_to_global(response.layer_id).map_or(response.rect, |transform| transform * response.rect);
+    let anchor = ctx
+        .layer_transform_to_global(response.layer_id)
+        .map_or(response.rect, |transform| transform * response.rect);
     let screen = ctx.content_rect();
     let text = theme::text();
-    let g = painter.layout_no_wrap(crate::tr!("settings-ratings-hold-to-remove").to_owned(), theme::semibold(12.0), text);
+    let g = painter.layout_no_wrap(
+        crate::tr!("settings-ratings-hold-to-remove").to_owned(),
+        theme::semibold(12.0),
+        text,
+    );
     let size = g.size() + vec2(16.0, 8.0);
-    let left = (anchor.center().x - size.x / 2.0).min(screen.right() - size.x - 4.0).max(screen.left() + 4.0);
+    let left = (anchor.center().x - size.x / 2.0)
+        .min(screen.right() - size.x - 4.0)
+        .max(screen.left() + 4.0);
     let top = (anchor.top() - size.y - 4.0).max(screen.top() + 4.0);
     let rect = Rect::from_min_size(pos2(left, top), size);
     painter.rect_filled(rect, theme::corner(7.0), theme::menu_fill_solid());
@@ -255,9 +320,24 @@ pub(super) fn unlike_hint(ui: &Ui, response: &Response) {
     ctx.move_to_top(layer);
 }
 
-pub(super) fn unlike_heart(ui: &Ui, center: egui::Pos2, size: f32, fill: f32, outline: Color32, color: Color32, progress: f32) {
+pub(super) fn unlike_heart(
+    ui: &Ui,
+    center: egui::Pos2,
+    size: f32,
+    fill: f32,
+    outline: Color32,
+    color: Color32,
+    progress: f32,
+) {
     let gray = theme::with_alpha(theme::text_dim(), f32::from(outline.a()) / 255.0);
-    widgets::heart(ui, center, size, fill * (1.0 - progress), theme::lerp_color(outline, gray, progress), theme::lerp_color(color, gray, progress));
+    widgets::heart(
+        ui,
+        center,
+        size,
+        fill * (1.0 - progress),
+        theme::lerp_color(outline, gray, progress),
+        theme::lerp_color(color, gray, progress),
+    );
 }
 
 enum Entry {
@@ -322,7 +402,10 @@ impl Ratings {
 
     pub fn finish(&mut self, video_id: String, round: u64, rating: Option<SongRating>, now: f64) {
         self.in_flight.remove(&round);
-        if let Some(&Entry::Reading { round: current, retry_on_failure }) = self.entries.get(&video_id)
+        if let Some(&Entry::Reading {
+            round: current,
+            retry_on_failure,
+        }) = self.entries.get(&video_id)
             && round == current
         {
             let entry = if rating.is_none() && retry_on_failure {
@@ -337,14 +420,24 @@ impl Ratings {
     fn request(&mut self, backend: &Backend, video_id: String, now: f64, retry_on_failure: bool) {
         self.round += 1;
         self.in_flight.insert(self.round);
-        self.entries.insert(video_id.clone(), Entry::Reading { round: self.round, retry_on_failure });
+        self.entries.insert(
+            video_id.clone(),
+            Entry::Reading {
+                round: self.round,
+                retry_on_failure,
+            },
+        );
         self.next_read = now + READ_GAP;
-        backend.request(Req::SongRating { video_id, round: self.round });
+        backend.request(Req::SongRating {
+            video_id,
+            round: self.round,
+        });
     }
 
     fn sync(&mut self, backend: &Backend, ctx: &Context, now: f64, wanted: &[String]) {
         if self.entries.len() > KEEP {
-            self.entries.retain(|id, entry| matches!(entry, Entry::Reading { .. }) || wanted.contains(id));
+            self.entries
+                .retain(|id, entry| matches!(entry, Entry::Reading { .. }) || wanted.contains(id));
         }
         if self.in_flight.len() >= MAX_READS {
             return;
@@ -369,7 +462,9 @@ impl Ratings {
                 ctx.request_repaint_after(Duration::from_secs_f64(self.next_read - now));
             }
         } else if next_retry.is_finite() {
-            ctx.request_repaint_after(Duration::from_secs_f64(next_retry.max(self.next_read) - now));
+            ctx.request_repaint_after(Duration::from_secs_f64(
+                next_retry.max(self.next_read) - now,
+            ));
         }
     }
 }
@@ -388,7 +483,10 @@ impl Rows {
     fn rating(&self, id: &str, liked: bool) -> Option<SongRating> {
         // Liked Music is already loaded from the account. Show its hearts while
         // the individual requests catch up, and prefer the newer answer when it arrives.
-        self.ratings.get(id).copied().or(liked.then_some(SongRating::Like))
+        self.ratings
+            .get(id)
+            .copied()
+            .or(liked.then_some(SongRating::Like))
     }
 }
 
@@ -409,7 +507,12 @@ pub(super) fn rated_track(track: &Track) -> Track {
     track
 }
 
-pub(super) fn row(ui: &Ui, track: &Track, liked: bool, hovered: bool) -> (Option<SongRating>, bool, bool) {
+pub(super) fn row(
+    ui: &Ui,
+    track: &Track,
+    liked: bool,
+    hovered: bool,
+) -> (Option<SongRating>, bool, bool) {
     let (rating, icons, dim, added) = ui.data_mut(|d| {
         let rows = d.get_temp_mut_or_default::<Rows>(rows_id());
         if !rows.enabled || track.id.is_empty() {
@@ -422,7 +525,12 @@ pub(super) fn row(ui: &Ui, track: &Track, liked: bool, hovered: bool) -> (Option
         } else {
             rows.visible.push(id.to_owned());
         }
-        (rating, rows.icons, rows.dim && rating == Some(SongRating::Dislike), !rows.wanted.contains(id))
+        (
+            rating,
+            rows.icons,
+            rows.dim && rating == Some(SongRating::Dislike),
+            !rows.wanted.contains(id),
+        )
     });
     if added {
         ui.ctx().request_repaint();
@@ -430,20 +538,54 @@ pub(super) fn row(ui: &Ui, track: &Track, liked: bool, hovered: bool) -> (Option
     (rating, icons, dim)
 }
 
-pub(super) fn player_button(app: &mut App, ui: &Ui, rect: Rect, track: &Track, size: f32, visible: bool) {
+pub(super) fn player_button(
+    app: &mut App,
+    ui: &Ui,
+    rect: Rect,
+    track: &Track,
+    size: f32,
+    visible: bool,
+) {
     let disliked = app.ratings.get(&track.id) == Some(SongRating::Dislike);
-    let name = if disliked { crate::tr!("ui-remove-dislike") } else { crate::tr!("ui-dislike-song") };
-    let resp = widgets::named(ui.interact(rect, ui.scope_id().with("dislike"), Sense::click()), name)
-        .on_hover_text(name)
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let name = if disliked {
+        crate::tr!("ui-remove-dislike")
+    } else {
+        crate::tr!("ui-dislike-song")
+    };
+    let resp = widgets::named(
+        ui.interact(rect, ui.scope_id().with("dislike"), Sense::click()),
+        name,
+    )
+    .on_hover_text(name)
+    .on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
-    let a = theme::anim_bool(ui.ctx(), resp.id.with("show"), visible || disliked || resp.has_focus(), 0.15);
-    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, theme::glass(0.1 * h));
-    let color = if disliked { theme::RED } else { theme::lerp_color(theme::text_dim(), theme::text(), h) };
-    super::vector::dislike(ui, rect.center(), size, disliked, theme::with_alpha(color, a));
+    let a = theme::anim_bool(
+        ui.ctx(),
+        resp.id.with("show"),
+        visible || disliked || resp.has_focus(),
+        0.15,
+    );
+    ui.painter()
+        .circle_filled(rect.center(), rect.width() / 2.0, theme::glass(0.1 * h));
+    let color = if disliked {
+        theme::RED
+    } else {
+        theme::lerp_color(theme::text_dim(), theme::text(), h)
+    };
+    super::vector::dislike(
+        ui,
+        rect.center(),
+        size,
+        disliked,
+        theme::with_alpha(color, a),
+    );
     widgets::focus_ring(ui, &resp, rect, rect.width() / 2.0);
     if resp.clicked() {
-        app.actions.push(if disliked { Action::RemoveDislike(track.id.clone()) } else { Action::Dislike(track.clone()) });
+        app.actions.push(if disliked {
+            Action::RemoveDislike(track.id.clone())
+        } else {
+            Action::Dislike(track.clone())
+        });
     }
 }
 
@@ -452,11 +594,20 @@ impl App {
     // tracks before the next frame has a chance to report them again.
     pub(super) fn sync_ratings(&mut self, ctx: &Context, now: f64) {
         let settings = &self.rating_settings;
-        let visible = ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Rows>(rows_id()).visible));
+        let visible = ctx.data_mut(|d| {
+            std::mem::take(&mut d.get_temp_mut_or_default::<Rows>(rows_id()).visible)
+        });
         let enabled = self.logged_in && (settings.list_icons || settings.dim_disliked);
         let mut wanted = Vec::new();
-        let playing = self.playing_id().filter(|id| self.logged_in && (settings.player_button || self.remote_enabled) && !id.is_empty());
-        let changed = playing.map(|id| (id, self.generation)) != self.ratings.playing.as_ref().map(|(id, g)| (id.as_str(), *g));
+        let playing = self.playing_id().filter(|id| {
+            self.logged_in && (settings.player_button || self.remote_enabled) && !id.is_empty()
+        });
+        let changed = playing.map(|id| (id, self.generation))
+            != self
+                .ratings
+                .playing
+                .as_ref()
+                .map(|(id, g)| (id.as_str(), *g));
         if changed {
             self.ratings.playing = playing.map(|id| (id.to_owned(), self.generation));
             if let Some((id, _)) = &self.ratings.playing
@@ -476,20 +627,34 @@ impl App {
         let fetch: Vec<String> = wanted
             .iter()
             .enumerate()
-            .filter(|(i, id)| (*i == 0 && self.ratings.playing.is_some()) || !self.liked.contains(*id))
+            .filter(|(i, id)| {
+                (*i == 0 && self.ratings.playing.is_some()) || !self.liked.contains(*id)
+            })
             .map(|(_, id)| id.clone())
             .collect();
         self.ratings.sync(&self.backend, ctx, now, &fetch);
-        let mut ratings: HashMap<_, _> = wanted.iter().filter_map(|id| Some((id.clone(), self.ratings.get(id)?))).collect();
-        ratings.extend(self.pending_unlikes().iter().map(|id| (id.clone(), SongRating::Indifferent)));
-        ctx.data_mut(|d| d.insert_temp(rows_id(), Rows {
-            enabled,
-            icons: settings.list_icons,
-            dim: settings.dim_disliked,
-            ratings,
-            wanted: wanted.into_iter().collect(),
-            visible: Vec::new(),
-        }));
+        let mut ratings: HashMap<_, _> = wanted
+            .iter()
+            .filter_map(|id| Some((id.clone(), self.ratings.get(id)?)))
+            .collect();
+        ratings.extend(
+            self.pending_unlikes()
+                .iter()
+                .map(|id| (id.clone(), SongRating::Indifferent)),
+        );
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                rows_id(),
+                Rows {
+                    enabled,
+                    icons: settings.list_icons,
+                    dim: settings.dim_disliked,
+                    ratings,
+                    wanted: wanted.into_iter().collect(),
+                    visible: Vec::new(),
+                },
+            )
+        });
     }
 }
 
@@ -503,19 +668,39 @@ mod tests {
         assert!(defaults.confirm_unlike);
         assert!(defaults.unlike_notices);
         assert_eq!(defaults.unlike_hold_ms, 600.0);
-        for (saved, expected) in [("0", 200.0), ("450", 450.0), ("3000", 3000.0), ("6000", 3000.0), ("NaN", 600.0)] {
+        for (saved, expected) in [
+            ("0", 200.0),
+            ("450", 450.0),
+            ("3000", 3000.0),
+            ("6000", 3000.0),
+            ("NaN", 600.0),
+        ] {
             let settings = Settings::load(|key| (key == UNLIKE_MS).then(|| saved.to_owned()));
             assert_eq!(settings.unlike_hold_ms, expected);
         }
-        assert_eq!(Settings::load(|key| (key == "ratings_unlike_hold_seconds").then(|| "2".to_owned())).unlike_hold_ms, 2000.0);
-        assert!(!Settings::load(|key| (key == "ratings_unlike_notices").then(|| "0".to_owned())).unlike_notices);
+        assert_eq!(
+            Settings::load(|key| (key == "ratings_unlike_hold_seconds").then(|| "2".to_owned()))
+                .unlike_hold_ms,
+            2000.0
+        );
+        assert!(
+            !Settings::load(|key| (key == "ratings_unlike_notices").then(|| "0".to_owned()))
+                .unlike_notices
+        );
     }
 
     #[test]
     fn an_unlike_hold_scales_to_the_setting_and_restores_in_one_second() {
         for seconds in [0.2, 1.5, 3.0] {
             let target = Id::unique("song");
-            let mut hold = UnlikeHold { target, last_pass: 0, input: HoldInput::Pointer, phase: HoldPhase::Pressed(0.0), progress: 0.0, hint_until: 0.0 };
+            let mut hold = UnlikeHold {
+                target,
+                last_pass: 0,
+                input: HoldInput::Pointer,
+                phase: HoldPhase::Pressed(0.0),
+                progress: 0.0,
+                hint_until: 0.0,
+            };
             assert!(!hold.update(seconds / 2.0, seconds, true, false, false));
             assert_eq!(hold.progress, 0.5);
             assert!(!hold.update(seconds / 2.0, seconds, false, true, true));
@@ -540,7 +725,11 @@ mod tests {
         let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(44.0, 34.0));
         let center = rect.center();
         let frame = |time, target: &str, liked, events| {
-            let input = RawInput { time: Some(time), events, ..Default::default() };
+            let input = RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
             let mut result = None;
             ctx.run_ui(input, |ui| {
                 let response = ui.interact(rect, Id::unique("rating-button"), Sense::click());
@@ -550,7 +739,12 @@ mod tests {
             .clear();
             result.unwrap()
         };
-        let press = |pressed| Event::PointerButton { pos: center, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let press = |pressed| Event::PointerButton {
+            pos: center,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
         frame(0.0, "first", false, vec![Event::PointerMoved(center)]);
         frame(0.1, "first", false, vec![press(true)]);
         assert!(frame(0.2, "first", false, vec![press(false)]).activate);
@@ -573,7 +767,8 @@ mod tests {
     fn skipping_after_a_dislike_is_opt_in() {
         assert!(!Settings::load(|_| None).skip_disliked);
         for value in ["0", "1"] {
-            let settings = Settings::load(|key| (key == "ratings_skip_disliked").then(|| value.to_owned()));
+            let settings =
+                Settings::load(|key| (key == "ratings_skip_disliked").then(|| value.to_owned()));
             assert_eq!(settings.skip_disliked, value == "1");
         }
     }
@@ -581,10 +776,22 @@ mod tests {
     #[test]
     fn a_rating_from_before_an_edit_cannot_replace_a_new_read() {
         let mut ratings = Ratings::default();
-        ratings.entries.insert("song".into(), Entry::Reading { round: 1, retry_on_failure: true });
+        ratings.entries.insert(
+            "song".into(),
+            Entry::Reading {
+                round: 1,
+                retry_on_failure: true,
+            },
+        );
         ratings.in_flight.insert(1);
         ratings.invalidate("song");
-        ratings.entries.insert("song".into(), Entry::Reading { round: 2, retry_on_failure: true });
+        ratings.entries.insert(
+            "song".into(),
+            Entry::Reading {
+                round: 2,
+                retry_on_failure: true,
+            },
+        );
         ratings.in_flight.insert(2);
         ratings.finish("song".into(), 1, Some(SongRating::Dislike), 0.0);
         assert!(ratings.get("song").is_none());
@@ -598,9 +805,19 @@ mod tests {
     fn a_confirmed_write_replaces_a_read_even_when_its_reply_arrives_later() {
         use SongRating::*;
 
-        for (written, read) in [(Dislike, Some(Indifferent)), (Dislike, None), (Indifferent, Some(Dislike))] {
+        for (written, read) in [
+            (Dislike, Some(Indifferent)),
+            (Dislike, None),
+            (Indifferent, Some(Dislike)),
+        ] {
             let mut ratings = Ratings::default();
-            ratings.entries.insert("video".into(), Entry::Reading { round: 1, retry_on_failure: true });
+            ratings.entries.insert(
+                "video".into(),
+                Entry::Reading {
+                    round: 1,
+                    retry_on_failure: true,
+                },
+            );
             ratings.in_flight.insert(1);
             ratings.confirm("audio", Dislike);
             ratings.confirm("video", written);
@@ -629,7 +846,8 @@ mod tests {
         let mut ratings = Ratings::default();
         let mut focused = false;
         let mut refresh = |ratings: &mut Ratings, now, is_focused| {
-            super::super::window_refocused(&mut focused, is_focused) && ratings.refresh_if_stale(now)
+            super::super::window_refocused(&mut focused, is_focused)
+                && ratings.refresh_if_stale(now)
         };
         assert!(!refresh(&mut ratings, 0.0, true));
         assert!(!refresh(&mut ratings, REFRESH_AFTER - 1.0, false));
@@ -647,28 +865,80 @@ mod tests {
     #[test]
     fn a_missing_rating_is_retried_once() {
         let mut ratings = Ratings::default();
-        ratings.entries.insert("song".into(), Entry::Reading { round: 1, retry_on_failure: true });
+        ratings.entries.insert(
+            "song".into(),
+            Entry::Reading {
+                round: 1,
+                retry_on_failure: true,
+            },
+        );
         ratings.finish("song".into(), 1, None, 10.0);
         assert!(matches!(ratings.entries["song"], Entry::RetryAt(at) if at == 10.0 + RETRY_DELAY));
-        ratings.entries.insert("song".into(), Entry::Reading { round: 2, retry_on_failure: false });
+        ratings.entries.insert(
+            "song".into(),
+            Entry::Reading {
+                round: 2,
+                retry_on_failure: false,
+            },
+        );
         ratings.finish("song".into(), 2, None, 13.0);
         assert!(matches!(ratings.entries["song"], Entry::Ready(None)));
     }
 
     #[test]
     fn hovering_an_unrated_row_reveals_a_heart_that_likes_without_playing() {
-        use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Shape, vec2};
         use SongRating::*;
+        use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Shape, vec2};
 
-        let track = Track { id: "audio".into(), title: "Song".into(), stands_for: Some("video".into()), ..Default::default() };
-        let opts = widgets::RowOpts { number: None, show_album: false, plays_col: false, current: false, playing: false, accent: Color32::RED, time: 0.0, liked: false, added: None, pick: false, selected: None, remove: None, queue_remove: None, album_artists: false, replays: false };
+        let track = Track {
+            id: "audio".into(),
+            title: "Song".into(),
+            stands_for: Some("video".into()),
+            ..Default::default()
+        };
+        let opts = widgets::RowOpts {
+            number: None,
+            show_album: false,
+            plays_col: false,
+            current: false,
+            playing: false,
+            accent: Color32::RED,
+            time: 0.0,
+            liked: false,
+            added: None,
+            pick: false,
+            selected: None,
+            remove: None,
+            queue_remove: None,
+            album_artists: false,
+            replays: false,
+        };
         let look = &crate::preset::active().app.row_look;
         // The neutral rating is only known after the account's reply.
-        for (rating, icons) in [(None, true), (Some(Indifferent), true), (Some(Like), true), (Some(Dislike), true), (Some(Indifferent), false)] {
+        for (rating, icons) in [
+            (None, true),
+            (Some(Indifferent), true),
+            (Some(Like), true),
+            (Some(Dislike), true),
+            (Some(Indifferent), false),
+        ] {
             let ctx = Context::default();
             crate::theme::install_fonts(&ctx, "", &[]);
-            let ratings = rating.into_iter().map(|rating| ("video".to_owned(), rating)).collect();
-            ctx.data_mut(|d| d.insert_temp(rows_id(), Rows { enabled: true, icons, ratings, ..Default::default() }));
+            let ratings = rating
+                .into_iter()
+                .map(|rating| ("video".to_owned(), rating))
+                .collect();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    rows_id(),
+                    Rows {
+                        enabled: true,
+                        icons,
+                        ratings,
+                        ..Default::default()
+                    },
+                )
+            });
 
             let mut time = 0.0;
             let mut frame = |events| {
@@ -677,10 +947,19 @@ mod tests {
                 let mut row_middle = Pos2::ZERO;
                 let mut played = false;
                 let mut acts = Vec::new();
-                let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))), time: Some(time), events, ..Default::default() };
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 400.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
                 let mut output = ctx.run_ui(input, |ui| {
                     row_middle = ui.cursor().min + vec2(100.0, look.height / 2.0);
-                    slot = ui.cursor().min + vec2(ui.available_width() - 41.0 - look.pad - 52.0 - 14.0, look.height / 2.0);
+                    slot = ui.cursor().min
+                        + vec2(
+                            ui.available_width() - 41.0 - look.pad - 52.0 - 14.0,
+                            look.height / 2.0,
+                        );
                     played = widgets::track_row(ui, &track, &opts, &mut acts).clicked();
                 });
                 output.textures_delta.clear();
@@ -696,15 +975,30 @@ mod tests {
             let (slot, row_middle, heart, _, _) = frame(vec![]);
             assert_eq!(heart, icons && rating == Some(Like), "idle {rating:?}");
             let (_, _, heart, _, _) = frame(vec![Event::PointerMoved(row_middle)]);
-            assert_eq!(heart, icons && matches!(rating, Some(Like | Indifferent)), "hovered {rating:?}");
+            assert_eq!(
+                heart,
+                icons && matches!(rating, Some(Like | Indifferent)),
+                "hovered {rating:?}"
+            );
             frame(vec![Event::PointerMoved(slot)]);
-            let click = |pressed| Event::PointerButton { pos: slot, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let click = |pressed| Event::PointerButton {
+                pos: slot,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
             frame(vec![click(true)]);
             let (_, _, _, played, acts) = frame(vec![click(false)]);
             match (rating, icons) {
-                (Some(Indifferent), true) => assert!(matches!(&acts[..], [Action::Like(t, true)] if t.id == "video" && t.stands_for.is_none())),
-                (Some(Like), true) => assert!(matches!(&acts[..], [Action::RemoveLike(t)] if t.id == "video" && t.stands_for.is_none())),
-                (Some(Dislike), true) => assert!(matches!(&acts[..], [Action::RemoveDislike(id)] if id == "video")),
+                (Some(Indifferent), true) => assert!(
+                    matches!(&acts[..], [Action::Like(t, true)] if t.id == "video" && t.stands_for.is_none())
+                ),
+                (Some(Like), true) => assert!(
+                    matches!(&acts[..], [Action::RemoveLike(t)] if t.id == "video" && t.stands_for.is_none())
+                ),
+                (Some(Dislike), true) => {
+                    assert!(matches!(&acts[..], [Action::RemoveDislike(id)] if id == "video"))
+                }
                 _ => assert!(acts.is_empty()),
             }
             assert_eq!(played, rating.is_none() || !icons);

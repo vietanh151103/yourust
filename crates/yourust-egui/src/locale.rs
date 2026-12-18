@@ -30,7 +30,11 @@ impl Locale {
 /// How a language is listed: its localized name, then its own when that differs.
 pub fn language_label(l: &(&str, &str, &str)) -> String {
     let name = crate::i18n::content_language_name(l.0);
-    if l.2.is_empty() || name == l.2 { name } else { format!("{name} ({})", l.2) }
+    if l.2.is_empty() || name == l.2 {
+        name
+    } else {
+        format!("{name} ({})", l.2)
+    }
 }
 
 pub fn language(hl: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
@@ -61,7 +65,11 @@ pub const LANGUAGES: &[(&str, &str, &str)] = &[
     ("en-GB", "English (UK)", ""),
     ("en-IN", "English (India)", ""),
     ("es", "Spanish (Spain)", "Español (España)"),
-    ("es-419", "Spanish (Latin America)", "Español (Latinoamérica)"),
+    (
+        "es-419",
+        "Spanish (Latin America)",
+        "Español (Latinoamérica)",
+    ),
     ("es-US", "Spanish (US)", "Español (US)"),
     ("et", "Estonian", "Eesti"),
     ("eu", "Basque", "Euskara"),
@@ -247,7 +255,10 @@ mod tests {
 
     #[test]
     fn saved_codes_are_read_and_unknown_ones_fall_back_to_english() {
-        assert_eq!(Locale::from_codes(Some("ja"), Some("JP")), Locale { hl: "ja", gl: "JP" });
+        assert_eq!(
+            Locale::from_codes(Some("ja"), Some("JP")),
+            Locale { hl: "ja", gl: "JP" }
+        );
         assert_eq!(Locale::from_codes(Some("klingon"), None), ENGLISH);
         assert_eq!(Locale::from_codes(None, Some("XX")), ENGLISH);
     }

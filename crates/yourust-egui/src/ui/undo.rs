@@ -13,11 +13,22 @@ use super::{App, LibTab, Page, queue};
 pub enum Undo {
     Queue(queue::Saved),
     /// The exact uploads being unrated, their prior liked state and rows, and the request.
-    Unlike { targets: Vec<String>, liked: Vec<String>, was: Unliked, send: Box<Req> },
+    Unlike {
+        targets: Vec<String>,
+        liked: Vec<String>,
+        was: Unliked,
+        send: Box<Req>,
+    },
     /// Rows taken out of a playlist.
-    Removal { id: String, rows: Vec<Taken> },
+    Removal {
+        id: String,
+        rows: Vec<Taken>,
+    },
     /// A playlist deleted, and its card with its place in the library.
-    Delete { id: String, card: Option<(usize, Card)> },
+    Delete {
+        id: String,
+        card: Option<(usize, Card)>,
+    },
 }
 
 impl Undo {
@@ -26,7 +37,10 @@ impl Undo {
         match self {
             Undo::Queue(_) => None,
             Undo::Unlike { send, .. } => Some(*send),
-            Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
+            Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist {
+                items: items(&rows),
+                playlist_id: id,
+            }),
             Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
         }
     }
@@ -34,7 +48,9 @@ impl Undo {
 
 /// Rows taken out, as YouTube Music is told of them.
 pub(super) fn items(rows: &[Taken]) -> Vec<(String, String)> {
-    rows.iter().map(|t| (t.track.id.clone(), t.set_id.clone().unwrap_or_default())).collect()
+    rows.iter()
+        .map(|t| (t.track.id.clone(), t.set_id.clone().unwrap_or_default()))
+        .collect()
 }
 
 impl App {
@@ -56,7 +72,9 @@ impl App {
     /// The toast's Undo is gone (or about to be): what it could take back stands, and
     /// YouTube Music is told.
     pub(super) fn settle(&mut self) {
-        let Some(req) = self.take_undo_request() else { return };
+        let Some(req) = self.take_undo_request() else {
+            return;
+        };
         // Hidden through loads until YouTube Music lists them gone: it's only told now.
         if let Req::RemoveFromPlaylist { playlist_id, items } = &req {
             self.lists.edits.remove(playlist_id, items);
@@ -92,19 +110,32 @@ impl App {
             self.backend.request(send);
             return;
         }
-        let liked = tracks.iter().filter(|t| self.liked.contains(&t.id)).map(|t| t.id.clone()).collect();
+        let liked = tracks
+            .iter()
+            .filter(|t| self.liked.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
         let was = self.lists.unliking(&tracks);
         self.set_liked(&tracks, false);
         let msg = match send {
             Req::LikeMany { .. } => tr!("likes-removed", count = tracks.len()),
             _ => crate::tr!("status-removed-liked").to_owned(),
         };
-        self.toast_undo(msg, Undo::Unlike { targets, liked, was, send: Box::new(send) });
+        self.toast_undo(
+            msg,
+            Undo::Unlike {
+                targets,
+                liked,
+                was,
+                send: Box::new(send),
+            },
+        );
     }
 
     fn confirm_unliked(&mut self, targets: &[String]) {
         for id in targets {
-            self.ratings.confirm(id, crate::ytm::SongRating::Indifferent);
+            self.ratings
+                .confirm(id, crate::ytm::SongRating::Indifferent);
         }
     }
 
@@ -127,7 +158,9 @@ impl App {
         if !self.pending_unlikes().iter().any(|id| rated(id)) {
             return;
         }
-        let Some(Undo::Unlike { targets, .. }) = self.undo.take() else { return };
+        let Some(Undo::Unlike { targets, .. }) = self.undo.take() else {
+            return;
+        };
         // Its toast's Undo has nothing left to take back.
         self.toast = None;
         let (keep, rest): (Vec<_>, Vec<_>) = targets.into_iter().partition(|id| rated(id));
@@ -135,19 +168,31 @@ impl App {
             return;
         }
         self.confirm_unliked(&rest);
-        let versions = UnlikeVersions { keep: keep.into_iter().collect(), ..Default::default() };
-        self.backend.request(Req::LikeMany { video_ids: rest, like: false, versions });
+        let versions = UnlikeVersions {
+            keep: keep.into_iter().collect(),
+            ..Default::default()
+        };
+        self.backend.request(Req::LikeMany {
+            video_ids: rest,
+            like: false,
+            versions,
+        });
     }
 
     /// Gone from here at once, and from YouTube Music once the Undo is: it can't bring
     /// a deleted playlist back.
     pub(super) fn delete_soon(&mut self, id: String) {
         let card = self.playlist_cards().and_then(|cards| {
-            let i = cards.iter().position(|c| matches!(&c.target, Target::Playlist(p) if *p == id))?;
+            let i = cards
+                .iter()
+                .position(|c| matches!(&c.target, Target::Playlist(p) if *p == id))?;
             Some((i, cards.remove(i)))
         });
         self.leave_playlist(&id);
-        self.toast_undo(crate::tr!("status-playlist-deleted"), Undo::Delete { id, card });
+        self.toast_undo(
+            crate::tr!("status-playlist-deleted"),
+            Undo::Delete { id, card },
+        );
     }
 
     /// Off a deleted playlist's page, and Back and Forward skip it.
@@ -166,7 +211,9 @@ impl App {
     /// ones still waiting for their Undo.
     pub(super) fn removal_failed(&mut self, id: &str) {
         self.lists.edits.removal_failed(id);
-        if let Some(Undo::Removal { id: p, rows }) = &self.undo && p == id {
+        if let Some(Undo::Removal { id: p, rows }) = &self.undo
+            && p == id
+        {
             self.lists.edits.remove(id, &items(rows));
         }
     }
@@ -202,11 +249,16 @@ impl App {
             Undo::Queue(_) if self.jam.guest() => self.toast(crate::tr!("jam-host-only-queue")),
             Undo::Queue(saved) => {
                 let source = &self.queue_source;
-                let Some(go_on) = self.queue.restore(saved, |id| matches!(source, Some(Target::Playlist(p)) if p == id)) else {
+                let Some(go_on) = self.queue.restore(
+                    saved,
+                    |id| matches!(source, Some(Target::Playlist(p)) if p == id),
+                ) else {
                     return self.toast(crate::tr!("status-queue-changed"));
                 };
                 // Its load ended or gave way to another meanwhile: nothing more comes.
-                let live = self.queue.fill.as_ref().is_some_and(|f| self.receiving(&f.id) && self.opened(&f.id).is_some_and(|o| o.load == f.load));
+                let live = self.queue.fill.as_ref().is_some_and(|f| {
+                    self.receiving(&f.id) && self.opened(&f.id).is_some_and(|o| o.load == f.load)
+                });
                 if !live {
                     self.queue.fill = None;
                 }
@@ -228,7 +280,9 @@ impl App {
                 self.toast = None;
                 // Unticked in the Add to playlist dialog, still open: ticked again.
                 if let Some(super::Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
-                    && tracks.first().is_some_and(|x| rows.iter().any(|t| t.track.id == x.id))
+                    && tracks
+                        .first()
+                        .is_some_and(|x| rows.iter().any(|t| t.track.id == x.id))
                 {
                     ticks.put_back(&id);
                 }
@@ -248,7 +302,10 @@ impl App {
 
     /// The playlists the sidebar and Library show: the library's, or last launch's.
     fn playlist_cards(&mut self) -> Option<&mut Vec<Card>> {
-        self.library.as_mut().map(|l| &mut l.playlists).or(self.sidebar_cache.as_mut())
+        self.library
+            .as_mut()
+            .map(|l| &mut l.playlists)
+            .or(self.sidebar_cache.as_mut())
     }
 
     /// Rows came back into `list`: its count, and picks (by row number) on its page.
@@ -259,4 +316,3 @@ impl App {
         }
     }
 }
-

@@ -501,9 +501,7 @@ impl Discord {
                         continue;
                     }
                     if client.is_none() {
-                        if last_connect_fail
-                            .is_some_and(|t| t.elapsed() < DISCORD_RECONNECT_GAP)
-                        {
+                        if last_connect_fail.is_some_and(|t| t.elapsed() < DISCORD_RECONNECT_GAP) {
                             continue;
                         }
                         match DiscordRpcClient::connect(&client_id) {

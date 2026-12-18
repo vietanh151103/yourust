@@ -27,6 +27,7 @@ mod lastfm;
 mod link;
 mod listenbrainz;
 mod locale;
+mod log_file;
 mod login;
 mod lyrics;
 #[cfg(target_os = "macos")]
@@ -128,10 +129,8 @@ fn parse_exit_after() -> Option<Duration> {
 }
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,yourust_egui=info"),
-    )
-    .init();
+    log_file::init(&data_dir());
+    log::info!("YouRust {} starting", env!("CARGO_PKG_VERSION"));
 
     let exit_after = parse_exit_after();
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
@@ -237,6 +236,7 @@ fn main() -> eframe::Result {
 
             egui_extras::install_image_loaders(&ctx);
             ctx.add_bytes_loader(Arc::new(images::HttpImages::new(backend.clone())));
+            ctx.add_image_loader(Arc::new(images::AsyncImageDecoder::new(backend.clone())));
 
             let gl_vendor = cc.gl.as_ref().map(|gl| {
                 use eframe::glow::HasContext;

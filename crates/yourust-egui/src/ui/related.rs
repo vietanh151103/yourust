@@ -35,7 +35,11 @@ pub(super) struct State {
 impl State {
     pub(super) fn sync_account(&mut self, epoch: u64) {
         if self.epoch != epoch {
-            *self = Self { generation: self.generation, epoch, ..Default::default() };
+            *self = Self {
+                generation: self.generation,
+                epoch,
+                ..Default::default()
+            };
         }
     }
 
@@ -44,10 +48,20 @@ impl State {
         self.generation += 1;
         self.load = Load::Loading;
         self.shelves.clear();
-        Req::Related { video_id, generation: self.generation, epoch: self.epoch }
+        Req::Related {
+            video_id,
+            generation: self.generation,
+            epoch: self.epoch,
+        }
     }
 
-    pub(super) fn on_page(&mut self, generation: u64, epoch: u64, current_epoch: u64, shelves: Option<Vec<Shelf>>) {
+    pub(super) fn on_page(
+        &mut self,
+        generation: u64,
+        epoch: u64,
+        current_epoch: u64,
+        shelves: Option<Vec<Shelf>>,
+    ) {
         self.sync_account(current_epoch);
         if generation != self.generation || epoch != self.epoch {
             return;
@@ -66,7 +80,9 @@ impl State {
 /// Renders the Related panel for the currently playing song.
 pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
     app.related.sync_account(app.backend.api().epoch());
-    let Some(video) = app.playing_id().map(str::to_owned) else { return };
+    let Some(video) = app.playing_id().map(str::to_owned) else {
+        return;
+    };
     if app.related.video.as_ref() != Some(&video) {
         app.backend.request(app.related.request(video.clone()));
     }
@@ -79,7 +95,9 @@ pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
             ui.label(RichText::new(crate::tr!("player-no-related")).color(theme::text_dim()));
         }
         Load::Failed => {
-            ui.label(RichText::new(crate::tr!("player-related-load-failed")).color(theme::text_dim()));
+            ui.label(
+                RichText::new(crate::tr!("player-related-load-failed")).color(theme::text_dim()),
+            );
             ui.add_space(6.0);
             if widgets::default_chip(ui, crate::tr!("ui-try-again"), false).clicked() {
                 app.backend.request(app.related.request(video));
@@ -154,9 +172,28 @@ mod tests {
     #[test]
     fn on_page_ignores_an_earlier_request_for_the_same_song() {
         let mut st = State::default();
-        let Req::Related { generation: first, epoch, .. } = st.request("a".into()) else { unreachable!() };
-        let Req::Related { generation: skipped, .. } = st.request("b".into()) else { unreachable!() };
-        let Req::Related { generation: current, .. } = st.request("a".into()) else { unreachable!() };
+        let Req::Related {
+            generation: first,
+            epoch,
+            ..
+        } = st.request("a".into())
+        else {
+            unreachable!()
+        };
+        let Req::Related {
+            generation: skipped,
+            ..
+        } = st.request("b".into())
+        else {
+            unreachable!()
+        };
+        let Req::Related {
+            generation: current,
+            ..
+        } = st.request("a".into())
+        else {
+            unreachable!()
+        };
 
         st.on_page(skipped, epoch, epoch, None);
         assert_eq!(st.load, Load::Loading);
@@ -170,7 +207,12 @@ mod tests {
     fn account_switch_drops_a_pending_reply_and_clears_results_for_the_same_song() {
         let mut st = State::default();
         st.sync_account(1);
-        let Req::Related { generation, epoch, .. } = st.request("a".into()) else { unreachable!() };
+        let Req::Related {
+            generation, epoch, ..
+        } = st.request("a".into())
+        else {
+            unreachable!()
+        };
 
         // The old reply can already be queued when the epoch changes, before a new request.
         st.on_page(generation, epoch, 2, Some(vec![shelf("Old channel")]));
@@ -178,7 +220,12 @@ mod tests {
         assert!(st.shelves.is_empty());
         assert!(st.video.is_none());
 
-        let Req::Related { generation, epoch, .. } = st.request("a".into()) else { unreachable!() };
+        let Req::Related {
+            generation, epoch, ..
+        } = st.request("a".into())
+        else {
+            unreachable!()
+        };
         assert_eq!(epoch, 2);
         st.on_page(generation, epoch, 2, Some(vec![shelf("New channel")]));
         assert_eq!(st.shelves[0].title, "New channel");
@@ -192,11 +239,23 @@ mod tests {
     #[test]
     fn failed_load_can_be_retried() {
         let mut st = State::default();
-        let Req::Related { generation: failed, epoch, .. } = st.request("a".into()) else { unreachable!() };
+        let Req::Related {
+            generation: failed,
+            epoch,
+            ..
+        } = st.request("a".into())
+        else {
+            unreachable!()
+        };
         st.on_page(failed, epoch, epoch, None);
         assert_eq!(st.load, Load::Failed);
 
-        let Req::Related { generation: retry, .. } = st.request("a".into()) else { unreachable!() };
+        let Req::Related {
+            generation: retry, ..
+        } = st.request("a".into())
+        else {
+            unreachable!()
+        };
         assert_ne!(retry, failed);
         assert_eq!(st.load, Load::Loading);
         st.on_page(retry, epoch, epoch, Some(Vec::new()));

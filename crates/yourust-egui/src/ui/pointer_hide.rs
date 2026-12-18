@@ -22,7 +22,13 @@ pub(super) fn keep(ctx: &egui::Context) {
 }
 
 fn is_pointer_event(e: &egui::Event) -> bool {
-    matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::Touch { .. })
+    matches!(
+        e,
+        egui::Event::PointerMoved(_)
+            | egui::Event::PointerButton { .. }
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Touch { .. }
+    )
 }
 
 /// The frame's input as the window sent it, before the wheel over a cover or seek bar is
@@ -35,8 +41,13 @@ pub(super) fn note_input(ctx: &egui::Context, events: &[egui::Event]) {
 
 /// Whether the mouse moved, clicked or scrolled this frame, or has a button held.
 pub(super) fn stirred(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(noted_id())).unwrap_or(false)
-        || ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down() || i.events.iter().any(is_pointer_event))
+    ctx.data(|d| d.get_temp::<bool>(noted_id()))
+        .unwrap_or(false)
+        || ctx.input(|i| {
+            i.pointer.delta() != egui::Vec2::ZERO
+                || i.pointer.any_down()
+                || i.events.iter().any(is_pointer_event)
+        })
 }
 
 /// What the pointer does this frame.
@@ -60,20 +71,33 @@ fn decide(since: &mut Option<f64>, allowed: bool, stirred: bool, now: f64) -> Po
         *since = Some(now);
     }
     let still = now - *since.get_or_insert(now);
-    if still >= STILL_SECS { Pointer::Hidden } else { Pointer::Wait(STILL_SECS - still) }
+    if still >= STILL_SECS {
+        Pointer::Hidden
+    } else {
+        Pointer::Wait(STILL_SECS - still)
+    }
 }
 
 /// After everything's drawn, so it wins over a hover's hand.
 pub(super) fn after_frame(ctx: &egui::Context, fullscreen: bool, autoscroll: bool, now: f64) {
     let stirred = stirred(ctx);
-    let kept = ctx.data_mut(|d| {
-        d.remove::<bool>(noted_id());
-        d.remove_temp::<bool>(kept_id())
-    })
-    .unwrap_or(false);
-    let (inside, focused) = ctx.input(|i| (i.pointer.hover_pos().is_some(), i.viewport().focused != Some(false)));
+    let kept = ctx
+        .data_mut(|d| {
+            d.remove::<bool>(noted_id());
+            d.remove_temp::<bool>(kept_id())
+        })
+        .unwrap_or(false);
+    let (inside, focused) = ctx.input(|i| {
+        (
+            i.pointer.hover_pos().is_some(),
+            i.viewport().focused != Some(false),
+        )
+    });
     // Not while something's waiting on it: a menu, a dialog, typing.
-    let busy = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some() || ctx.text_edit_focused() || autoscroll;
+    let busy = egui::Popup::is_any_open(ctx)
+        || ctx.memory(|m| m.top_modal_layer()).is_some()
+        || ctx.text_edit_focused()
+        || autoscroll;
     let allowed = fullscreen && inside && focused && !busy;
     let mut since = ctx.data(|d| d.get_temp::<f64>(since_id()));
     let verdict = decide(&mut since, allowed, stirred || kept, now);
@@ -86,7 +110,9 @@ pub(super) fn after_frame(ctx: &egui::Context, fullscreen: bool, autoscroll: boo
     match verdict {
         Pointer::Shown => {}
         // An idle window draws nothing more by itself: come back when it's time.
-        Pointer::Wait(secs) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs + 0.02)),
+        Pointer::Wait(secs) => {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs + 0.02))
+        }
         Pointer::Hidden => ctx.set_cursor_icon(egui::CursorIcon::None),
     }
 }
@@ -98,9 +124,18 @@ mod tests {
     #[test]
     fn hides_after_staying_still() {
         let mut since = None;
-        assert_eq!(decide(&mut since, true, false, 10.0), Pointer::Wait(STILL_SECS));
-        assert_eq!(decide(&mut since, true, false, 11.0), Pointer::Wait(STILL_SECS - 1.0));
-        assert_eq!(decide(&mut since, true, false, 10.0 + STILL_SECS), Pointer::Hidden);
+        assert_eq!(
+            decide(&mut since, true, false, 10.0),
+            Pointer::Wait(STILL_SECS)
+        );
+        assert_eq!(
+            decide(&mut since, true, false, 11.0),
+            Pointer::Wait(STILL_SECS - 1.0)
+        );
+        assert_eq!(
+            decide(&mut since, true, false, 10.0 + STILL_SECS),
+            Pointer::Hidden
+        );
         assert_eq!(decide(&mut since, true, false, 20.0), Pointer::Hidden);
     }
 
@@ -108,8 +143,14 @@ mod tests {
     fn a_move_brings_it_back_and_starts_over() {
         let mut since = Some(0.0);
         assert_eq!(decide(&mut since, true, false, 5.0), Pointer::Hidden);
-        assert_eq!(decide(&mut since, true, true, 6.0), Pointer::Wait(STILL_SECS));
-        assert_eq!(decide(&mut since, true, false, 7.0), Pointer::Wait(STILL_SECS - 1.0));
+        assert_eq!(
+            decide(&mut since, true, true, 6.0),
+            Pointer::Wait(STILL_SECS)
+        );
+        assert_eq!(
+            decide(&mut since, true, false, 7.0),
+            Pointer::Wait(STILL_SECS - 1.0)
+        );
     }
 
     #[test]
@@ -119,8 +160,14 @@ mod tests {
         assert_eq!(decide(&mut since, false, false, 5.0), Pointer::Shown);
         assert_eq!(since, None);
         // …and back: not gone at once, but a full wait from now.
-        assert_eq!(decide(&mut since, true, false, 9.0), Pointer::Wait(STILL_SECS));
-        assert_eq!(decide(&mut since, true, false, 9.0 + STILL_SECS), Pointer::Hidden);
+        assert_eq!(
+            decide(&mut since, true, false, 9.0),
+            Pointer::Wait(STILL_SECS)
+        );
+        assert_eq!(
+            decide(&mut since, true, false, 9.0 + STILL_SECS),
+            Pointer::Hidden
+        );
     }
 
     #[test]
@@ -128,7 +175,10 @@ mod tests {
         // A button held (dragging the seek bar) or resting on controls: shown however long.
         let mut since = None;
         for t in 0..10 {
-            assert_eq!(decide(&mut since, true, true, f64::from(t)), Pointer::Wait(STILL_SECS));
+            assert_eq!(
+                decide(&mut since, true, true, f64::from(t)),
+                Pointer::Wait(STILL_SECS)
+            );
         }
     }
 }

@@ -204,7 +204,7 @@ impl App {
         self.playing_as = None;
         self.resume_as_song = false;
         if self.playing() || self.buffering {
-            self.play_current_at(at, false);
+            self.start_current(at, false, Start::Swap);
         } else {
             self.resume_at = Some(at);
         }
@@ -758,6 +758,28 @@ impl App {
         (!(self.hide_explicit && found.video.explicit)).then_some(found)
     }
 
+    /// Pre-resolves and caches the current music video's audio counterpart once per video so
+    /// switching Video -> Song avoids waiting for an InnerTube lookup or stream resolve.
+    pub(super) fn video_song_version(&mut self) -> Option<Option<&Track>> {
+        let t = self
+            .current()
+            .filter(|t| t.music_video && !self.jam.active())?;
+        if !self.song_versions.contains_key(&t.id) {
+            let t = t.clone();
+            if self.song_versions.len() >= 1000 {
+                self.song_versions.clear();
+            }
+            self.song_versions
+                .insert(t.id.clone(), super::SongLookup::Pending);
+            self.backend.request(Req::SongVersion(t));
+            return None;
+        }
+        match self.current().and_then(|t| self.song_versions.get(&t.id))? {
+            super::SongLookup::Pending => None,
+            super::SongLookup::Found(opt) => Some(opt.as_ref()),
+        }
+    }
+
     /// Where the current track is: where it's to start from when it's waiting to (a
     /// switch made while paused), or the player's position.
     fn current_at(&self) -> Duration {
@@ -788,6 +810,25 @@ impl App {
             self.jam.active(),
         ) {
             return;
+        }
+        let Some(listed) = self.current_id().map(str::to_owned) else {
+            return;
+        };
+        match self.song_versions.get(&listed).cloned() {
+            Some(super::SongLookup::Found(None)) => {
+                // Confirmed no separate Song upload: hide video immediately without reloading audio.
+                self.playing_as = None;
+                self.resume_as_song = false;
+                return;
+            }
+            Some(super::SongLookup::Found(Some(song_track))) => {
+                self.playing_as = Some(PlayingAs {
+                    generation: self.generation,
+                    listed,
+                    song: song_track,
+                });
+            }
+            None | Some(super::SongLookup::Pending) => {}
         }
         let at = self.audio.status.position();
         if self.playing() || self.buffering {
@@ -898,16 +939,6 @@ impl App {
             shown.duration.map_or(0, |d| d as u64 * 1000),
             Ordering::Relaxed,
         );
-        // A song running into the next crossfades (so does Next, when that's switched
-        // on); going back or picking a song cuts over.
-        self.audio.send(if self.handoff && from.is_zero() {
-            AudioCmd::Handoff
-        } else {
-            AudioCmd::Stop
-        });
-        self.audio.send(AudioCmd::Warm);
-        self.buffering = true;
-        self.seek_drag = None;
         // A carried song version goes with its music video, which plays if the song won't.
         // A kept row uses the current preference even when its play starts partway in.
         let song_of = if carried.is_none() && (at.is_zero() || swap || kept) {
@@ -915,6 +946,19 @@ impl App {
         } else {
             None
         };
+        // A song running into the next crossfades (so does Next, when that's switched
+        // on); going back or picking a song cuts over. Hot Song <-> Video swaps where the
+        // target track ID is already known replace the stream in-place via `PlayTrack`.
+        if !(swap && song_of.is_none()) {
+            self.audio.send(if self.handoff && from.is_zero() {
+                AudioCmd::Handoff
+            } else {
+                AudioCmd::Stop
+            });
+        }
+        self.audio.send(AudioCmd::Warm);
+        self.buffering = true;
+        self.seek_drag = None;
         self.playing_as = carried.clone().map(|song| PlayingAs {
             generation: self.generation,
             listed: track.id.clone(),

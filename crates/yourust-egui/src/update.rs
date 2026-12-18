@@ -78,11 +78,7 @@ struct SelectedUpdate {
 }
 
 impl Updater {
-    pub fn new(
-        data_dir: &Path,
-        nightly: bool,
-        wake: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
+    pub fn new(data_dir: &Path, nightly: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let notes = load_cached_notes(data_dir);
         Self {
             inner: Arc::new(Inner {
@@ -166,8 +162,7 @@ impl Updater {
             return;
         };
         let is_per_user = is_per_user_install_dir(app_dir);
-        let cmd_line =
-            build_install_cmd_line(&installer, app_dir, &exe, is_per_user, relaunch);
+        let cmd_line = build_install_cmd_line(&installer, app_dir, &exe, is_per_user, relaunch);
         if let Err(err) = spawn_detached_cmd(&cmd_line) {
             log::warn!("failed to launch update installer: {err}");
         }
@@ -221,7 +216,10 @@ fn run_check(inner: &Inner) {
     let releases: Vec<ReleaseDto> = match serde_json::from_str(&feed_json) {
         Ok(list) => list,
         Err(err) => {
-            set_state(inner, State::Failed(format!("Invalid release metadata: {err}")));
+            set_state(
+                inner,
+                State::Failed(format!("Invalid release metadata: {err}")),
+            );
             return;
         }
     };
@@ -256,7 +254,10 @@ fn run_check(inner: &Inner) {
         return;
     }
 
-    let file_name = format!("YouRust-Setup-x64-{}.exe", sanitize_version(&picked.version));
+    let file_name = format!(
+        "YouRust-Setup-x64-{}.exe",
+        sanitize_version(&picked.version)
+    );
     let dest = updates_dir.join(file_name);
 
     if dest.exists() {
@@ -292,21 +293,26 @@ fn run_check(inner: &Inner) {
     );
 
     let mut last_pct: u8 = 0;
-    let download_res = download_asset(&transport, &picked.installer_url, &part, &mut |done, total| {
-        if let Some(total) = total.filter(|&t| t > 0) {
-            let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
-            if pct != last_pct {
-                last_pct = pct;
-                set_state(
-                    inner,
-                    State::Downloading {
-                        version: picked.version.clone(),
-                        percent: pct,
-                    },
-                );
+    let download_res = download_asset(
+        &transport,
+        &picked.installer_url,
+        &part,
+        &mut |done, total| {
+            if let Some(total) = total.filter(|&t| t > 0) {
+                let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
+                if pct != last_pct {
+                    last_pct = pct;
+                    set_state(
+                        inner,
+                        State::Downloading {
+                            version: picked.version.clone(),
+                            percent: pct,
+                        },
+                    );
+                }
             }
-        }
-    });
+        },
+    );
 
     if let Err(err) = download_res {
         let _ = std::fs::remove_file(&part);
@@ -327,10 +333,7 @@ fn run_check(inner: &Inner) {
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&part);
-                set_state(
-                    inner,
-                    State::Failed(format!("Checksum read error: {err}")),
-                );
+                set_state(inner, State::Failed(format!("Checksum read error: {err}")));
                 return;
             }
         }
@@ -501,10 +504,7 @@ fn record_release_metadata(inner: &Inner, releases: &[ReleaseDto]) {
     drop(notes_guard);
 
     if saw_asset {
-        *inner
-            .downloads
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(total_downloads);
+        *inner.downloads.lock().unwrap_or_else(|p| p.into_inner()) = Some(total_downloads);
     }
 }
 
@@ -577,10 +577,7 @@ fn sanitize_version(ver: &str) -> String {
 }
 
 fn normalize_version(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches(['v', 'V'])
-        .trim()
-        .to_owned()
+    raw.trim().trim_start_matches(['v', 'V']).trim().to_owned()
 }
 
 fn parse_semver(raw: &str) -> Option<((u64, u64, u64), Option<String>)> {
@@ -729,7 +726,10 @@ fn spawn_detached_cmd(_raw_args: &str) -> std::io::Result<()> {
 }
 
 pub fn start_after_exit(exe: &Path) -> bool {
-    let raw = format!("/C ping 127.0.0.1 -n 2 >nul & start \"\" \"{}\"", exe.display());
+    let raw = format!(
+        "/C ping 127.0.0.1 -n 2 >nul & start \"\" \"{}\"",
+        exe.display()
+    );
     spawn_detached_cmd(&raw).is_ok()
 }
 
@@ -799,21 +799,83 @@ struct Sha256 {
 
 impl Sha256 {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
-        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
-        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
-        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
-        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
     ];
 
     fn new() -> Self {
         Self {
             h: [
-                0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-                0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
             ],
             buf: [0u8; 64],
             buf_len: 0,
@@ -1029,7 +1091,8 @@ mod tests {
 
     #[test]
     fn build_install_command_uses_currentuser_for_localappdata_and_relaunch_flag() {
-        let installer = Path::new(r"C:\Users\Test\AppData\Local\yourust\updates\YouRust-Setup-x64-0.2.0.exe");
+        let installer =
+            Path::new(r"C:\Users\Test\AppData\Local\yourust\updates\YouRust-Setup-x64-0.2.0.exe");
         let app_dir = Path::new(r"C:\Users\Test\AppData\Local\Programs\YouRust");
         let exe = Path::new(r"C:\Users\Test\AppData\Local\Programs\YouRust\yourust-egui.exe");
 
@@ -1102,15 +1165,24 @@ mod tests {
             State::Ready { version, installer } => {
                 assert_eq!(version, "99.0.0");
                 assert!(installer.is_file());
-                assert_eq!(std::fs::read(&installer).unwrap(), b"MZ-fake-inno-installer-payload");
+                assert_eq!(
+                    std::fs::read(&installer).unwrap(),
+                    b"MZ-fake-inno-installer-payload"
+                );
             }
             other => panic!("expected Ready state, got {other:?}"),
         }
         assert_eq!(updater.downloads(), Some(42));
-        assert!(updater.notes("99.0.0").is_some_and(|n| n.contains("Faster updates")));
+        assert!(
+            updater
+                .notes("99.0.0")
+                .is_some_and(|n| n.contains("Faster updates"))
+        );
 
         // Verify tampered checksum deletes partial file and enters Failed state.
-        let cached_installer = data_dir.join("updates").join("YouRust-Setup-x64-99.0.0.exe");
+        let cached_installer = data_dir
+            .join("updates")
+            .join("YouRust-Setup-x64-99.0.0.exe");
         let _ = std::fs::remove_file(&cached_installer);
         let bad_sha = root.join("bad.sha256.txt");
         std::fs::write(

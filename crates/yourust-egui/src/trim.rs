@@ -12,9 +12,19 @@ pub const AFTER: Duration = Duration::from_secs(15);
 pub fn working_set() {
     #[cfg(windows)]
     {
-        use windows::Win32::System::{Memory::{SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx}, Threading::GetCurrentProcess};
+        use windows::Win32::System::{
+            Memory::{SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx},
+            Threading::GetCurrentProcess,
+        };
         // (SIZE_T)-1 for both: "removes as many pages as possible from the working set".
-        if let Err(e) = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, SETPROCESSWORKINGSETSIZEEX_FLAGS(0)) } {
+        if let Err(e) = unsafe {
+            SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                usize::MAX,
+                usize::MAX,
+                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+            )
+        } {
             log::debug!("trimming the working set: {e}");
         }
     }

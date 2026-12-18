@@ -31,8 +31,7 @@ pub fn normalize_code(code: &str) -> Option<String> {
     } else {
         &c
     };
-    (key.len() == CODE_LEN && key.chars().all(|ch| ALPHABET.contains(ch)))
-        .then(|| key.to_owned())
+    (key.len() == CODE_LEN && key.chars().all(|ch| ALPHABET.contains(ch))).then(|| key.to_owned())
 }
 
 pub fn is_video_id(id: &str) -> bool {
@@ -162,7 +161,9 @@ impl Jam {
     ) -> Self {
         let (tx, rx) = unbounded();
         let (out_tx, _out_rx) = unbounded();
-        let _ = tx.send(Event::Closed("Listen together is not implemented yet".into()));
+        let _ = tx.send(Event::Closed(
+            "Listen together is not implemented yet".into(),
+        ));
         Self { code, rx, out_tx }
     }
 

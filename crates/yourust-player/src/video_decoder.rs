@@ -3,7 +3,7 @@
 use crate::engine::{build_ytdl_raw_options, PlayerError};
 use libmpv2::events::Event;
 use libmpv2::Mpv;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use std::ffi::{c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -24,12 +24,13 @@ const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 const MAX_RENDER_HEIGHT: u32 = 720;
 const MAX_RENDER_WIDTH: u32 = 1280;
 const MIN_RENDER_DIM: u32 = 64;
-const HARD_SEEK_DRIFT_SECS: f64 = 1.5;
+const HARD_SEEK_DRIFT_SECS: f64 = 2.0;
 const SOFT_SYNC_ENTER_SECS: f64 = 0.20;
 const SOFT_SYNC_EXIT_SECS: f64 = 0.08;
-const SEEK_COOLDOWN: Duration = Duration::from_secs(2);
+const SEEK_COOLDOWN: Duration = Duration::from_secs(3);
 const STARTUP_GRACE: Duration = Duration::from_millis(1200);
 const SYNC_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const STALL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[repr(C)]
 struct MpvRenderContext {
@@ -52,6 +53,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn mpv_render_context_update(ctx: *mut MpvRenderContext) -> u64;
     fn mpv_render_context_render(ctx: *mut MpvRenderContext, params: *mut MpvRenderParam) -> c_int;
+    fn mpv_render_context_report_swap(ctx: *mut MpvRenderContext);
     fn mpv_render_context_free(ctx: *mut MpvRenderContext);
 }
 
@@ -93,6 +95,11 @@ impl RenderContextGuard {
     fn update(&self) -> u64 {
         // SAFETY: `self.ptr` is a valid initialized `mpv_render_context` owned exclusively by this thread.
         unsafe { mpv_render_context_update(self.ptr) }
+    }
+
+    fn report_swap(&self) {
+        // SAFETY: `self.ptr` is a valid initialized `mpv_render_context` owned exclusively by this thread.
+        unsafe { mpv_render_context_report_swap(self.ptr) };
     }
 
     fn render_rgba(&self, width: u32, height: u32, buf: &mut Vec<u8>) -> Result<(), c_int> {
@@ -140,6 +147,7 @@ impl RenderContextGuard {
         for px in buf.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
+        self.report_swap();
         Ok(())
     }
 }
@@ -387,6 +395,10 @@ fn run_decoder_loop(
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
                 .filter(|p| p.exists())
+        })
+        .or_else(|| {
+            let local = PathBuf::from("bin").join("yt-dlp.exe");
+            local.exists().then_some(local)
         });
     let initial_ytdl = crate::resolver::needs_stream_resolution(source_url);
     let cap_h = if max_height == 0 {
@@ -395,6 +407,13 @@ fn run_decoder_loop(
         max_height.clamp(144, 1080)
     };
     let ytdl_fmt = crate::resolver::select_video_only_format_expr(cap_h);
+    info!(
+        "video decoder starting: mode={} max_height={} has_yt_dlp={} init_playing={}",
+        if initial_ytdl { "ytdl" } else { "direct" },
+        cap_h,
+        yt_dlp_exe.is_some(),
+        init_playing
+    );
 
     // Declare `mpv` BEFORE `render_ctx` so Rust drops `render_ctx` first.
     let mpv = Mpv::with_initializer(|init| {
@@ -407,12 +426,11 @@ fn run_decoder_loop(
         init.set_option("audio", "no")?;
         init.set_option("hwdec", "no")?;
         init.set_option("vd-lavc-threads", "4")?;
-        init.set_option("hr-seek", "yes")?;
+        init.set_option("hr-seek", "no")?;
         init.set_option("framedrop", "vo")?;
         init.set_option("terminal", "no")?;
         init.set_option("msg-level", "all=error")?;
-        init.set_option("keep-open", "always")?;
-        init.set_option("loop-file", "inf")?;
+        init.set_option("keep-open", "yes")?;
         init.set_option("cache", "yes")?;
         init.set_option("demuxer-max-bytes", "12MiB")?;
         let _ = init.set_option("demuxer-max-back-bytes", "2MiB");
@@ -455,11 +473,46 @@ fn run_decoder_loop(
     let mut last_base_speed = init_speed;
     let mut last_applied_speed = init_speed;
     let mut loaded_at: Option<Instant> = None;
+    let mut load_started_at = Instant::now();
+    let mut last_frame_at: Option<Instant> = None;
+    let mut playing_since: Option<Instant> = init_playing.then(Instant::now);
+    let mut pending_render = false;
     let mut retried_fallback = false;
     let mut last_seek = Instant::now() - SEEK_COOLDOWN;
     let mut last_sync_check = Instant::now() - SYNC_CHECK_INTERVAL;
     let mut render_buf: Vec<u8> = Vec::new();
     let mut serial: u64 = 0;
+
+    let trigger_fallback = |reason: &str,
+                            loaded_at: &mut Option<Instant>,
+                            last_frame_at: &mut Option<Instant>,
+                            pending_render: &mut bool,
+                            load_started_at: &mut Instant,
+                            retried_fallback: &mut bool|
+     -> bool {
+        if *retried_fallback {
+            return false;
+        }
+        let Some(fb_url) = fallback_watch_url else {
+            return false;
+        };
+        *retried_fallback = true;
+        *loaded_at = None;
+        *last_frame_at = None;
+        *pending_render = false;
+        *load_started_at = Instant::now();
+        warn!("video decoder {reason}; falling back to ytdl_hook");
+        let _ = mpv.set_property("user-agent", "");
+        let _ = mpv.set_property("ytdl", "yes");
+        let (_, live_pos_ms, _, _) = sync.snapshot();
+        if live_pos_ms > 250 {
+            let start = format!("+{:.3}", (live_pos_ms as f64) / 1000.0);
+            let _ = mpv.set_property("start", start.as_str());
+        } else {
+            let _ = mpv.set_property("start", "none");
+        }
+        mpv.command("loadfile", &[fb_url, "replace"]).is_ok()
+    };
 
     loop {
         let (playing, pos_ms, speed, closed) = sync.snapshot();
@@ -475,37 +528,38 @@ fn run_decoder_loop(
                     last_seek = now;
                     last_sync_check = now;
                     let _ = mpv.set_property("start", "none");
+                    let dwidth = mpv.get_property::<i64>("dwidth").unwrap_or(0);
                     let dheight = mpv.get_property::<i64>("dheight").unwrap_or(0);
                     if dheight > 0 {
                         height_out.store(dheight as u32, Ordering::Release);
                     }
+                    info!("video decoder FileLoaded ({dwidth}x{dheight})");
                     let (_, live_pos_ms, _, _) = sync.snapshot();
-                    let target_pos = (live_pos_ms as f64) / 1000.0;
+                    let mut target_pos = (live_pos_ms as f64) / 1000.0;
+                    if let Ok(dur) = mpv.get_property::<f64>("duration") {
+                        if dur.is_finite() && dur > 0.5 {
+                            target_pos = target_pos.min((dur - 0.25).max(0.0));
+                        }
+                    }
                     if let Ok(cur_pos) = mpv.get_property::<f64>("time-pos") {
-                        if (target_pos - cur_pos).abs() > 0.8 {
+                        if (target_pos - cur_pos).abs() > 1.0 {
                             let secs = format!("{target_pos:.3}");
-                            let _ = mpv.command("seek", &[secs.as_str(), "absolute+exact"]);
+                            let _ = mpv.command("seek", &[secs.as_str(), "absolute+keyframes"]);
                             last_seek = Instant::now();
                         }
                     }
                 }
                 Ok(Event::EndFile(reason)) => {
                     if reason == libmpv2::mpv_end_file_reason::Error {
-                        if !retried_fallback && loaded_at.is_none() {
-                            if let Some(fb_url) = fallback_watch_url {
-                                retried_fallback = true;
-                                debug!("video direct stream failed before start; falling back to ytdl_hook");
-                                let _ = mpv.set_property("user-agent", "");
-                                let _ = mpv.set_property("ytdl", "yes");
-                                let (_, live_pos_ms, _, _) = sync.snapshot();
-                                if live_pos_ms > 250 {
-                                    let start = format!("+{:.3}", (live_pos_ms as f64) / 1000.0);
-                                    let _ = mpv.set_property("start", start.as_str());
-                                }
-                                if mpv.command("loadfile", &[fb_url, "replace"]).is_ok() {
-                                    continue;
-                                }
-                            }
+                        if trigger_fallback(
+                            "hit mpv EndFile(Error)",
+                            &mut loaded_at,
+                            &mut last_frame_at,
+                            &mut pending_render,
+                            &mut load_started_at,
+                            &mut retried_fallback,
+                        ) {
+                            continue;
                         }
                         return Err(PlayerError::MpvInit("mpv video playback error".to_string()));
                     }
@@ -521,6 +575,7 @@ fn run_decoder_loop(
 
         if playing != last_playing {
             last_playing = playing;
+            playing_since = playing.then(Instant::now);
             let _ = mpv.set_property("pause", !playing);
         }
         if (speed - last_base_speed).abs() >= 0.01 {
@@ -532,27 +587,39 @@ fn run_decoder_loop(
         if let Some(loaded_since) = loaded_at {
             if last_sync_check.elapsed() >= SYNC_CHECK_INTERVAL {
                 last_sync_check = Instant::now();
-                if let Ok(cur_pos) = mpv.get_property::<f64>("time-pos") {
-                    let target_pos = (pos_ms as f64) / 1000.0;
-                    let can_seek = loaded_since.elapsed() >= STARTUP_GRACE
-                        && last_seek.elapsed() >= SEEK_COOLDOWN;
-                    match compute_sync_action(target_pos - cur_pos, speed, can_seek) {
-                        SyncAction::HardSeek => {
-                            let secs = format!("{target_pos:.3}");
-                            let _ = mpv.command("seek", &[secs.as_str(), "absolute+exact"]);
-                            last_seek = Instant::now();
-                            if (last_applied_speed - speed).abs() >= 0.005 {
-                                last_applied_speed = speed;
-                                let _ = mpv.set_property("speed", f64::from(speed));
+                let cache_paused = mpv
+                    .get_property::<bool>("paused-for-cache")
+                    .unwrap_or(false);
+                let seeking = mpv.get_property::<bool>("seeking").unwrap_or(false);
+                let eof_reached = mpv.get_property::<bool>("eof-reached").unwrap_or(false);
+                if !cache_paused && !seeking && !eof_reached {
+                    if let Ok(cur_pos) = mpv.get_property::<f64>("time-pos") {
+                        let mut target_pos = (pos_ms as f64) / 1000.0;
+                        if let Ok(dur) = mpv.get_property::<f64>("duration") {
+                            if dur.is_finite() && dur > 0.5 {
+                                target_pos = target_pos.min((dur - 0.25).max(0.0));
                             }
                         }
-                        SyncAction::AdjustSpeed(adj) => {
-                            if playing && (adj - last_applied_speed).abs() >= 0.005 {
-                                last_applied_speed = adj;
-                                let _ = mpv.set_property("speed", f64::from(adj));
+                        let can_seek = loaded_since.elapsed() >= STARTUP_GRACE
+                            && last_seek.elapsed() >= SEEK_COOLDOWN;
+                        match compute_sync_action(target_pos - cur_pos, speed, can_seek) {
+                            SyncAction::HardSeek => {
+                                let secs = format!("{target_pos:.3}");
+                                let _ = mpv.command("seek", &[secs.as_str(), "absolute+keyframes"]);
+                                last_seek = Instant::now();
+                                if (last_applied_speed - speed).abs() >= 0.005 {
+                                    last_applied_speed = speed;
+                                    let _ = mpv.set_property("speed", f64::from(speed));
+                                }
                             }
+                            SyncAction::AdjustSpeed(adj) => {
+                                if playing && (adj - last_applied_speed).abs() >= 0.005 {
+                                    last_applied_speed = adj;
+                                    let _ = mpv.set_property("speed", f64::from(adj));
+                                }
+                            }
+                            SyncAction::None => {}
                         }
-                        SyncAction::None => {}
                     }
                 }
             }
@@ -560,12 +627,20 @@ fn run_decoder_loop(
 
         let update_flags = render_ctx.update();
         if (update_flags & MPV_RENDER_UPDATE_FRAME) != 0 {
+            pending_render = true;
+        }
+        if pending_render {
             let raw_w = mpv.get_property::<i64>("dwidth").unwrap_or(0);
             let raw_h = mpv.get_property::<i64>("dheight").unwrap_or(0);
             if raw_w > 0 && raw_h > 0 {
                 let (rw, rh) = clamp_render_dimensions(raw_w, raw_h, max_height);
                 if render_ctx.render_rgba(rw, rh, &mut render_buf).is_ok() {
                     serial = serial.saturating_add(1);
+                    pending_render = false;
+                    last_frame_at = Some(Instant::now());
+                    if serial == 1 {
+                        info!("video decoder first frame rendered ({rw}x{rh})");
+                    }
                     if let Ok(mut guard) = latest.lock() {
                         let recycled = guard.take().map(|prev| prev.rgba);
                         *guard = Some(DecodedVideoFrame {
@@ -580,6 +655,29 @@ fn run_decoder_loop(
                     }
                 }
             }
+        }
+
+        let eof_reached = mpv.get_property::<bool>("eof-reached").unwrap_or(false);
+        let stalled_no_first_frame = serial == 0
+            && playing_since.is_some_and(|t| t.elapsed() >= STALL_FALLBACK_TIMEOUT)
+            && load_started_at.elapsed() >= STALL_FALLBACK_TIMEOUT;
+        let stalled_frozen_frames = serial > 0
+            && last_frame_at.is_some_and(|t| t.elapsed() >= STALL_FALLBACK_TIMEOUT)
+            && playing_since.is_some_and(|t| t.elapsed() >= STALL_FALLBACK_TIMEOUT);
+        if playing && !eof_reached && (stalled_no_first_frame || stalled_frozen_frames) {
+            let reason = if serial == 0 {
+                "timed out before first frame"
+            } else {
+                "stalled without new frames"
+            };
+            let _ = trigger_fallback(
+                reason,
+                &mut loaded_at,
+                &mut last_frame_at,
+                &mut pending_render,
+                &mut load_started_at,
+                &mut retried_fallback,
+            );
         }
 
         thread::sleep(Duration::from_millis(if playing { 8 } else { 40 }));
@@ -771,5 +869,80 @@ mod tests {
             "expected prompt shutdown during ready_at wait"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_y4m(path: &Path, width: u32, height: u32, frames: usize) {
+        let mut data = format!("YUV4MPEG2 W{width} H{height} F25:1 Ip C420jpeg\n").into_bytes();
+        let y_len = (width * height) as usize;
+        let uv_len = y_len / 2;
+        let uv_plane = vec![128u8; uv_len];
+        for i in 0..frames {
+            data.extend_from_slice(b"FRAME\n");
+            let luma = ((20 + i * 4) % 235) as u8;
+            data.extend(std::iter::repeat_n(luma, y_len));
+            data.extend_from_slice(&uv_plane);
+        }
+        fs::write(path, data).expect("write test y4m");
+    }
+
+    #[test]
+    fn advances_multiple_distinct_frames_from_local_y4m_video() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join(format!("test-video-y4m-{unique}"));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let y4m_path = dir.join("probe.y4m");
+        write_test_y4m(&y4m_path, 64, 64, 50);
+
+        let sync = Arc::new(VideoSyncState::new());
+        sync.update(false, 0, 1.0);
+        let decoder = VideoFrameDecoder::spawn(
+            y4m_path.to_string_lossy().into_owned(),
+            None,
+            None,
+            None,
+            360,
+            None,
+            None,
+            Arc::clone(&sync),
+        );
+
+        thread::sleep(Duration::from_millis(150));
+        let started = Instant::now();
+        let mut frames = 0usize;
+        let mut prev_serial = 0u64;
+        let mut distinct_r = std::collections::HashSet::new();
+
+        while started.elapsed() < Duration::from_millis(1400) {
+            assert!(!decoder.failed(), "decoder reported failure");
+            let pos_ms = started.elapsed().as_millis() as u64;
+            sync.update(true, pos_ms, 1.0);
+            if let Some(frame) = decoder.take_latest() {
+                assert!(frame.serial > prev_serial, "frame serial did not advance");
+                prev_serial = frame.serial;
+                distinct_r.insert(frame.rgba[0]);
+                frames += 1;
+                if frames >= 12 && distinct_r.len() >= 8 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+
+        decoder.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(frames >= 8, "expected at least 8 frames, got {frames}");
+        assert!(
+            distinct_r.len() >= 6,
+            "expected at least 6 distinct luma frames, got {}",
+            distinct_r.len()
+        );
     }
 }

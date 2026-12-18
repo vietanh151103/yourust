@@ -18,7 +18,11 @@ pub fn reset(signed_in: bool) {
 
 /// Whether the album is in the library; `None` signed out.
 pub fn album(id: &str) -> Option<bool> {
-    ALBUMS.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.contains(id))
+    ALBUMS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| a.contains(id))
 }
 
 pub fn albums_in<'a>(ids: impl Iterator<Item = &'a str>) {

@@ -32,7 +32,14 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new(data_dir: &Path) -> Self {
-        Self { bindings: Bindings::load(data_dir), started: false, wayland: false, active: None, capture: None, away: false }
+        Self {
+            bindings: Bindings::load(data_dir),
+            started: false,
+            wayland: false,
+            active: None,
+            capture: None,
+            away: false,
+        }
     }
 
     /// Picking a combination: the player's own keys leave it alone.
@@ -41,7 +48,8 @@ impl State {
     }
 
     pub(super) fn take_open_settings(&self, ctx: &egui::Context) -> bool {
-        self.bindings.is_on(Cmd::OpenSettings) && ctx.input_mut(|input| take_shortcut(input, self.bindings.get(Cmd::OpenSettings)))
+        self.bindings.is_on(Cmd::OpenSettings)
+            && ctx.input_mut(|input| take_shortcut(input, self.bindings.get(Cmd::OpenSettings)))
     }
 }
 
@@ -49,10 +57,21 @@ fn take_shortcut(input: &mut egui::InputState, combo: &str) -> bool {
     if !input.focused || input.events.is_empty() {
         return false;
     }
-    let Ok(hotkey) = combo.parse::<HotKey>() else { return false };
+    let Ok(hotkey) = combo.parse::<HotKey>() else {
+        return false;
+    };
     let mut pressed = false;
     input.events.retain(|event| {
-        let egui::Event::Key { key, physical_key, modifiers, pressed: true, repeat } = event else { return true };
+        let egui::Event::Key {
+            key,
+            physical_key,
+            modifiers,
+            pressed: true,
+            repeat,
+        } = event
+        else {
+            return true;
+        };
         let code = press_code(*key, *physical_key);
         let matches = code.is_some_and(|code| hotkey.matches(mods_of(*modifiers), code));
         pressed |= matches && !repeat;
@@ -63,7 +82,8 @@ fn take_shortcut(input: &mut egui::InputState, combo: &str) -> bool {
 
 /// Runs every frame, the hidden ones included.
 pub(super) fn poll(app: &mut App, ctx: &egui::Context, frame: &eframe::Frame) {
-    let away = app.hotkeys.bindings.focused_only && ctx.input(|i| i.viewport().focused != Some(true));
+    let away =
+        app.hotkeys.bindings.focused_only && ctx.input(|i| i.viewport().focused != Some(true));
     let moved = std::mem::replace(&mut app.hotkeys.away, away) != away;
     // Waits for the first frame: it takes the window to know if this is Wayland, where
     // the X11 grab would "succeed" and only ever fire over other X11 windows. That goes
@@ -88,7 +108,9 @@ pub(super) fn poll(app: &mut App, ctx: &egui::Context, frame: &eframe::Frame) {
         register(app);
     }
     ctx.options_mut(|o| o.zoom_with_keyboard = !capturing);
-    let Some(keys) = &app.hotkeys.active else { return };
+    let Some(keys) = &app.hotkeys.active else {
+        return;
+    };
     for cmd in keys.pressed() {
         match cmd {
             // These go to the host in a jam, as the buttons do.
@@ -134,7 +156,9 @@ fn cancel(app: &mut App) {
 
 /// The dialog that takes the new combination.
 pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
-    let Some(capture) = &app.hotkeys.capture else { return };
+    let Some(capture) = &app.hotkeys.capture else {
+        return;
+    };
     let cmd = capture.cmd;
     // Gone to another app: its shortcuts shouldn't stay off behind this dialog.
     if ctx.input(|i| i.viewport().focused == Some(false)) {
@@ -155,7 +179,16 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
         }
     }
     for event in events {
-        let egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } = event else { continue };
+        let egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        } = event
+        else {
+            continue;
+        };
         if key == egui::Key::Escape {
             return cancel(app);
         }
@@ -163,13 +196,25 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
         if key == egui::Key::Backspace && modifiers.is_none() {
             return set(app, cmd, String::new());
         }
-        let Some(code) = press_code(key, physical_key) else { continue };
+        let Some(code) = press_code(key, physical_key) else {
+            continue;
+        };
         let mods = mods_of(modifiers);
         let hotkey = HotKey::new(Some(mods), code);
         let error = if !safe_to_grab(mods) && !safe_alone(code) {
-            Some(crate::tr!("extra-shortcut-hold", keys = if cfg!(target_os = "macos") { "Cmd / Ctrl / Option" } else { "Ctrl / Alt" }))
+            Some(crate::tr!(
+                "extra-shortcut-hold",
+                keys = if cfg!(target_os = "macos") {
+                    "Cmd / Ctrl / Option"
+                } else {
+                    "Ctrl / Alt"
+                }
+            ))
         } else {
-            app.hotkeys.bindings.used_by(hotkey, cmd).map(|other| crate::tr!("extra-shortcut-occupied", command = other.label()))
+            app.hotkeys
+                .bindings
+                .used_by(hotkey, cmd)
+                .map(|other| crate::tr!("extra-shortcut-occupied", command = other.label()))
         };
         if let Some(capture) = &mut app.hotkeys.capture
             && error.is_some()
@@ -182,29 +227,62 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
     let error = app.hotkeys.capture.as_ref().and_then(|c| c.error.clone());
     let mut cancelled = false;
     let mut cleared = false;
-    egui::Modal::new(egui::Id::unique("hotkey-capture")).frame(notes::surface()).backdrop_color(theme::shade(0.55)).show(ctx, |ui| {
-        ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
-        egui::Frame::new().inner_margin(egui::Margin { left: 26, right: 26, top: 24, bottom: 22 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            ui.label(egui::RichText::new(cmd.label()).font(theme::bold(22.0)).color(theme::text()));
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(crate::tr!("extra-shortcut-press")).font(theme::regular(13.0)).color(theme::text_dim()));
-            ui.add_space(16.0);
-            let held = held_names(held);
-            let text = if held.is_empty() { crate::tr!("extra-shortcut-wait").to_owned() } else { format!("{held} + …") };
-            ui.label(egui::RichText::new(text).font(theme::semibold(17.0)).color(theme::text()));
-            if let Some(error) = error {
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(error).font(theme::regular(12.5)).color(theme::RED));
-            }
-            ui.add_space(20.0);
-            ui.horizontal(|ui| {
-                cancelled = widgets::pill(ui, crate::tr!("ui-cancel"), None, false).clicked();
-                ui.add_space(8.0);
-                cleared = widgets::pill(ui, crate::tr!("extra-shortcut-clear"), None, false).clicked();
-            });
+    egui::Modal::new(egui::Id::unique("hotkey-capture"))
+        .frame(notes::surface())
+        .backdrop_color(theme::shade(0.55))
+        .show(ctx, |ui| {
+            ui.set_width(400.0_f32.min(ctx.content_rect().width() - 48.0));
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 26,
+                    right: 26,
+                    top: 24,
+                    bottom: 22,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.label(
+                        egui::RichText::new(cmd.label())
+                            .font(theme::bold(22.0))
+                            .color(theme::text()),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(crate::tr!("extra-shortcut-press"))
+                            .font(theme::regular(13.0))
+                            .color(theme::text_dim()),
+                    );
+                    ui.add_space(16.0);
+                    let held = held_names(held);
+                    let text = if held.is_empty() {
+                        crate::tr!("extra-shortcut-wait").to_owned()
+                    } else {
+                        format!("{held} + …")
+                    };
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(theme::semibold(17.0))
+                            .color(theme::text()),
+                    );
+                    if let Some(error) = error {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(error)
+                                .font(theme::regular(12.5))
+                                .color(theme::RED),
+                        );
+                    }
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        cancelled =
+                            widgets::pill(ui, crate::tr!("ui-cancel"), None, false).clicked();
+                        ui.add_space(8.0);
+                        cleared =
+                            widgets::pill(ui, crate::tr!("extra-shortcut-clear"), None, false)
+                                .clicked();
+                    });
+                });
         });
-    });
     if cancelled {
         cancel(app);
     } else if cleared {
@@ -214,38 +292,51 @@ pub(super) fn capture_dialog(app: &mut App, ctx: &egui::Context) {
 
 /// The section above the in-window shortcuts.
 pub(super) fn settings_section(app: &mut App, ui: &mut Ui) {
-    pages::settings_section(ui, crate::tr!("extra-system-shortcuts"), None, Some(crate::tr!("extra-system-shortcuts-desc")), |ui| {
-        if app.hotkeys.wayland || app.hotkeys.active.is_none() {
-            let why = if app.hotkeys.wayland {
-                crate::tr!("extra-shortcuts-wayland")
-            } else {
-                crate::tr!("extra-shortcuts-blocked")
-            };
-            pages::setting_row(ui, crate::tr!("extra-unavailable-here"), Some(why), |_| {});
-            return;
-        }
-        let mut all_on = app.hotkeys.bindings.enabled;
-        pages::setting_row(ui, crate::tr!("extra-shortcuts-on"), None, |ui| {
-            if pages::toggle(ui, &mut all_on, crate::tr!("extra-shortcuts-on")).changed() {
-                app.hotkeys.bindings.enabled = all_on;
-                save(app);
+    pages::settings_section(
+        ui,
+        crate::tr!("extra-system-shortcuts"),
+        None,
+        Some(crate::tr!("extra-system-shortcuts-desc")),
+        |ui| {
+            if app.hotkeys.wayland || app.hotkeys.active.is_none() {
+                let why = if app.hotkeys.wayland {
+                    crate::tr!("extra-shortcuts-wayland")
+                } else {
+                    crate::tr!("extra-shortcuts-blocked")
+                };
+                pages::setting_row(ui, crate::tr!("extra-unavailable-here"), Some(why), |_| {});
+                return;
             }
-        });
-        pages::divider(ui);
-        // Off: the rows stay, so what's set can still be seen, and wait dimmed.
-        if !all_on {
-            ui.disable();
-        }
-        let mut focused_only = app.hotkeys.bindings.focused_only;
-        pages::setting_row(ui, crate::tr!("extra-shortcuts-focused"), Some(crate::tr!("extra-shortcuts-focused-desc")), |ui| {
-            if pages::toggle(ui, &mut focused_only, crate::tr!("extra-shortcuts-focused")).changed() {
-                app.hotkeys.bindings.focused_only = focused_only;
-                save(app);
+            let mut all_on = app.hotkeys.bindings.enabled;
+            pages::setting_row(ui, crate::tr!("extra-shortcuts-on"), None, |ui| {
+                if pages::toggle(ui, &mut all_on, crate::tr!("extra-shortcuts-on")).changed() {
+                    app.hotkeys.bindings.enabled = all_on;
+                    save(app);
+                }
+            });
+            pages::divider(ui);
+            // Off: the rows stay, so what's set can still be seen, and wait dimmed.
+            if !all_on {
+                ui.disable();
             }
-        });
-        pages::divider(ui);
-        settings_rows(app, ui, &Cmd::GLOBAL);
-    });
+            let mut focused_only = app.hotkeys.bindings.focused_only;
+            pages::setting_row(
+                ui,
+                crate::tr!("extra-shortcuts-focused"),
+                Some(crate::tr!("extra-shortcuts-focused-desc")),
+                |ui| {
+                    if pages::toggle(ui, &mut focused_only, crate::tr!("extra-shortcuts-focused"))
+                        .changed()
+                    {
+                        app.hotkeys.bindings.focused_only = focused_only;
+                        save(app);
+                    }
+                },
+            );
+            pages::divider(ui);
+            settings_rows(app, ui, &Cmd::GLOBAL);
+        },
+    );
 }
 
 /// Editable shortcuts in either the system-wide or in-window section.
@@ -256,7 +347,10 @@ pub(super) fn settings_rows(app: &mut App, ui: &mut Ui, commands: &[Cmd]) {
     let defaults = Bindings::default();
     for (i, &cmd) in commands.iter().enumerate() {
         let caps = keycaps(app.hotkeys.bindings.get(cmd));
-        if !pages::filter_show(ui, &format!("{} {} {}", cmd.label(), caps.join(" "), caps.join("+"))) {
+        if !pages::filter_show(
+            ui,
+            &format!("{} {} {}", cmd.label(), caps.join(" "), caps.join("+")),
+        ) {
             continue;
         }
         if i > 0 {
@@ -265,41 +359,93 @@ pub(super) fn settings_rows(app: &mut App, ui: &mut Ui, commands: &[Cmd]) {
         let available = cmd != Cmd::Recognize;
         let refused = available && app.hotkeys.active.as_ref().is_some_and(|k| k.failed(cmd));
         let mut render_row = |ui: &mut Ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
             let mid = rect.center().y;
             // Reset goes under the name, so the keys and Change hold still when it appears.
             let customized = available && app.hotkeys.bindings.get(cmd) != defaults.get(cmd);
-            let label_y = if refused || customized { mid - 9.0 } else { mid };
-            ui.painter().text(pos2(rect.left(), label_y), Align2::LEFT_CENTER, cmd.label(), theme::regular(14.0), theme::text());
+            let label_y = if refused || customized {
+                mid - 9.0
+            } else {
+                mid
+            };
+            ui.painter().text(
+                pos2(rect.left(), label_y),
+                Align2::LEFT_CENTER,
+                cmd.label(),
+                theme::regular(14.0),
+                theme::text(),
+            );
             let mut detail_x = rect.left();
             if refused {
-                let text = ui.painter().text(pos2(detail_x, mid + 10.0), Align2::LEFT_CENTER, crate::tr!("extra-shortcut-app-conflict"), theme::regular(12.5), theme::RED);
+                let text = ui.painter().text(
+                    pos2(detail_x, mid + 10.0),
+                    Align2::LEFT_CENTER,
+                    crate::tr!("extra-shortcut-app-conflict"),
+                    theme::regular(12.5),
+                    theme::RED,
+                );
                 detail_x = text.right() + 10.0;
             }
             if customized {
-                let size = ui.painter().layout_no_wrap(crate::tr!("extra-reset").to_owned(), theme::regular(12.5), theme::text_dim()).size();
+                let size = ui
+                    .painter()
+                    .layout_no_wrap(
+                        crate::tr!("extra-reset").to_owned(),
+                        theme::regular(12.5),
+                        theme::text_dim(),
+                    )
+                    .size();
                 let area = Align2::LEFT_CENTER.anchor_size(pos2(detail_x, mid + 10.0), size);
-                let link = ui.interact(area.expand(3.0), ui.scope_id().with(("hotkey-reset", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                let color = if link.hovered() { theme::text() } else { theme::text_dim() };
-                ui.painter().text(area.left_center(), Align2::LEFT_CENTER, crate::tr!("extra-reset"), theme::regular(12.5), color);
+                let link = ui
+                    .interact(
+                        area.expand(3.0),
+                        ui.scope_id().with(("hotkey-reset", i)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let color = if link.hovered() {
+                    theme::text()
+                } else {
+                    theme::text_dim()
+                };
+                ui.painter().text(
+                    area.left_center(),
+                    Align2::LEFT_CENTER,
+                    crate::tr!("extra-reset"),
+                    theme::regular(12.5),
+                    color,
+                );
                 if link.clicked() {
                     reset = Some(cmd);
                 }
             }
-            let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            let mut controls = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
             let mut on = available && app.hotkeys.bindings.is_on(cmd);
             if pages::toggle(&mut controls, &mut on, cmd.label()).changed() && available {
                 switched = Some((cmd, on));
             }
             controls.add_space(12.0);
-            if widgets::pill(&mut controls, crate::tr!("settings-change"), None, false).clicked() && available {
+            if widgets::pill(&mut controls, crate::tr!("settings-change"), None, false).clicked()
+                && available
+            {
                 change = Some(cmd);
             }
             let mut x = controls.cursor().right() - 14.0;
             for (j, key) in caps.iter().enumerate().rev() {
                 x = pages::keycap(ui, pos2(x, mid), key) - 6.0;
                 if j > 0 {
-                    let plus = ui.painter().text(pos2(x, mid), Align2::RIGHT_CENTER, "+", theme::regular(13.0), theme::text_dim());
+                    let plus = ui.painter().text(
+                        pos2(x, mid),
+                        Align2::RIGHT_CENTER,
+                        "+",
+                        theme::regular(13.0),
+                        theme::text_dim(),
+                    );
                     x = plus.left() - 6.0;
                 }
             }
@@ -322,7 +468,11 @@ pub(super) fn settings_rows(app: &mut App, ui: &mut Ui, commands: &[Cmd]) {
         if let Some(keys) = &mut app.hotkeys.active {
             keys.unregister_all();
         }
-        app.hotkeys.capture = Some(Capture { cmd, error: None, armed: false });
+        app.hotkeys.capture = Some(Capture {
+            cmd,
+            error: None,
+            armed: false,
+        });
     }
 }
 
@@ -337,8 +487,18 @@ fn mods_of(m: egui::Modifiers) -> Modifiers {
 }
 
 fn held_names(m: egui::Modifiers) -> String {
-    let names = [(m.ctrl, "Ctrl"), (m.alt, "Alt"), (m.shift, "Shift"), (m.mac_cmd, "Cmd")];
-    names.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect::<Vec<_>>().join(" + ")
+    let names = [
+        (m.ctrl, "Ctrl"),
+        (m.alt, "Alt"),
+        (m.shift, "Shift"),
+        (m.mac_cmd, "Cmd"),
+    ];
+    names
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 /// The code a press is picked and matched as. On Windows a key of the typing block goes by
@@ -352,7 +512,19 @@ fn press_code(key: egui::Key, physical: Option<egui::Key>) -> Option<Code> {
         use egui::Key::*;
         // The keypad sends these with Num Lock off, from where egui puts the digits. They keep
         // the key they send, and 5 (Clear) has no code, so it's refused rather than saved as 5.
-        if matches!(key, Home | End | PageUp | PageDown | ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Insert | Delete | Clear) {
+        if matches!(
+            key,
+            Home | End
+                | PageUp
+                | PageDown
+                | ArrowUp
+                | ArrowDown
+                | ArrowLeft
+                | ArrowRight
+                | Insert
+                | Delete
+                | Clear
+        ) {
             return key_code(key);
         }
         if let Some(scan) = physical.and_then(scan_code) {
@@ -367,7 +539,9 @@ fn press_code(key: egui::Key, physical: Option<egui::Key>) -> Option<Code> {
 fn scan_code(key: egui::Key) -> Option<u32> {
     use egui::Key::*;
     const ROWS: [&[egui::Key]; 4] = [
-        &[Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0, Minus, Equals],
+        &[
+            Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0, Minus, Equals,
+        ],
         &[Q, W, E, R, T, Y, U, I, O, P, OpenBracket, CloseBracket],
         &[A, S, D, F, G, H, J, K, L, Semicolon, Quote, Backtick],
         &[Backslash, Z, X, C, V, B, N, M, Comma, Period, Slash],
@@ -377,7 +551,9 @@ fn scan_code(key: egui::Key) -> Option<u32> {
     }
     // Each row's scan codes run on from its first key's.
     let first = [0x02, 0x10, 0x1E, 0x2B];
-    ROWS.iter().zip(first).find_map(|(row, first)| row.iter().position(|k| *k == key).map(|i| first + i as u32))
+    ROWS.iter()
+        .zip(first)
+        .find_map(|(row, first)| row.iter().position(|k| *k == key).map(|i| first + i as u32))
 }
 
 /// The keys that can be picked for a shortcut.
@@ -480,7 +656,10 @@ mod tests {
     #[test]
     fn keypad_with_num_lock_off_keeps_the_key_it_sends() {
         assert_eq!(press_code(Key::End, Some(Key::Num1)), Some(Code::End));
-        assert_eq!(press_code(Key::ArrowUp, Some(Key::Num8)), Some(Code::ArrowUp));
+        assert_eq!(
+            press_code(Key::ArrowUp, Some(Key::Num8)),
+            Some(Code::ArrowUp)
+        );
         if cfg!(windows) {
             assert_eq!(press_code(Key::Clear, Some(Key::Num5)), None);
         }
@@ -491,18 +670,37 @@ mod tests {
         let combo = "control+Comma";
         let ctrl = egui::Modifiers::CTRL;
         let command = egui::Modifiers::MAC_CMD;
-        for (focused, modifiers, opens) in [(true, ctrl, true), (false, ctrl, false), (true, command, false), (true, ctrl | command, false)] {
+        for (focused, modifiers, opens) in [
+            (true, ctrl, true),
+            (false, ctrl, false),
+            (true, command, false),
+            (true, ctrl | command, false),
+        ] {
             let input = RawInput {
                 focused,
                 // No physical key, so it reads the same on any Windows layout.
-                events: vec![Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers }],
+                events: vec![Event::Key {
+                    key: Key::Comma,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
                 ..Default::default()
             };
-            let mut state = egui::InputState::default().begin_pass(input.clone(), false, 1.0, Default::default());
+            let mut state = egui::InputState::default().begin_pass(
+                input.clone(),
+                false,
+                1.0,
+                Default::default(),
+            );
             assert_eq!(take_shortcut(&mut state, combo), opens);
             if opens {
                 let mut state = state.begin_pass(input, false, 1.0, Default::default());
-                assert!(!take_shortcut(&mut state, combo), "holding the shortcut must not open settings again");
+                assert!(
+                    !take_shortcut(&mut state, combo),
+                    "holding the shortcut must not open settings again"
+                );
             }
         }
     }

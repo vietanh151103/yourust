@@ -666,6 +666,7 @@ impl YouRustApp {
             initial_audio_device: None,
             cache_dir: Some(player_cache_dir),
             enable_prefetch: true,
+            high_quality: true,
         };
 
         let (player, rx, init_status) = match PlayerHandle::spawn_with_backend(

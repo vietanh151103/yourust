@@ -134,7 +134,11 @@ pub fn in_library(_video_id: &str) -> Option<bool> {
 pub fn forget_library_toggles() {}
 
 pub fn album_playlist_id(album_id: &str) -> Option<String> {
-    album_playlist_cache().lock().unwrap().get(album_id).cloned()
+    album_playlist_cache()
+        .lock()
+        .unwrap()
+        .get(album_id)
+        .cloned()
 }
 
 pub fn remember_album_playlist(album_id: &str, playlist_id: &str) {

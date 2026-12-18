@@ -9,7 +9,9 @@ use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Band centres in Hz, an octave apart.
-pub const BANDS: [f32; 10] = [31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+pub const BANDS: [f32; 10] = [
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
 pub const MAX_DB: f32 = 12.0;
 
 pub type Gains = [f32; 10];
@@ -17,16 +19,37 @@ pub type Gains = [f32; 10];
 /// Ready-made curves, in band order.
 pub const PRESETS: [(&str, Gains); 10] = [
     ("Flat", [0.0; 10]),
-    ("Bass boost", [6.0, 5.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]),
-    ("Treble boost", [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 2.0, 4.0, 5.0, 6.0]),
-    ("Vocal", [-2.0, -2.0, -1.0, 0.0, 2.0, 3.0, 3.0, 2.0, 0.0, -1.0]),
+    (
+        "Bass boost",
+        [6.0, 5.0, 4.0, 2.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+    ),
+    (
+        "Treble boost",
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 2.0, 4.0, 5.0, 6.0],
+    ),
+    (
+        "Vocal",
+        [-2.0, -2.0, -1.0, 0.0, 2.0, 3.0, 3.0, 2.0, 0.0, -1.0],
+    ),
     ("Rock", [4.0, 3.0, 2.0, 0.0, -1.0, -1.0, 1.0, 2.0, 3.0, 4.0]),
     ("Pop", [-1.0, 1.0, 2.0, 3.0, 2.0, 0.0, -1.0, -1.0, 1.0, 1.0]),
-    ("Electronic", [5.0, 4.0, 1.0, 0.0, -2.0, 0.0, 1.0, 2.0, 4.0, 5.0]),
-    ("Acoustic", [3.0, 3.0, 2.0, 1.0, 1.0, 1.0, 2.0, 3.0, 2.0, 2.0]),
-    ("Classical", [3.0, 2.0, 1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 2.0, 3.0]),
+    (
+        "Electronic",
+        [5.0, 4.0, 1.0, 0.0, -2.0, 0.0, 1.0, 2.0, 4.0, 5.0],
+    ),
+    (
+        "Acoustic",
+        [3.0, 3.0, 2.0, 1.0, 1.0, 1.0, 2.0, 3.0, 2.0, 2.0],
+    ),
+    (
+        "Classical",
+        [3.0, 2.0, 1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 2.0, 3.0],
+    ),
     // Ears lose bass and treble first as it gets quieter: this puts them back.
-    ("Late night", [5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0]),
+    (
+        "Late night",
+        [5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0],
+    ),
 ];
 
 /// The preset these gains are, if any.
@@ -49,7 +72,13 @@ struct Coefs {
     a2: f64,
 }
 
-const IDENTITY: Coefs = Coefs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+const IDENTITY: Coefs = Coefs {
+    b0: 1.0,
+    b1: 0.0,
+    b2: 0.0,
+    a1: 0.0,
+    a2: 0.0,
+};
 
 /// How many bands this rate holds: one at or above 0.45 × the rate (16 kHz on a
 /// 22.05 kHz device) would go unstable.
@@ -71,7 +100,13 @@ fn design(i: usize, db: f32, rate: f64) -> Coefs {
     // out squeezed otherwise and leave a dip between 8 and 16 kHz.
     let alpha = sin * ((2.0 * Q).recip().asinh() * w0 / sin).sinh();
     let a0 = 1.0 + alpha / a;
-    Coefs { b0: (1.0 + alpha * a) / a0, b1: -2.0 * cos / a0, b2: (1.0 - alpha * a) / a0, a1: -2.0 * cos / a0, a2: (1.0 - alpha / a) / a0 }
+    Coefs {
+        b0: (1.0 + alpha * a) / a0,
+        b1: -2.0 * cos / a0,
+        b2: (1.0 - alpha * a) / a0,
+        a1: -2.0 * cos / a0,
+        a2: (1.0 - alpha / a) / a0,
+    }
 }
 
 fn design_all(gains: &Gains, rate: f64) -> [Coefs; 10] {
@@ -88,7 +123,9 @@ impl Coefs {
     /// |H|² at the frequency `phi` is of, in the form that stays accurate down low
     /// (from RBJ's cookbook).
     fn power(&self, phi: f64) -> f64 {
-        let half = |b0: f64, b1: f64, b2: f64| (b0 + b1 + b2).powi(2) - phi * (b0 * b1 + b1 * b2 + 4.0 * b0 * b2) + phi * phi * b0 * b2;
+        let half = |b0: f64, b1: f64, b2: f64| {
+            (b0 + b1 + b2).powi(2) - phi * (b0 * b1 + b1 * b2 + 4.0 * b0 * b2) + phi * phi * b0 * b2
+        };
         half(self.b0, self.b1, self.b2) / half(1.0, self.a1, self.a2)
     }
 }
@@ -116,7 +153,10 @@ fn fit(sliders: &Gains, rate: f64) -> Gains {
     // Each band's centre, and the point halfway (on a log scale) to the next.
     let point = |k: usize| {
         let (i, j) = (k / 2, k.div_ceil(2));
-        ((BANDS[i] as f64 * BANDS[j] as f64).sqrt(), (sliders[i] + sliders[j]) as f64 / 2.0)
+        (
+            (BANDS[i] as f64 * BANDS[j] as f64).sqrt(),
+            (sliders[i] + sliders[j]) as f64 / 2.0,
+        )
     };
     // How much a band moves the curve at each point per dB of its own gain is measured
     // at a typical gain first, then again at about the gain it came out with, twice: the
@@ -130,7 +170,13 @@ fn fit(sliders: &Gains, rate: f64) -> Gains {
         for k in 0..2 * n - 1 {
             let (f, t) = point(k);
             let (w, phi) = (if k % 2 == 0 { SLIDER_WEIGHT } else { 1.0 }, phi(f, rate));
-            let row: [f64; 10] = std::array::from_fn(|m| if m < n { 10.0 * coefs[m].power(phi).log10() / at[m] } else { 0.0 });
+            let row: [f64; 10] = std::array::from_fn(|m| {
+                if m < n {
+                    10.0 * coefs[m].power(phi).log10() / at[m]
+                } else {
+                    0.0
+                }
+            });
             for i in 0..n {
                 b[i] += w * row[i] * t;
                 for j in 0..n {
@@ -151,7 +197,9 @@ fn fit(sliders: &Gains, rate: f64) -> Gains {
 /// `a x = b` for the first `n` rows, by elimination with partial pivoting.
 fn solve(mut a: [[f64; 10]; 10], mut b: [f64; 10], n: usize) -> [f64; 10] {
     for c in 0..n {
-        let p = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).unwrap_or(c);
+        let p = (c..n)
+            .max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))
+            .unwrap_or(c);
         a.swap(c, p);
         b.swap(c, p);
         for r in c + 1..n {
@@ -196,10 +244,18 @@ fn headroom_db(gains: &Gains, rate: f64) -> f32 {
     };
     let dbs = grid.map(db);
     // Rising into it on the left, so a flat stretch is searched once, not at every point.
-    let tops = (0..=240).filter(|k| (*k == 0 || dbs[k - 1] < dbs[*k]) && (*k == 240 || dbs[k + 1] <= dbs[*k]));
-    let peak = tops.map(around).chain(dbs.iter().copied()).fold(db(0.0).max(0.0), f64::max);
+    let tops = (0..=240)
+        .filter(|k| (*k == 0 || dbs[k - 1] < dbs[*k]) && (*k == 240 || dbs[k + 1] <= dbs[*k]));
+    let peak = tops
+        .map(around)
+        .chain(dbs.iter().copied())
+        .fold(db(0.0).max(0.0), f64::max);
     // A little over, to be safe.
-    if peak > 0.0 { -(peak + 0.1) as f32 } else { 0.0 }
+    if peak > 0.0 {
+        -(peak + 0.1) as f32
+    } else {
+        0.0
+    }
 }
 
 /// `a` to `b` by `t`, landing on `b` exactly.
@@ -314,14 +370,24 @@ impl Eq {
         let p = &self.params;
         self.seen = p.version.load(Ordering::Acquire);
         let on = p.on.load(Ordering::Relaxed);
-        let sliders = if on { std::array::from_fn(|i| f32::from_bits(p.gains[i].load(Ordering::Relaxed))) } else { [0.0; 10] };
+        let sliders = if on {
+            std::array::from_fn(|i| f32::from_bits(p.gains[i].load(Ordering::Relaxed)))
+        } else {
+            [0.0; 10]
+        };
         // Turning it off still glides with room made, back up to flat's 0 dB.
         let no_clip = p.no_clip.load(Ordering::Relaxed);
         self.target = fit(&sliders, self.rate);
-        self.target_pre = if no_clip { headroom_db(&self.target, self.rate) } else { 0.0 };
+        self.target_pre = if no_clip {
+            headroom_db(&self.target, self.rate)
+        } else {
+            0.0
+        };
         self.from = self.gains;
         self.from_pre = self.pre;
-        let far = (0..BANDS.len()).map(|i| (self.target[i] - self.from[i]).abs()).fold(0.0, f32::max);
+        let far = (0..BANDS.len())
+            .map(|i| (self.target[i] - self.from[i]).abs())
+            .fold(0.0, f32::max);
         self.floor = self.from_pre.min(self.target_pre);
         if no_clip {
             // Partway, the curve can peak higher than at either end, so the level makes
@@ -330,14 +396,22 @@ impl Eq {
             // move throw a low tone past it: ~0.55 dB lifting a big cut off sub-bass. Under
             // 20 Hz, where music hardly goes, a full-scale tone can still go ~0.5 dB over
             // for a moment; making room for that too would dip the level on every drag.
-            let partway = (1..8).map(|k| headroom_db(&std::array::from_fn(|i| lerp(self.from[i], self.target[i], k as f32 / 8.0)), self.rate));
+            let partway = (1..8).map(|k| {
+                headroom_db(
+                    &std::array::from_fn(|i| lerp(self.from[i], self.target[i], k as f32 / 8.0)),
+                    self.rate,
+                )
+            });
             let room = partway.fold(self.target_pre, f32::min) - (far * 0.06).min(1.0);
             // Taken from what's needed, not from where the level is, so a drag restarting
             // this every few blocks doesn't sink it further each time.
             self.floor = self.floor.min(room);
         }
         let steps = |db: f32| (db / STEP_DB).ceil() as u32;
-        (self.down, self.moving) = (steps(self.from_pre - self.floor), (far / MOVE_DB).ceil() as u32);
+        (self.down, self.moving) = (
+            steps(self.from_pre - self.floor),
+            (far / MOVE_DB).ceil() as u32,
+        );
         self.step = 0;
         self.steps = self.down + self.moving + SETTLE + steps(self.target_pre - self.floor);
     }
@@ -355,7 +429,13 @@ impl Eq {
         if self.step < self.steps {
             self.step += 1;
             // How far along the stretch of `len` blocks starting after `start` this is.
-            let along = |start: u32, len: u32| if self.step >= start + len { 1.0 } else { self.step.saturating_sub(start) as f32 / len.max(1) as f32 };
+            let along = |start: u32, len: u32| {
+                if self.step >= start + len {
+                    1.0
+                } else {
+                    self.step.saturating_sub(start) as f32 / len.max(1) as f32
+                }
+            };
             let t = along(self.down, self.moving);
             for i in 0..BANDS.len() {
                 let g = lerp(self.from[i], self.target[i], t);
@@ -369,7 +449,14 @@ impl Eq {
             let pre = if self.step <= self.down {
                 lerp(self.from_pre, self.floor, along(0, self.down))
             } else {
-                lerp(self.floor, self.target_pre, along(self.down + self.moving + SETTLE, self.steps - self.down - self.moving - SETTLE))
+                lerp(
+                    self.floor,
+                    self.target_pre,
+                    along(
+                        self.down + self.moving + SETTLE,
+                        self.steps - self.down - self.moving - SETTLE,
+                    ),
+                )
             };
             if pre != self.pre {
                 self.pre = pre;
@@ -388,7 +475,12 @@ impl Eq {
                 ringing |= d.abs() > 1e-9;
             }
             // Flat filters let the delays die away on their own; once they have, skip it all.
-            if !ringing && self.step == self.steps && self.pre == 0.0 && self.pre_ramp == 0.0 && self.gains.iter().all(|g| *g == 0.0) {
+            if !ringing
+                && self.step == self.steps
+                && self.pre == 0.0
+                && self.pre_ramp == 0.0
+                && self.gains.iter().all(|g| *g == 0.0)
+            {
                 self.active = false;
                 self.state.iter_mut().for_each(|c| *c = [[0.0; 2]; 10]);
             }
@@ -407,7 +499,9 @@ impl Eq {
         if !self.active {
             return s;
         }
-        let Some(state) = self.state.get_mut(channel) else { return s };
+        let Some(state) = self.state.get_mut(channel) else {
+            return s;
+        };
         let mut x = s as f64 * self.pre_gain;
         for ((c, d), g) in self.coefs.iter().zip(state.iter_mut()).zip(&self.gains) {
             // A flat band that has rung out would hand `x` back as it is.
@@ -468,7 +562,10 @@ mod tests {
         // Every preset, every mix of sliders all the way up or down (the hardest shapes),
         // and a spread of random ones.
         let mut cases: Vec<Gains> = PRESETS.iter().map(|(_, g)| *g).collect();
-        cases.extend((0..1024u32).map(|m| std::array::from_fn(|i| if m >> i & 1 == 1 { MAX_DB } else { -MAX_DB })));
+        cases.extend(
+            (0..1024u32)
+                .map(|m| std::array::from_fn(|i| if m >> i & 1 == 1 { MAX_DB } else { -MAX_DB })),
+        );
         cases.push([0.0, 0.0, 0.0, 0.0, 0.0, MAX_DB, -MAX_DB, MAX_DB, 5.0, 6.0]);
         let mut seed = 1u32;
         cases.extend((0..200).map(|_| {
@@ -482,7 +579,8 @@ mod tests {
             for s in &cases {
                 let coefs = design_all(&fit(s, rate), rate);
                 for i in 0..bands_at(rate) {
-                    worst = worst.max((curve_db(&coefs, BANDS[i] as f64, rate) - s[i] as f64).abs());
+                    worst =
+                        worst.max((curve_db(&coefs, BANDS[i] as f64, rate) - s[i] as f64).abs());
                 }
             }
             assert!(worst < 0.1, "{rate}: off by {worst} dB");
@@ -509,7 +607,9 @@ mod tests {
         let mut g = [0.0; 10];
         g[9] = 12.0;
         let curve = response(&g);
-        let peak = (0..=2400).map(|k| curve(k as f32 * 10.0)).fold(0.0, f32::max);
+        let peak = (0..=2400)
+            .map(|k| curve(k as f32 * 10.0))
+            .fold(0.0, f32::max);
         assert!(-headroom_db(&fit(&g, 48_000.0), 48_000.0) >= peak, "{peak}");
     }
 
@@ -517,8 +617,18 @@ mod tests {
     fn headroom_finds_peaks_sharper_than_its_points() {
         // Near where a band gets left out, it peaks sharp just under Nyquist.
         let mut seed = 7u32;
-        let mut rnd = || -> Gains { std::array::from_fn(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if (seed >> 9) & 1 == 1 { 12.0 } else { -12.0 } }) };
-        let mut cases = vec![(35_556.0, [-12.0, 12.0, -12.0, 12.0, 12.0, -12.0, -12.0, 12.0, -12.0, 12.0])];
+        let mut rnd = || -> Gains {
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if (seed >> 9) & 1 == 1 { 12.0 } else { -12.0 }
+            })
+        };
+        let mut cases = vec![(
+            35_556.0,
+            [
+                -12.0, 12.0, -12.0, 12.0, 12.0, -12.0, -12.0, 12.0, -12.0, 12.0,
+            ],
+        )];
         for b in &BANDS[6..] {
             for r in [0.999, 1.001, 1.01] {
                 (0..8).for_each(|_| cases.push((*b as f64 / 0.45 * r, rnd())));
@@ -527,17 +637,34 @@ mod tests {
         for (rate, sliders) in cases {
             let g = fit(&sliders, rate);
             let coefs = design_all(&g, rate);
-            let peak = (0..=20_000).map(|k| curve_db(&coefs, rate / 2.0 * k as f64 / 20_000.0, rate)).fold(0.0, f64::max);
-            assert!(-headroom_db(&g, rate) as f64 >= peak, "{rate} {sliders:?}: {peak}");
+            let peak = (0..=20_000)
+                .map(|k| curve_db(&coefs, rate / 2.0 * k as f64 / 20_000.0, rate))
+                .fold(0.0, f64::max);
+            assert!(
+                -headroom_db(&g, rate) as f64 >= peak,
+                "{rate} {sliders:?}: {peak}"
+            );
         }
     }
 
     #[test]
     fn a_loud_low_tone_stays_under_full_scale_through_a_change() {
-        let flip = [12.0, -12.0, 12.0, 12.0, 12.0, -12.0, 12.0, 12.0, -12.0, 12.0];
-        let other = [12.0, 12.0, 12.0, -12.0, -12.0, -12.0, -12.0, -12.0, -12.0, -12.0];
+        let flip = [
+            12.0, -12.0, 12.0, 12.0, 12.0, -12.0, 12.0, 12.0, -12.0, 12.0,
+        ];
+        let other = [
+            12.0, 12.0, 12.0, -12.0, -12.0, -12.0, -12.0, -12.0, -12.0, -12.0,
+        ];
         let classical = PRESETS.iter().find(|p| p.0 == "Classical").unwrap().1;
-        let cases = [(flip, other, 31.25, 48_000), (other, flip, 31.25, 48_000), (classical, PRESETS[1].1, 62.5, 48_000), (PRESETS[1].1, [0.0; 10], 62.5, 48_000), ([-12.0; 10], [0.0; 10], 10.0, 192_000), ([-12.0; 10], [0.0; 10], 12.0, 44_100), ([-2.0; 10], [0.0; 10], 20.0, 192_000)];
+        let cases = [
+            (flip, other, 31.25, 48_000),
+            (other, flip, 31.25, 48_000),
+            (classical, PRESETS[1].1, 62.5, 48_000),
+            (PRESETS[1].1, [0.0; 10], 62.5, 48_000),
+            ([-12.0; 10], [0.0; 10], 10.0, 192_000),
+            ([-12.0; 10], [0.0; 10], 12.0, 44_100),
+            ([-2.0; 10], [0.0; 10], 20.0, 192_000),
+        ];
         // Picking the curve, and turning it off from where it was.
         for (on, (from, to, f, rate)) in cases.into_iter().flat_map(|c| [(true, c), (false, c)]) {
             let (mut e, p) = eq(true, from, true, rate);
@@ -545,9 +672,14 @@ mod tests {
             let mut tone = (0..).map(|k| (w * k as f64).sin() as f32);
             (0..rate).for_each(|_| _ = e.process(tone.next().unwrap(), 0));
             p.set(on, &to, true);
-            let peak = (0..rate * 2).map(|_| e.process(tone.next().unwrap(), 0).abs()).fold(0.0, f32::max);
+            let peak = (0..rate * 2)
+                .map(|_| e.process(tone.next().unwrap(), 0).abs())
+                .fold(0.0, f32::max);
             // Reaching flat, the tone itself is full scale: only rounding over.
-            assert!(peak <= 1.0001, "{from:?} to {to:?} ({on}) at {f} Hz, {rate}: {peak}");
+            assert!(
+                peak <= 1.0001,
+                "{from:?} to {to:?} ({on}) at {f} Hz, {rate}: {peak}"
+            );
         }
     }
 
@@ -577,10 +709,18 @@ mod tests {
         let (mut e, p) = eq(true, [0.0; 10], true, 48_000);
         // Presets, and one slider flipped on a sharp shape, where the curve partway peaks
         // higher than at either end.
-        let sharp = [-12.0, -12.0, 12.0, 12.0, -12.0, 12.0, -12.0, -12.0, -12.0, 12.0];
+        let sharp = [
+            -12.0, -12.0, 12.0, 12.0, -12.0, 12.0, -12.0, -12.0, -12.0, 12.0,
+        ];
         let mut flipped = sharp;
         flipped[4] = 12.0;
-        for (from, to) in [([0.0; 10], PRESETS[1].1), (PRESETS[1].1, [0.0; 10]), (PRESETS[1].1, PRESETS[2].1), (sharp, flipped), (flipped, sharp)] {
+        for (from, to) in [
+            ([0.0; 10], PRESETS[1].1),
+            (PRESETS[1].1, [0.0; 10]),
+            (PRESETS[1].1, PRESETS[2].1),
+            (sharp, flipped),
+            (flipped, sharp),
+        ] {
             p.set(true, &from, true);
             (0..48_000).for_each(|_| _ = e.process(0.0, 0));
             p.set(true, &to, true);
@@ -588,7 +728,12 @@ mod tests {
                 e.process(0.0, 0);
                 if k % e.block as usize == 1 {
                     // Whatever the curve is partway, the level leaves room for all of it.
-                    assert!(e.pre <= headroom_db(&e.gains, 48_000.0) + 0.05, "{k}: {} {:?}", e.pre, e.gains);
+                    assert!(
+                        e.pre <= headroom_db(&e.gains, 48_000.0) + 0.05,
+                        "{k}: {} {:?}",
+                        e.pre,
+                        e.gains
+                    );
                 }
             }
             let to = fit(&to, 48_000.0);
@@ -607,10 +752,17 @@ mod tests {
             let w = 2.0 * PI * 1000.0 / 48_000.0;
             let mut y = [0f64; 3];
             for k in 0..48_000 {
-                y = [y[1], y[2], e.process((w * k as f64).sin() as f32 * 0.5, 0) as f64];
+                y = [
+                    y[1],
+                    y[2],
+                    e.process((w * k as f64).sin() as f32 * 0.5, 0) as f64,
+                ];
                 // A 1 kHz tone's own curvature, at up to 6 dB louder: an impulse would stand out.
                 if k > 2 {
-                    assert!((y[2] - 2.0 * y[1] + y[0]).abs() < 0.5 * 2.0 * w * w * 1.05, "{on}: click at {k}");
+                    assert!(
+                        (y[2] - 2.0 * y[1] + y[0]).abs() < 0.5 * 2.0 * w * w * 1.05,
+                        "{on}: click at {k}"
+                    );
                 }
             }
             assert!(!e.active);
@@ -632,7 +784,14 @@ mod tests {
     #[test]
     fn a_device_opened_mid_song_starts_at_the_settings() {
         let (e, _) = eq(true, PRESETS[1].1, true, 48_000);
-        assert_eq!((e.gains, e.pre, e.step), (fit(&PRESETS[1].1, 48_000.0), headroom_db(&e.gains, 48_000.0), e.steps));
+        assert_eq!(
+            (e.gains, e.pre, e.step),
+            (
+                fit(&PRESETS[1].1, 48_000.0),
+                headroom_db(&e.gains, 48_000.0),
+                e.steps
+            )
+        );
     }
 
     #[test]

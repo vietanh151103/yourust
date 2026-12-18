@@ -31,7 +31,10 @@ impl Start {
     }
 
     pub fn from_key(k: &str) -> Self {
-        Self::ALL.into_iter().find(|s| s.key() == k).unwrap_or_default()
+        Self::ALL
+            .into_iter()
+            .find(|s| s.key() == k)
+            .unwrap_or_default()
     }
 }
 
