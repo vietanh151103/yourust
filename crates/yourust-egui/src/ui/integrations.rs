@@ -561,7 +561,7 @@ impl App {
     }
 
     /// Close the app for real, even with "Close to tray" on.
-    pub(super) fn quit(&mut self, ctx: &egui::Context) {
+    pub(crate) fn quit(&mut self, ctx: &egui::Context) {
         self.exiting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -638,14 +638,24 @@ impl App {
         // Minimized counts as hidden: "Show" is what brings it back.
         let shown =
             |app: &Self| !app.in_tray && ctx.input(|i| i.viewport().minimized) != Some(true);
+        let toggle_window = |app: &mut Self| {
+            if shown(app) { hide(app) } else { show(app) }
+        };
         for cmd in crate::tray::take() {
             match cmd {
-                crate::tray::Cmd::Click if !self.tray_click_plays => show(self),
-                // Playing or pausing waits to see it isn't a double-click, which shows the window.
-                crate::tray::Cmd::Click if self.tray_click.take().is_some() => show(self),
+                crate::tray::Cmd::Click if !self.tray_click_plays => {
+                    if tray_click_toggles(
+                        &mut self.tray_toggled,
+                        std::time::Instant::now(),
+                        crate::tray::double_click_time(),
+                    ) {
+                        toggle_window(self);
+                    }
+                }
+                // Playing or pausing waits to see it isn't a double-click, which shows or hides the window.
+                crate::tray::Cmd::Click if self.tray_click.take().is_some() => toggle_window(self),
                 crate::tray::Cmd::Click => self.tray_click = Some(std::time::Instant::now()),
-                crate::tray::Cmd::Toggle if shown(self) => hide(self),
-                crate::tray::Cmd::Toggle => show(self),
+                crate::tray::Cmd::Toggle => toggle_window(self),
                 // As the media keys do.
                 crate::tray::Cmd::PlayPause => self.toggle(),
                 crate::tray::Cmd::Next => self.next(),
@@ -662,7 +672,7 @@ impl App {
             if self.queue.index.is_some() {
                 self.toggle();
             } else {
-                show(self);
+                toggle_window(self);
             }
         }
         let shown = shown(self);
@@ -826,7 +836,7 @@ fn window_title(song: Option<(&str, String)>) -> String {
     match song {
         Some((title, artist)) if !artist.is_empty() => format!("{title} – {artist}"),
         Some((title, _)) if !title.is_empty() => title.to_owned(),
-        _ => "YT Music".to_owned(),
+        _ => "YouRust".to_owned(),
     }
 }
 
@@ -875,6 +885,20 @@ fn tray_click_due(ctx: &egui::Context, at: std::time::Instant, wait: std::time::
         ctx.request_repaint_after(left);
     }
     left.is_zero()
+}
+
+/// Whether a tray click at `now` shows or hides the window: ignores a second click within
+/// `wait` (the double-click time) of the previous toggle so a double-click toggles once.
+fn tray_click_toggles(
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    wait: std::time::Duration,
+) -> bool {
+    if last.is_some_and(|at| now.saturating_duration_since(at) <= wait) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 #[cfg(test)]
@@ -927,6 +951,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tray_double_click_toggles_the_window_once() {
+        let (start, wait) = (
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(500),
+        );
+        let mut last = None;
+        let mut click = |ms| {
+            tray_click_toggles(
+                &mut last,
+                start + std::time::Duration::from_millis(ms),
+                wait,
+            )
+        };
+        assert!(click(0));
+        assert!(!click(300));
+        // Counted from the click that toggled, not the ignored one.
+        assert!(click(600));
+        assert!(!click(700));
+    }
+
+    #[test]
     fn window_title_is_the_song() {
         assert_eq!(
             window_title(Some(("Get Lucky", "Daft Punk".to_owned()))),
@@ -936,8 +981,8 @@ mod tests {
             window_title(Some(("Get Lucky", String::new()))),
             "Get Lucky"
         );
-        assert_eq!(window_title(Some(("", String::new()))), "YT Music");
-        assert_eq!(window_title(None), "YT Music");
+        assert_eq!(window_title(Some(("", String::new()))), "YouRust");
+        assert_eq!(window_title(None), "YouRust");
     }
 
     #[test]

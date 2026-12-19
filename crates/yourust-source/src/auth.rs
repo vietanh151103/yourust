@@ -9,13 +9,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct AuthCookies {
     cookie_header: String,
     sapisid: Option<String>,
+    sapisid_1p: Option<String>,
+    sapisid_3p: Option<String>,
 }
 
 impl fmt::Debug for AuthCookies {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthCookies")
             .field("cookie_header", &"<redacted>")
-            .field("has_sapisid", &self.sapisid.is_some())
+            .field(
+                "has_sapisid",
+                &(self.sapisid.is_some() || self.sapisid_1p.is_some() || self.sapisid_3p.is_some()),
+            )
             .finish()
     }
 }
@@ -57,11 +62,9 @@ impl AuthCookies {
             return None;
         }
 
-        let sapisid = by_name
-            .get("SAPISID")
-            .or_else(|| by_name.get("__Secure-3PAPISID"))
-            .or_else(|| by_name.get("__Secure-1PAPISID"))
-            .cloned();
+        let sapisid = by_name.get("SAPISID").cloned();
+        let sapisid_1p = by_name.get("__Secure-1PAPISID").cloned();
+        let sapisid_3p = by_name.get("__Secure-3PAPISID").cloned();
 
         let mut pairs: Vec<String> = by_name
             .into_iter()
@@ -72,6 +75,8 @@ impl AuthCookies {
         Some(Self {
             cookie_header: pairs.join("; "),
             sapisid,
+            sapisid_1p,
+            sapisid_3p,
         })
     }
 
@@ -80,12 +85,21 @@ impl AuthCookies {
         &self.cookie_header
     }
 
-    /// Computes `SAPISIDHASH <timestamp>_<sha1>` authorization header for `origin`.
+    /// Computes `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` authorization header for `origin`.
     pub fn sapisidhash_header(&self, origin: &str, unix_secs: u64) -> Option<String> {
-        let sid = self.sapisid.as_deref()?;
-        let input = format!("{unix_secs} {sid} {origin}");
-        let digest = sha1_hex(input.as_bytes());
-        Some(format!("SAPISIDHASH {unix_secs}_{digest}"))
+        let mut parts = Vec::with_capacity(3);
+        for (scheme, val) in [
+            ("SAPISIDHASH", self.sapisid.as_deref()),
+            ("SAPISID1PHASH", self.sapisid_1p.as_deref()),
+            ("SAPISID3PHASH", self.sapisid_3p.as_deref()),
+        ] {
+            if let Some(sid) = val {
+                let input = format!("{unix_secs} {sid} {origin}");
+                let digest = sha1_hex(input.as_bytes());
+                parts.push(format!("{scheme} {unix_secs}_{digest}"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     /// Computes `SAPISIDHASH` using the current system timestamp.
@@ -192,5 +206,31 @@ mod tests {
         assert!(!dbg.contains("SECRET_SAPI_123"));
         assert!(!dbg.contains("SECRET_LOGIN_456"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn emits_all_sapisid_hash_schemes_without_mislabeling() {
+        let all = "\
+.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tS0
+.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PAPISID\tS1
+.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PAPISID\tS3
+";
+        let auth = AuthCookies::from_netscape_text(all).expect("parse all");
+        let hdr = auth
+            .sapisidhash_header("https://music.youtube.com", 1_700_000_000)
+            .expect("hdr");
+        let parts: Vec<&str> = hdr.split(' ').collect();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(parts[0], "SAPISIDHASH");
+        assert_eq!(parts[2], "SAPISID1PHASH");
+        assert_eq!(parts[4], "SAPISID3PHASH");
+
+        let only_3p = ".youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PAPISID\tONLY3P\n";
+        let auth3 = AuthCookies::from_netscape_text(only_3p).expect("parse 3p");
+        let hdr3 = auth3
+            .sapisidhash_header("https://music.youtube.com", 1_700_000_000)
+            .expect("hdr3");
+        assert!(hdr3.starts_with("SAPISID3PHASH 1700000000_"));
+        assert!(!hdr3.contains("SAPISIDHASH "));
     }
 }

@@ -62,11 +62,9 @@ enum EngineCmd {
 }
 
 pub(crate) enum NativeEngineEvent {
-    FallbackToMpv {
+    Failed {
         generation: u64,
         video_id: String,
-        title: String,
-        at: Duration,
         reason: String,
     },
 }
@@ -360,11 +358,9 @@ fn stream_worker_loop(
                                     });
                                 }
                                 Err(err) => {
-                                    let _ = fallback_tx.send(NativeEngineEvent::FallbackToMpv {
+                                    let _ = fallback_tx.send(NativeEngineEvent::Failed {
                                         generation,
                                         video_id,
-                                        title,
-                                        at,
                                         reason: format!("MF AAC init failed: {err}"),
                                     });
                                     wake_ui();
@@ -377,14 +373,10 @@ fn stream_worker_loop(
                         }
                         Err(reason) => {
                             if shared.active_gen.load(Ordering::Acquire) == generation {
-                                debug!(
-                                    "native audio unavailable for {video_id}: {reason}; falling back to libmpv2"
-                                );
-                                let _ = fallback_tx.send(NativeEngineEvent::FallbackToMpv {
+                                debug!("native audio unavailable for {video_id}: {reason}");
+                                let _ = fallback_tx.send(NativeEngineEvent::Failed {
                                     generation,
                                     video_id,
-                                    title,
-                                    at,
                                     reason,
                                 });
                                 wake_ui();
@@ -541,11 +533,9 @@ fn stream_worker_loop(
                     continue;
                 }
                 wasapi.stop();
-                let _ = fallback_tx.send(NativeEngineEvent::FallbackToMpv {
+                let _ = fallback_tx.send(NativeEngineEvent::Failed {
                     generation: gen_id,
                     video_id: vid,
-                    title: track.title.clone(),
-                    at: Duration::from_secs_f64(resume_secs),
                     reason: format!("native fMP4 stream failed: {err_msg}"),
                 });
                 wake_ui();

@@ -80,7 +80,7 @@ impl eframe::App for AppWrapper {
             let elapsed = self.started.elapsed();
             if elapsed >= limit {
                 self.closed = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.inner.quit(ctx);
             } else {
                 ctx.request_repaint_after(limit - elapsed);
             }
@@ -129,10 +129,22 @@ fn parse_exit_after() -> Option<Duration> {
 }
 
 fn main() -> eframe::Result {
+    let exit_after = parse_exit_after();
+    if exit_after.is_none() {
+        if let Some((link, msg)) = deeplink::from_args() {
+            if deeplink::forward_to_running(&msg) {
+                return Ok(());
+            }
+            deeplink::push(link);
+        } else if deeplink::forward_show() {
+            return Ok(());
+        }
+    }
+
     log_file::init(&data_dir());
+    rtss::init(&data_dir());
     log::info!("YouRust {} starting", env!("CARGO_PKG_VERSION"));
 
-    let exit_after = parse_exit_after();
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
 
@@ -202,6 +214,9 @@ fn main() -> eframe::Result {
                     c.request_repaint();
                 }
             };
+            if exit_after.is_none() {
+                deeplink::listen(wake);
+            }
 
             let volume = cc
                 .storage

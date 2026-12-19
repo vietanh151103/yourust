@@ -5884,17 +5884,37 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             },
         );
         divider(ui);
-        unavailable_setting(ui, |ui| {
-            let how = if cfg!(target_os = "linux") {
-                tr!("settings-close-to-tray-desc-linux")
-            } else {
-                tr!("settings-close-to-tray-desc")
-            };
-            setting_row(ui, tr!("settings-close-to-tray"), Some(how), |ui| {
-                let mut off = false;
-                toggle(ui, &mut off, tr!("settings-close-to-tray"));
-            });
+        let how = if cfg!(target_os = "linux") {
+            tr!("settings-close-to-tray-desc-linux")
+        } else {
+            tr!("settings-close-to-tray-desc")
+        };
+        setting_row(ui, tr!("settings-close-to-tray"), Some(how), |ui| {
+            toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
         });
+        if let Some(e) = &app.tray_error {
+            ui.label(
+                RichText::new(e)
+                    .font(theme::regular(12.5))
+                    .color(theme::RED),
+            );
+            ui.add_space(8.0);
+        }
+        if app.close_to_tray {
+            divider(ui);
+            setting_row(
+                ui,
+                tr!("settings-tray-click-plays"),
+                Some(tr!("settings-tray-click-plays-desc")),
+                |ui| {
+                    toggle(
+                        ui,
+                        &mut app.tray_click_plays,
+                        tr!("settings-tray-click-plays"),
+                    );
+                },
+            );
+        }
         if crate::autostart::supported() {
             use crate::autostart::Start;
             divider(ui);
@@ -6024,13 +6044,14 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
         });
         if cfg!(windows) {
             divider(ui);
-            unavailable_setting(ui, |ui| {
-                let title = tr!("settings-disable-rtss");
-                let desc = tr!("settings-disable-rtss-desc");
-                setting_row(ui, title, Some(desc), |ui| {
-                    let mut off = false;
-                    toggle(ui, &mut off, title);
-                });
+            let title = tr!("settings-disable-rtss");
+            let desc = tr!("settings-disable-rtss-desc");
+            setting_row(ui, title, Some(desc), |ui| {
+                if toggle(ui, &mut app.disable_rtss, title).changed()
+                    && let Err(e) = crate::rtss::save(app.backend.data_dir(), app.disable_rtss)
+                {
+                    log::warn!("rtss: couldn't save the setting: {e}");
+                }
             });
         }
         divider(ui);
@@ -6704,7 +6725,9 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
             Some(tr!("settings-log-files-desc")),
             |ui| {
                 if pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false).clicked() {
-                    crate::downloads::open_dir(&crate::data_dir());
+                    log::logger().flush();
+                    let log = crate::log_file::log_path(&crate::data_dir());
+                    crate::downloads::show_file(&log);
                 }
             },
         );
@@ -6716,7 +6739,7 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
                 "Mở repo",
                 "Phát hành",
                 "Giấy phép & Ghi công",
-                "GPL-3.0 • UI/UX chuyển thể từ grapedjuice/ytm-rs • Mini Player lấy cảm hứng từ AndrewQng/DynamicRust • Phát media qua libmpv & yt-dlp",
+                "GPL-3.0 • UI/UX chuyển thể từ grapedjuice/ytm-rs • Mini Player lấy cảm hứng từ AndrewQng/DynamicRust • Phát media native qua Windows Media Foundation & WASAPI",
             )
         } else {
             (
@@ -6724,7 +6747,7 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
                 "Repository",
                 "Releases",
                 "License & Credits",
-                "GPL-3.0 • UI/UX adapted from grapedjuice/ytm-rs • Liquid Glass Mini Player inspired by AndrewQng/DynamicRust • Media engine via libmpv & yt-dlp",
+                "GPL-3.0 • UI/UX adapted from grapedjuice/ytm-rs • Mini Player inspired by AndrewQng/DynamicRust • Native media playback via Windows Media Foundation & WASAPI",
             )
         };
         setting_row_wide(

@@ -2,6 +2,19 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.5] - 2026-12-19
+
+### Added
+- **Windows System Tray & Autostart (`EGUI-35`, `EGUI-35b`):** Native Win32 `Shell_NotifyIconW` close-to-tray with `TaskbarCreated` recovery, grapheme-safe localized tooltip & context menu, left-click window toggle with double-click debounce, focus-loss suppression, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` autostart, and single-instance named-pipe wake (`\\.\pipe\yourust-ipc-<user>`).
+- **RTSS Overlay Opt-Out (`EGUI-37`):** Implemented real **Settings → Advanced → Disable RTSS overlay** (`ProcessExtensionPointDisablePolicy` + `DISABLE_RTSS_LAYER` / `RTSS_DISABLE` env vars before graphics init, taking effect on restart).
+- **Log File Access (`EGUI-37`):** Implemented **Settings → About → Log files → Open** to flush and reveal `yourust.log` directly in File Explorer, plus logger flush on exit.
+
+### Changed & Optimized
+- **Removed `libmpv-2.dll`, `yt-dlp.exe`, and legacy `yourust.exe` (`EGUI-36`):** Decoupled `yourust-egui` completely from `yourust-player` for 100% native Windows Media Foundation (AAC + H.264) + WASAPI playback. Portable package shrank from `170.7 MiB` to `~21.1 MiB` (`-87.6%`) and the Inno Setup installer from `64.5 MiB` to `~9.1 MiB` (`-85.9%`).
+
+### Fixed
+- **InnerTube `HTTP 401` on Radio / Public Endpoints (`EGUI-36b`):** Emitted full `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` headers without mislabeling and added single anonymous retry on `HTTP 401` for public read-only InnerTube endpoints.
+
 ## [0.2.4] - 2026-12-19
 
 ### Added

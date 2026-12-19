@@ -1,6 +1,6 @@
 //! Music videos as moving pictures: fragmented MP4 H.264 fetched in byte ranges and
 //! decoded natively via Windows Media Foundation (`mf_h264`), synced directly to
-//! `AudioStatus::position_smooth()`, with `libmpv2` (`VideoFrameDecoder`) fallback.
+//! `AudioStatus::position_smooth()`.
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use anyhow::Result;
 use egui::{Color32, ColorImage, Pos2, Rect, vec2};
-use yourust_player::{VideoFrameDecoder, VideoSyncState};
 use yourust_source::{SourceError, WinHttpTransport};
 
 use crate::audio::AudioStatus;
@@ -793,217 +792,92 @@ impl Shared {
     }
 }
 
-#[cfg(windows)]
-enum Fmp4Fallback {
-    Pending(Box<VideoStream>),
-    Active {
-        decoder: VideoFrameDecoder,
-        sync: Arc<VideoSyncState>,
-    },
-    Exhausted,
-}
-
-fn spawn_mpv_decoder(
-    stream: VideoStream,
-    status: &AudioStatus,
-) -> (VideoFrameDecoder, Arc<VideoSyncState>) {
-    let sync = Arc::new(VideoSyncState::new());
-    sync.update(
-        status.playing.load(Ordering::Relaxed),
-        status.position_smooth().as_millis() as u64,
-        status.speed(),
-    );
-    let decoder = VideoFrameDecoder::spawn(
-        stream.url,
-        stream.user_agent,
-        stream.yt_dlp_path,
-        stream.cookie_file,
-        stream.height,
-        stream.ready_at,
-        stream.fallback_url,
-        Arc::clone(&sync),
-    );
-    (decoder, sync)
-}
-
-fn take_mpv_frame(
-    decoder: &VideoFrameDecoder,
-    sync: &VideoSyncState,
-    status: &AudioStatus,
-) -> Option<Frame> {
-    sync.update(
-        status.playing.load(Ordering::Relaxed),
-        status.position_smooth().as_millis() as u64,
-        status.speed(),
-    );
-    let f = decoder.take_latest()?;
-    let expected = (f.width as usize) * (f.height as usize) * 4;
-    if f.rgba.len() != expected {
-        return None;
-    }
-    Some(Frame {
-        pts: status.position_smooth().as_secs_f64(),
-        image: ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba),
-    })
-}
-
-enum PlayerBackend {
-    #[cfg(windows)]
-    Fmp4 {
-        shared: Arc<Shared>,
-        status: Arc<AudioStatus>,
-        height: u32,
-        fallback: Mutex<Fmp4Fallback>,
-    },
-    Mpv {
-        decoder: VideoFrameDecoder,
-        sync: Arc<VideoSyncState>,
-        status: Arc<AudioStatus>,
-        fallback_height: u32,
-    },
-}
-
 pub struct Player {
-    backend: PlayerBackend,
+    #[cfg(windows)]
+    shared: Arc<Shared>,
+    #[cfg(windows)]
+    status: Arc<AudioStatus>,
+    height: u32,
 }
 
 impl Player {
     pub fn start<H>(stream: VideoStream, _http: H, status: Arc<AudioStatus>) -> Self {
+        let height = stream.height;
         #[cfg(windows)]
-        if stream.init_end > 0 && stream.index.1 > stream.index.0 {
-            let height = stream.height;
-            let fallback_stream = stream.clone();
+        {
             let shared = Arc::new(Shared::default());
-            let s = shared.clone();
-            let clock = status.clone();
-            std::thread::Builder::new()
-                .name("yourust-video-fmp4".into())
-                .spawn(move || {
-                    if let Err(e) = run_fmp4(&stream, &clock, &s) {
-                        log::warn!("video fmp4 decoder stopped: {e:#}");
-                        s.failed.store(true, Ordering::Relaxed);
-                    }
-                })
-                .ok();
-            return Self {
-                backend: PlayerBackend::Fmp4 {
-                    shared,
-                    status,
-                    height,
-                    fallback: Mutex::new(Fmp4Fallback::Pending(Box::new(fallback_stream))),
-                },
-            };
-        }
-
-        let fallback_height = stream.height;
-        let (decoder, sync) = spawn_mpv_decoder(stream, &status);
-        Self {
-            backend: PlayerBackend::Mpv {
-                decoder,
-                sync,
+            if stream.init_end > 0 && stream.index.1 > stream.index.0 {
+                let s = shared.clone();
+                let clock = status.clone();
+                std::thread::Builder::new()
+                    .name("yourust-video-fmp4".into())
+                    .spawn(move || {
+                        if let Err(e) = run_fmp4(&stream, &clock, &s) {
+                            log::warn!("video fmp4 decoder stopped: {e:#}");
+                            s.failed.store(true, Ordering::Relaxed);
+                        }
+                    })
+                    .ok();
+            } else {
+                shared.failed.store(true, Ordering::Relaxed);
+            }
+            Self {
+                shared,
                 status,
-                fallback_height,
-            },
+                height,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = status;
+            Self { height }
         }
     }
 
     pub fn height(&self) -> u32 {
-        match &self.backend {
-            #[cfg(windows)]
-            PlayerBackend::Fmp4 {
-                height, fallback, ..
-            } => {
-                if let Ok(fb) = fallback.lock()
-                    && let Fmp4Fallback::Active { decoder, .. } = &*fb
-                {
-                    let h = decoder.height();
-                    if h > 0 {
-                        return h;
-                    }
-                }
-                *height
-            }
-            PlayerBackend::Mpv {
-                decoder,
-                fallback_height,
-                ..
-            } => {
-                let h = decoder.height();
-                if h > 0 { h } else { *fallback_height }
-            }
-        }
+        self.height
     }
 
     pub fn take_due(&self) -> Option<Frame> {
-        match &self.backend {
-            #[cfg(windows)]
-            PlayerBackend::Fmp4 {
-                shared,
-                status,
-                fallback,
-                ..
-            } => {
-                if shared.failed.load(Ordering::Relaxed) {
-                    let mut fb = fallback.lock().unwrap();
-                    if matches!(&*fb, Fmp4Fallback::Pending(_))
-                        && let Fmp4Fallback::Pending(stream) =
-                            std::mem::replace(&mut *fb, Fmp4Fallback::Exhausted)
-                    {
-                        log::info!("video fmp4 failed; falling back to libmpv2");
-                        let (decoder, sync) = spawn_mpv_decoder(*stream, status);
-                        *fb = Fmp4Fallback::Active { decoder, sync };
-                    }
-                    if let Fmp4Fallback::Active { decoder, sync } = &*fb {
-                        return take_mpv_frame(decoder, sync, status);
-                    }
-                    return None;
-                }
-
-                let now = status.position_smooth().as_secs_f64();
-                let mut frames = shared.frames.lock().unwrap();
-                let mut due = None;
-                while frames.front().is_some_and(|f| f.pts <= now) {
-                    due = frames.pop_front();
-                }
-                if due.is_none()
-                    && (!shared.shown_any.load(Ordering::Relaxed)
-                        || !status.playing.load(Ordering::Relaxed))
-                    && frames.front().is_some_and(|f| f.pts <= now + 0.2)
-                {
-                    due = frames.pop_front();
-                }
-                drop(frames);
-                if due.is_some() {
-                    shared.shown_any.store(true, Ordering::Relaxed);
-                    shared.took();
-                }
-                due
+        #[cfg(windows)]
+        {
+            if self.shared.failed.load(Ordering::Relaxed) {
+                return None;
             }
-            PlayerBackend::Mpv {
-                decoder,
-                sync,
-                status,
-                ..
-            } => take_mpv_frame(decoder, sync, status),
+            let now = self.status.position_smooth().as_secs_f64();
+            let mut frames = self.shared.frames.lock().unwrap();
+            let mut due = None;
+            while frames.front().is_some_and(|f| f.pts <= now) {
+                due = frames.pop_front();
+            }
+            if due.is_none()
+                && (!self.shared.shown_any.load(Ordering::Relaxed)
+                    || !self.status.playing.load(Ordering::Relaxed))
+                && frames.front().is_some_and(|f| f.pts <= now + 0.2)
+            {
+                due = frames.pop_front();
+            }
+            drop(frames);
+            if due.is_some() {
+                self.shared.shown_any.store(true, Ordering::Relaxed);
+                self.shared.took();
+            }
+            due
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 
     pub fn failed(&self) -> bool {
-        match &self.backend {
-            #[cfg(windows)]
-            PlayerBackend::Fmp4 {
-                shared, fallback, ..
-            } => {
-                if !shared.failed.load(Ordering::Relaxed) {
-                    return false;
-                }
-                match &*fallback.lock().unwrap() {
-                    Fmp4Fallback::Pending(_) => false,
-                    Fmp4Fallback::Active { decoder, .. } => decoder.failed(),
-                    Fmp4Fallback::Exhausted => true,
-                }
-            }
-            PlayerBackend::Mpv { decoder, .. } => decoder.failed(),
+        #[cfg(windows)]
+        {
+            self.shared.failed.load(Ordering::Relaxed)
+        }
+        #[cfg(not(windows))]
+        {
+            true
         }
     }
 }
@@ -1011,8 +885,8 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let PlayerBackend::Fmp4 { shared, .. } = &self.backend {
-            shared.stop();
+        {
+            self.shared.stop();
         }
     }
 }
@@ -1518,10 +1392,6 @@ mod tests {
             init_end: 740,
             index: (741, 1999),
             user_agent: None,
-            yt_dlp_path: None,
-            cookie_file: None,
-            ready_at: None,
-            fallback_url: None,
         };
         assert_eq!(
             fmp4_index_cache_key(&mk("rr1---sn-a")),

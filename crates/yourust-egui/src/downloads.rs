@@ -185,9 +185,33 @@ pub fn set_lyric_choice(
 pub fn lyrics_picked(_video_id: &str) {}
 pub fn lyrics_retimed(_video_id: &str) {}
 pub fn pick_folder(_ctx: &egui::Context) {}
-pub fn open_folder() {}
-pub fn open_dir(_dir: &Path) {}
-pub fn show_file(_path: &Path) {}
+pub fn open_folder() {
+    open_dir(&folder());
+}
+
+pub fn open_dir(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = crate::open::url(dir.as_os_str());
+}
+
+pub fn show_file(path: &Path) {
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let arg = format!("/select,{}", path.display());
+            if let Err(err) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
+                log::warn!("failed to open explorer for {}: {err}", path.display());
+                if let Some(parent) = path.parent() {
+                    open_dir(parent);
+                }
+            }
+            return;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        open_dir(parent);
+    }
+}
 pub fn show_list(_id: &str, _tracks: &[Track]) {}
 
 pub fn path(_video_id: &str) -> Option<PathBuf> {

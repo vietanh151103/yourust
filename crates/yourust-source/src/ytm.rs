@@ -245,14 +245,36 @@ impl<T: HttpTransport> YtmClient<T> {
     }
 
     fn post_innertube(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
-        self.post_innertube_with_limiter(url, payload, &self.limiter)
+        self.post_innertube_raw(url, payload, &self.limiter, true)
     }
 
-    fn post_innertube_with_limiter(
+    fn post_innertube_public(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
+        self.post_innertube_public_with_limiter(url, payload, &self.limiter)
+    }
+
+    fn post_innertube_public_with_limiter(
         &self,
         url: &str,
         payload: &Value,
         limiter: &RateLimiter,
+    ) -> Result<Value, SourceError> {
+        match self.post_innertube_raw(url, payload, limiter, true) {
+            Err(SourceError::AuthRequired) if self.auth_snapshot().is_some() => {
+                warn!(
+                    "InnerTube returned HTTP 401 for public endpoint {url}; retrying without auth"
+                );
+                self.post_innertube_raw(url, payload, limiter, false)
+            }
+            other => other,
+        }
+    }
+
+    fn post_innertube_raw(
+        &self,
+        url: &str,
+        payload: &Value,
+        limiter: &RateLimiter,
+        with_auth: bool,
     ) -> Result<Value, SourceError> {
         limiter.acquire();
 
@@ -267,21 +289,31 @@ impl<T: HttpTransport> YtmClient<T> {
             ("Accept-Language", accept_lang),
         ];
 
-        if let Some(auth) = self.auth_snapshot() {
-            header_owned.push(("Cookie", auth.cookie_header().to_string()));
-            header_owned.push(("X-Goog-AuthUser", "0".to_string()));
-            if let Some(pid) = self.page_id() {
-                header_owned.push(("X-Goog-PageId", pid));
-            }
-            if let Some(sapi_hdr) = auth.current_sapisidhash(ORIGIN) {
-                header_owned.push(("Authorization", sapi_hdr));
+        if with_auth {
+            if let Some(auth) = self.auth_snapshot() {
+                header_owned.push(("Cookie", auth.cookie_header().to_string()));
+                header_owned.push(("X-Goog-AuthUser", "0".to_string()));
+                if let Some(pid) = self.page_id() {
+                    header_owned.push(("X-Goog-PageId", pid));
+                }
+                if let Some(sapi_hdr) = auth.current_sapisidhash(ORIGIN) {
+                    header_owned.push(("Authorization", sapi_hdr));
+                }
             }
         }
 
         let headers: Vec<(&str, &str)> =
             header_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-        let body = serde_json::to_string(payload)?;
+        let body = if !with_auth && payload.pointer("/context/user").is_some() {
+            let mut stripped = payload.clone();
+            if let Some(ctx_obj) = stripped.get_mut("context").and_then(Value::as_object_mut) {
+                ctx_obj.remove("user");
+            }
+            serde_json::to_string(&stripped)?
+        } else {
+            serde_json::to_string(payload)?
+        };
         let resp = self.transport.post_json(url, &headers, &body)?;
         check_response_safety(resp.status, &resp.body)?;
         let parsed: Value = serde_json::from_str(&resp.body)?;
@@ -372,7 +404,7 @@ impl<T: HttpTransport> YtmClient<T> {
         if let (Some(p), Some(obj)) = (params_clean, payload.as_object_mut()) {
             obj.insert("params".to_string(), Value::String(p.to_string()));
         }
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = self.post_innertube_public(BROWSE_URL, &payload)?;
         let mut feed = parse_home_feed(&root);
         feed.from_cache = false;
         if let Err(err) = self.cache.put_json(namespace, &cache_key, ttl, &feed) {
@@ -406,7 +438,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "query": trimmed,
         });
-        let root = self.post_innertube(SEARCH_URL, &payload)?;
+        let root = self.post_innertube_public(SEARCH_URL, &payload)?;
         let mut results = parse_search_results(&root);
 
         let need_songs =
@@ -429,14 +461,14 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             });
             std::thread::scope(|s| {
                 let h_songs = s.spawn(|| {
-                    self.post_innertube_with_limiter(
+                    self.post_innertube_public_with_limiter(
                         SEARCH_URL,
                         &songs_payload,
                         &self.search_enrich_limiter,
                     )
                 });
                 let h_videos = s.spawn(|| {
-                    self.post_innertube_with_limiter(
+                    self.post_innertube_public_with_limiter(
                         SEARCH_URL,
                         &videos_payload,
                         &self.search_enrich_limiter,
@@ -458,7 +490,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                     "query": trimmed,
                     "params": SONGS_SEARCH_PARAMS,
                 });
-                Some(self.post_innertube_with_limiter(
+                Some(self.post_innertube_public_with_limiter(
                     SEARCH_URL,
                     &songs_payload,
                     &self.search_enrich_limiter,
@@ -472,7 +504,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                     "query": trimmed,
                     "params": VIDEO_SEARCH_PARAMS,
                 });
-                Some(self.post_innertube_with_limiter(
+                Some(self.post_innertube_public_with_limiter(
                     SEARCH_URL,
                     &videos_payload,
                     &self.search_enrich_limiter,
@@ -588,7 +620,11 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "query": trimmed,
             "params": params,
         });
-        let root = self.post_innertube(SEARCH_URL, &payload)?;
+        let root = if matches!(scope, SearchScope::Library | SearchScope::Uploads) {
+            self.post_innertube(SEARCH_URL, &payload)?
+        } else {
+            self.post_innertube_public(SEARCH_URL, &payload)?
+        };
         let mut results = parse_search_results(&root);
         results.from_cache = false;
         if let Err(err) = self
@@ -625,7 +661,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                 "continuation": trimmed,
             })
         };
-        let root = self.post_innertube(SEARCH_URL, &payload)?;
+        let root = self.post_innertube_public(SEARCH_URL, &payload)?;
         Ok(parse_search_page(&root))
     }
 
@@ -654,8 +690,11 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "input": query,
         });
-        let root =
-            self.post_innertube_with_limiter(SUGGEST_URL, &payload, &self.search_enrich_limiter)?;
+        let root = self.post_innertube_public_with_limiter(
+            SUGGEST_URL,
+            &payload,
+            &self.search_enrich_limiter,
+        )?;
         let parsed = parse_search_suggestions(&root);
         if let Some(ref key) = cache_key {
             if let Err(err) = self
@@ -712,7 +751,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
         let encoded_tok = percent_encode_query_component(trimmed);
         let cont_url =
             format!("{BROWSE_URL}&ctoken={encoded_tok}&continuation={encoded_tok}&type=next");
-        let root = self.post_innertube(&cont_url, &payload)?;
+        let root = self.post_innertube_public(&cont_url, &payload)?;
         let mut feed = parse_home_feed(&root);
         feed.from_cache = false;
         if let Err(err) = self
@@ -738,7 +777,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "browseId": "FEmusic_moods_and_genres",
         });
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = self.post_innertube_public(BROWSE_URL, &payload)?;
         let groups = parse_mood_groups(&root);
         if let Err(err) = self
             .cache
@@ -766,7 +805,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "browseId": "FEmusic_moods_and_genres_category",
             "params": trimmed,
         });
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = self.post_innertube_public(BROWSE_URL, &payload)?;
         let title = find_header_renderer(&root)
             .map(|h| collect_runs_text(h.get("title")))
             .unwrap_or_default();
@@ -804,7 +843,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "videoId": trimmed,
             "isAudioOnly": true,
         });
-        let next_root = self.post_innertube(NEXT_URL, &next_payload)?;
+        let next_root = self.post_innertube_public(NEXT_URL, &next_payload)?;
         let Some(browse_id) = find_related_browse_id(&next_root) else {
             let _ = self.cache.put_json(
                 "related",
@@ -818,7 +857,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "browseId": browse_id,
         });
-        let browse_root = self.post_innertube(BROWSE_URL, &browse_payload)?;
+        let browse_root = self.post_innertube_public(BROWSE_URL, &browse_payload)?;
         let sections = parse_home_feed(&browse_root).sections;
         if let Err(err) = self
             .cache
@@ -1029,7 +1068,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             }
             p
         };
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = self.post_innertube_public(BROWSE_URL, &payload)?;
         Ok(parse_artist_releases_page(&root))
     }
 
@@ -1398,7 +1437,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "videoId": trimmed,
         });
-        let root = self.post_innertube(PLAYER_URL, &payload)?;
+        let root = self.post_innertube_public(PLAYER_URL, &payload)?;
         let detail = parse_track_detail(trimmed, &root)?;
         if let Err(err) = self
             .cache
@@ -1425,7 +1464,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "browseId": trimmed,
         });
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = self.post_innertube_public(BROWSE_URL, &payload)?;
         let detail = parse_album_detail(trimmed, &root)?;
         if let Err(err) = self
             .cache
@@ -1458,7 +1497,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "browseId": trimmed,
         });
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = self.post_innertube_public(BROWSE_URL, &payload)?;
         let detail = parse_artist_detail(trimmed, &root)?;
         if let Err(err) = self
             .cache
@@ -1494,7 +1533,11 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "browseId": browse_id,
         });
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let root = if trimmed == "LM" {
+            self.post_innertube(BROWSE_URL, &payload)?
+        } else {
+            self.post_innertube_public(BROWSE_URL, &payload)?
+        };
         let detail = parse_playlist_detail(trimmed, "Playlist", &root);
         if let Err(err) = self
             .cache
@@ -1529,7 +1572,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "enablePersistentPlaylistPanel": true,
             "isAudioOnly": true,
         });
-        let root = self.post_innertube(NEXT_URL, &payload)?;
+        let root = self.post_innertube_public(NEXT_URL, &payload)?;
         let mut tracks = parse_radio_tracks(&root);
         if tracks.is_empty() || (tracks.len() == 1 && tracks[0].id.0 == trimmed) {
             let mix_payload = json!({
@@ -1539,7 +1582,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                 "enablePersistentPlaylistPanel": true,
                 "isAudioOnly": true,
             });
-            if let Ok(mix_root) = self.post_innertube(NEXT_URL, &mix_payload) {
+            if let Ok(mix_root) = self.post_innertube_public(NEXT_URL, &mix_payload) {
                 let mix_tracks = parse_radio_tracks(&mix_root);
                 if !mix_tracks.is_empty() {
                     tracks = mix_tracks;
@@ -1629,7 +1672,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "videoId": trimmed,
             "isAudioOnly": true,
         });
-        let next_root = self.post_innertube(NEXT_URL, &next_payload)?;
+        let next_root = self.post_innertube_public(NEXT_URL, &next_payload)?;
         let Some(browse_id) = find_lyrics_browse_id(&next_root) else {
             let _ = self
                 .cache
@@ -1641,7 +1684,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "browseId": browse_id,
         });
-        let browse_root = self.post_innertube(BROWSE_URL, &browse_payload)?;
+        let browse_root = self.post_innertube_public(BROWSE_URL, &browse_payload)?;
         let lyrics = extract_description_lyrics(&browse_root);
         if let Err(err) = self
             .cache
@@ -1683,7 +1726,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "enablePersistentPlaylistPanel": true,
             "isAudioOnly": true,
         });
-        let next_root = self.post_innertube(NEXT_URL, &next_payload)?;
+        let next_root = self.post_innertube_public(NEXT_URL, &next_payload)?;
         let mut result = parse_counterpart_from_next(trimmed, &next_root);
 
         if result.is_none() {
@@ -1703,7 +1746,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
                     "query": query,
                     "params": VIDEO_SEARCH_PARAMS,
                 });
-                let search_root = self.post_innertube(SEARCH_URL, &search_payload)?;
+                let search_root = self.post_innertube_public(SEARCH_URL, &search_payload)?;
                 let parsed_candidates = parse_search_results(&search_root);
                 let mut seen_ids = HashSet::new();
                 let mut candidates = Vec::with_capacity(
@@ -1830,7 +1873,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             "context": self.innertube_context(),
             "videoId": trimmed,
         });
-        let root = self.post_innertube(PLAYER_URL, &payload)?;
+        let root = self.post_innertube_public(PLAYER_URL, &payload)?;
         let desc = root
             .pointer("/videoDetails/shortDescription")
             .and_then(Value::as_str)
@@ -2389,6 +2432,9 @@ fn normalize_playlist_browse_id(raw: &str) -> String {
 fn check_response_safety(status: u16, body: &str) -> Result<(), SourceError> {
     if status == 429 {
         return Err(SourceError::RateLimited);
+    }
+    if status == 401 {
+        return Err(SourceError::AuthRequired);
     }
     let lower = body.to_ascii_lowercase();
     if status == 403
@@ -7586,6 +7632,112 @@ mod tests {
             .any(|(k, _)| k == "X-Goog-PageId"));
         let primary_body: Value = serde_json::from_str(&primary_req.body).expect("json");
         assert!(primary_body["context"].get("user").is_none());
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn radio_retries_anonymously_when_authenticated_request_returns_401() {
+        let cache_dir = temp_cache_dir("radio_401_fallback");
+        let radio_ok = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [{
+                                "tabRenderer": {
+                                    "content": {
+                                        "musicQueueRenderer": {
+                                            "content": {
+                                                "playlistPanelRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "seed1111111",
+                                                                "title": { "runs": [{ "text": "Seed Track" }] },
+                                                                "longBylineText": { "runs": [{ "text": "Artist A" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:00" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "playlistPanelVideoRenderer": {
+                                                                "videoId": "next2222222",
+                                                                "title": { "runs": [{ "text": "Next Track" }] },
+                                                                "longBylineText": { "runs": [{ "text": "Artist B" }] },
+                                                                "lengthText": { "runs": [{ "text": "3:30" }] }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 401,
+                body: r#"{"error":{"code":401,"message":"Request is missing required authentication credential."}}"#.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: radio_ok.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PAPISID\tSAPI3_VAL\n.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tLOGIN_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+        client.set_page_id(Some("12345678901234567890".to_string()));
+
+        let tracks = client
+            .get_radio_queue(&TrackId("seed1111111".to_string()))
+            .expect("radio should succeed after anon retry");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[1].id.0, "next2222222");
+
+        let captured = client.transport.captured();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].headers.iter().any(|(k, v)| k == "Authorization"
+            && v.contains("SAPISIDHASH ")
+            && v.contains("SAPISID3PHASH ")));
+        assert!(captured[0]
+            .headers
+            .iter()
+            .any(|(k, _)| k == "X-Goog-PageId"));
+        assert!(!captured[1].headers.iter().any(|(k, _)| k == "Cookie"));
+        assert!(!captured[1]
+            .headers
+            .iter()
+            .any(|(k, _)| k == "Authorization"));
+        assert!(!captured[1]
+            .headers
+            .iter()
+            .any(|(k, _)| k == "X-Goog-PageId"));
+        let retry_body: Value = serde_json::from_str(&captured[1].body).expect("retry json");
+        assert!(retry_body["context"].get("user").is_none());
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn authenticated_endpoint_maps_http_401_to_auth_required() {
+        let cache_dir = temp_cache_dir("auth_401_no_retry");
+        let transport = MockTransport::with_posts(vec![HttpResponse {
+            status: 401,
+            body: r#"{"error":{"code":401,"message":"Unauthorized"}}"#.to_string(),
+        }]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tSAPI_VAL\n";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+
+        let err = client.get_account_info().expect_err("should fail with 401");
+        assert!(matches!(err, SourceError::AuthRequired), "got {err:?}");
+        assert_eq!(client.transport.captured().len(), 1);
 
         let _ = fs::remove_dir_all(&cache_dir);
     }

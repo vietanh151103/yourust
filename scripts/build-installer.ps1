@@ -82,13 +82,11 @@ try {
     $UseInno = ($null -ne $ResolvedIscc)
 
     $AppExe = Join-Path $DistAbs "yourust-egui.exe"
-    $MpvDll = Join-Path $DistAbs "libmpv-2.dll"
     $WebViewDll = Join-Path $DistAbs "WebView2Loader.dll"
-    $YtDlpExe = Join-Path $DistAbs "yt-dlp.exe"
     $ConfigFile = Join-Path $DistAbs "config.example.toml"
     $IconFile = Join-Path $Root "crates\yourust-egui\assets\icon\icon.ico"
 
-    foreach ($req in @($AppExe, $MpvDll, $WebViewDll, $YtDlpExe, $ConfigFile, $IconFile)) {
+    foreach ($req in @($AppExe, $WebViewDll, $ConfigFile, $IconFile)) {
         if (-not (Test-Path $req)) {
             Write-Error "Missing required installer input: $req"
         }
@@ -102,9 +100,7 @@ try {
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
     Copy-Item $AppExe (Join-Path $StageDir "yourust-egui.exe")
-    Copy-Item $MpvDll (Join-Path $StageDir "libmpv-2.dll")
     Copy-Item $WebViewDll (Join-Path $StageDir "WebView2Loader.dll")
-    Copy-Item $YtDlpExe (Join-Path $StageDir "yt-dlp.exe")
     Copy-Item $ConfigFile (Join-Path $StageDir "config.example.toml")
     Copy-Item $IconFile (Join-Path $StageDir "yourust.ico")
 
@@ -120,7 +116,7 @@ Du an ca nhan, khong lien ket voi YouTube/Google (Not affiliated with YouTube or
 
 THU MUC CAI DAT:
 - Chay yourust-egui.exe hoac shortcut YouRust tren Desktop / Start Menu.
-- Thu muc nay da co san libmpv-2.dll, WebView2Loader.dll va yt-dlp.exe.
+- Phat am thanh/video native qua Windows Media Foundation + WASAPI (chi can WebView2Loader.dll di kem).
 $UninstallNote
 - Du lieu nguoi dung (%LOCALAPPDATA%\yourust va %APPDATA%\yourust) duoc giu lai khi go cai dat.
 "@

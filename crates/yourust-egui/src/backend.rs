@@ -1,5 +1,5 @@
 //! Backend adapter wiring `ytm-rs` UI requests to YouRust's existing backend crates
-//! (`yourust-source`, `yourust-lyrics`, `yourust-platform`, and `yourust-player`).
+//! (`yourust-source`, `yourust-lyrics`, and `yourust-platform`).
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -18,8 +18,8 @@ use yourust_platform::{
 use yourust_source::{
     AlbumDetail, AlbumId, AlbumSummary, ArtistDetail, ArtistId, ArtistSummary, AuthCookies,
     HomeFeed, HomeSection, HttpTransport, LikeStatus, MusicSource, PlaylistDetail, PlaylistId,
-    PlaylistSummary, ResolvedVideo, SearchResults as SourceSearchResults, SearchScope, SourceError,
-    Thumbnail, TrackId, TrackRating, TrackSummary, WinHttpTransport, YtmClient,
+    PlaylistSummary, SearchResults as SourceSearchResults, SearchScope, SourceError, Thumbnail,
+    TrackId, TrackRating, TrackSummary, WinHttpTransport, YtmClient,
 };
 
 use crate::art::Art;
@@ -2405,165 +2405,57 @@ impl Backend {
             }
         }
 
-        let yt_dlp_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("yt-dlp.exe")))
-            .filter(|p| p.exists())
-            .or_else(|| {
-                let local = PathBuf::from("bin").join("yt-dlp.exe");
-                local.exists().then_some(local)
-            });
-        let cookie_file = self
-            .cookie_guard
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|c| c.path().to_path_buf()));
-        let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let direct_fallback = match self
-            .stream_client
-            .resolve_video_fmp4_or_direct(&video_id, cap_h)
-        {
-            Ok(ResolvedVideo::Fmp4(fmp4)) => {
-                let now = Instant::now();
-                let ttl = yourust_player::parse_stream_ttl(&fmp4.url, now_unix);
-                let src = format!("innertube:{}", fmp4.client_name);
-                let itag = fmp4
-                    .itag
-                    .or_else(|| yourust_player::extract_stream_itag(&fmp4.url));
-                let mode = format!("fmp4-h264 ({}x{})", fmp4.width, fmp4.height);
-                Some((
-                    innertube::VideoStream {
-                        url: fmp4.url,
-                        width: fmp4.width,
-                        height: fmp4.height,
-                        init_end: fmp4.init_end,
-                        index: fmp4.index,
-                        user_agent: Some(fmp4.user_agent),
-                        yt_dlp_path: yt_dlp_path.clone(),
-                        cookie_file: cookie_file.clone(),
-                        ready_at: None,
-                        fallback_url: Some(watch_url.clone()),
-                    },
-                    Some(now + ttl),
-                    src,
-                    itag,
-                    mode,
-                ))
+        let fmp4 = match self.stream_client.resolve_video_fmp4(&video_id, cap_h) {
+            Ok(fmp4) => fmp4,
+            Err(e) => {
+                log::warn!("video fmp4 stream unavailable for {video_id}: {e}");
+                return Resp::VideoStream {
+                    video_id,
+                    max_height,
+                    stream: None,
+                };
             }
-            Ok(ResolvedVideo::Direct(direct))
-                if yourust_player::stream_activation_delay(&direct.stream_url, None).is_none() =>
-            {
-                let now = Instant::now();
-                let mut ttl = yourust_player::parse_stream_ttl(&direct.stream_url, now_unix);
-                if let Some(exp_in) = direct.expires_in_secs {
-                    let clamped = exp_in.saturating_sub(300).clamp(60, 7200);
-                    ttl = ttl.min(Duration::from_secs(clamped));
-                }
-                let src = format!("innertube:{}", direct.client_name);
-                let itag = direct
-                    .itag
-                    .or_else(|| yourust_player::extract_stream_itag(&direct.stream_url));
-                Some((
-                    innertube::VideoStream {
-                        url: direct.stream_url,
-                        width: 0,
-                        height: max_height,
-                        init_end: 0,
-                        index: (0, 0),
-                        user_agent: Some(direct.user_agent),
-                        yt_dlp_path: yt_dlp_path.clone(),
-                        cookie_file: cookie_file.clone(),
-                        ready_at: None,
-                        fallback_url: Some(watch_url.clone()),
-                    },
-                    Some(now + ttl),
-                    src,
-                    itag,
-                    "mpv".to_string(),
-                ))
-            }
-            _ => None,
         };
 
-        let (stream, expires_at, resolved_source, resolved_itag, resolved_mode) =
-            match direct_fallback {
-                Some(ok) => ok,
-                None => match yourust_player::resolve_video_only_via_yt_dlp(
-                    &video_id,
-                    cap_h,
-                    yt_dlp_path.as_deref(),
-                    "node",
-                    Some(&self.data_dir.join("ytdlp-cache")),
-                    cookie_file.as_deref(),
-                ) {
-                    Ok(yt) => {
-                        let yt_itag = yt.itag;
-                        (
-                            innertube::VideoStream {
-                                url: yt.stream_url,
-                                width: 0,
-                                height: max_height,
-                                init_end: 0,
-                                index: (0, 0),
-                                user_agent: yt.user_agent,
-                                yt_dlp_path,
-                                cookie_file,
-                                ready_at: yt.ready_at,
-                                fallback_url: Some(watch_url),
-                            },
-                            Some(yt.expires_at),
-                            "yt-dlp".to_string(),
-                            yt_itag,
-                            "mpv".to_string(),
-                        )
-                    }
-                    Err(_) => (
-                        innertube::VideoStream {
-                            url: watch_url,
-                            width: 0,
-                            height: max_height,
-                            init_end: 0,
-                            index: (0, 0),
-                            user_agent: None,
-                            yt_dlp_path,
-                            cookie_file,
-                            ready_at: None,
-                            fallback_url: None,
-                        },
-                        None,
-                        "ytdl_hook".to_string(),
-                        None,
-                        "mpv".to_string(),
-                    ),
-                },
-            };
+        let ttl = parse_stream_ttl(&fmp4.url, now_unix);
+        let expires_at = Instant::now() + ttl;
+        let itag = fmp4.itag.or_else(|| extract_stream_itag(&fmp4.url));
+        let stream = innertube::VideoStream {
+            url: fmp4.url,
+            width: fmp4.width,
+            height: fmp4.height,
+            init_end: fmp4.init_end,
+            index: fmp4.index,
+            user_agent: Some(fmp4.user_agent),
+        };
 
         log::info!(
-            "video stream resolved for {video_id}: mode={resolved_mode} source={resolved_source} max_height={cap_h} itag={}",
-            resolved_itag.map_or_else(|| "n/a".to_string(), |i| i.to_string())
+            "video stream resolved for {video_id}: mode=fmp4-h264 ({}x{}) source=innertube:{} max_height={cap_h} itag={}",
+            stream.width,
+            stream.height,
+            fmp4.client_name,
+            itag.map_or_else(|| "n/a".to_string(), |i| i.to_string())
         );
 
-        if let Some(exp) = expires_at {
-            let now = Instant::now();
-            if exp > now {
-                let mut cache = self.video_stream_cache.lock().unwrap();
-                cache.retain(|_, (_, e)| *e > now);
-                if cache.len() >= 16 {
-                    if let Some(oldest_k) = cache
-                        .iter()
-                        .min_by_key(|(_, (_, e))| *e)
-                        .map(|(k, _)| k.clone())
-                    {
-                        cache.remove(&oldest_k);
-                    }
+        let now = Instant::now();
+        if expires_at > now {
+            let mut cache = self.video_stream_cache.lock().unwrap();
+            cache.retain(|_, (_, e)| *e > now);
+            if cache.len() >= 16 {
+                if let Some(oldest_k) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, e))| *e)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_k);
                 }
-                cache.insert((video_id.clone(), cap_h), (stream.clone(), exp));
             }
+            cache.insert((video_id.clone(), cap_h), (stream.clone(), expires_at));
         }
 
         Resp::VideoStream {
@@ -2572,6 +2464,47 @@ impl Backend {
             stream: Some(stream),
         }
     }
+}
+
+fn parse_stream_ttl(url: &str, now_unix: u64) -> Duration {
+    let default = Duration::from_secs(3600);
+    let expire = url_param_u64(url, "expire").or_else(|| path_segment_u64(url, "expire"));
+    match expire {
+        Some(exp) => {
+            let remaining = exp.saturating_sub(now_unix).saturating_sub(300);
+            Duration::from_secs(remaining.clamp(60, 7200))
+        }
+        None => default,
+    }
+}
+
+fn extract_stream_itag(url: &str) -> Option<u32> {
+    url_param_u64(url, "itag")
+        .or_else(|| path_segment_u64(url, "itag"))
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn url_param_u64(url: &str, key: &str) -> Option<u64> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    for kv in query.split('&') {
+        if let Some((k, v)) = kv.split_once('=')
+            && k == key
+        {
+            return v.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn path_segment_u64(url: &str, key: &str) -> Option<u64> {
+    let path = url.split('?').next().unwrap_or(url);
+    let mut parts = path.split('/');
+    while let Some(part) = parts.next() {
+        if part == key {
+            return parts.next()?.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 pub fn compact(n: u64) -> String {
@@ -3102,5 +3035,26 @@ mod tests {
         assert!(!super::suggest_round_is_current(&latest, 2));
         assert!(super::suggest_round_is_current(&latest, 4));
         assert!(super::suggest_round_is_current(&latest, 5));
+    }
+
+    #[test]
+    fn parse_stream_ttl_and_itag_support_query_and_path() {
+        use std::time::Duration;
+        let q = "https://rr1.googlevideo.com/videoplayback?expire=2000&itag=136&clen=123";
+        assert_eq!(super::parse_stream_ttl(q, 500), Duration::from_secs(1200));
+        assert_eq!(super::extract_stream_itag(q), Some(136));
+
+        let p = "https://rr1.googlevideo.com/videoplayback/expire/1500/itag/140/source/youtube";
+        assert_eq!(super::parse_stream_ttl(p, 500), Duration::from_secs(700));
+        assert_eq!(super::extract_stream_itag(p), Some(140));
+
+        assert_eq!(
+            super::parse_stream_ttl("https://example.com/no-expire", 500),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            super::extract_stream_itag("https://example.com/no-itag"),
+            None
+        );
     }
 }

@@ -6,9 +6,14 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_FILTER: &str = "warn,yourust_egui=info,yourust_player=info";
+const DEFAULT_FILTER: &str = "warn,yourust_egui=info,yourust_source=info";
 const CURRENT_LOG: &str = "yourust.log";
 const PREVIOUS_LOG: &str = "yourust.prev.log";
+
+/// Returns the active log file path (`<data_dir>/yourust.log`).
+pub fn log_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join(CURRENT_LOG)
+}
 
 /// Initializes logging to both stderr (`env_logger`) and `<data_dir>/yourust.log`.
 pub fn init(data_dir: &Path) {
@@ -162,5 +167,11 @@ mod tests {
         assert!(cur_text.contains("session-2"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_path_points_to_yourust_log() {
+        let dir = PathBuf::from(r"C:\Temp\yourust-data");
+        assert_eq!(log_path(&dir), dir.join("yourust.log"));
     }
 }
