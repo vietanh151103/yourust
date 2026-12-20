@@ -15,9 +15,16 @@ use crate::stream::DownloadFailure;
 pub mod eq;
 pub mod limiter;
 #[cfg(windows)]
-mod mf_audio;
+pub(crate) mod mf_audio;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+pub(crate) use native::append_range_query as native_append_range_query;
+#[cfg(not(windows))]
+pub(crate) fn native_append_range_query(url: &str, from: u64, to: u64) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}range={from}-{to}")
+}
 pub mod reverb;
 pub mod spectrum;
 pub mod stereo;
@@ -391,6 +398,11 @@ impl AudioHandle {
 
     pub fn set_spectrum(&self, on: bool) {
         self.status.spectrum_on.store(on, Ordering::Relaxed);
+        if !on {
+            for bar in &self.status.spectrum {
+                bar.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn set_pause_fade(&self, on: bool) {

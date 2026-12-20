@@ -626,6 +626,10 @@ impl KeptDownload {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -949,6 +953,9 @@ pub struct Backend {
     video_stream_cache: Arc<Mutex<HashMap<(String, u32), (innertube::VideoStream, Instant)>>>,
     home_epoch: Arc<AtomicU64>,
     latest_suggest_round: Arc<AtomicU64>,
+    download_runs: Arc<Mutex<Vec<DownloadRun>>>,
+    download_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    download_batch_seq: Arc<AtomicU64>,
 }
 
 fn suggest_round_is_current(latest: &AtomicU64, round: u64) -> bool {
@@ -1051,6 +1058,9 @@ impl Backend {
             video_stream_cache: Arc::new(Mutex::new(HashMap::new())),
             home_epoch: Arc::new(AtomicU64::new(0)),
             latest_suggest_round: Arc::new(AtomicU64::new(0)),
+            download_runs: Arc::new(Mutex::new(Vec::new())),
+            download_cancels: Arc::new(Mutex::new(HashMap::new())),
+            download_batch_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -1089,15 +1099,21 @@ impl Backend {
 
     pub fn check_offline_playlist(
         &self,
-        _tracks: Vec<Track>,
-        _picked: Option<usize>,
-        _allow_song: bool,
-        _clean: bool,
+        tracks: Vec<Track>,
+        picked: Option<usize>,
+        allow_song: bool,
+        clean: bool,
     ) -> crossbeam_channel::Receiver<crate::downloads::CheckedPlaylist> {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let _ = tx.send(crate::downloads::CheckedPlaylist {
-            queue: None,
-            missing: HashSet::new(),
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let checked = tokio::task::spawn_blocking(move || {
+                crate::downloads::check_playback_queue(tracks, picked, allow_song, clean)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(checked);
+            wake();
         });
         rx
     }
@@ -1114,7 +1130,26 @@ impl Backend {
         self.send(req, None);
     }
 
-    pub fn cancel_downloads(&self, _key: &str) {}
+    pub fn cancel_downloads(&self, key: &str) {
+        if let Some(flag) = self
+            .download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        let snapshot = {
+            let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = runs.iter_mut().find(|r| r.key == key) {
+                r.cancelled = true;
+            }
+            runs.clone()
+        };
+        let _ = self.tx.send(Resp::Downloads(snapshot));
+        self.wake();
+    }
     pub fn warm_signed_in(&self) {}
 
     pub fn login_profile(&self) -> PathBuf {
@@ -1266,6 +1301,56 @@ impl Backend {
                 return;
             }
             Req::StageNext { .. } | Req::GaplessStarted { .. } => return,
+            Req::Download { track, for_video } => {
+                let track = track.clone();
+                let for_video = for_video.clone();
+                let _ = std::thread::Builder::new()
+                    .name("yourust-dl".into())
+                    .spawn(move || {
+                        let http = WinHttpTransport::new();
+                        let abort = AtomicBool::new(false);
+                        match this.download_track_to_disk(
+                            &http,
+                            &track,
+                            for_video.as_deref(),
+                            None,
+                            false,
+                            &abort,
+                        ) {
+                            Ok((path, _)) => {
+                                let _ = tx.send(Resp::Downloaded {
+                                    title: track.title,
+                                    path,
+                                });
+                            }
+                            Err(err) => {
+                                log::warn!("download failed for {}: {err}", track.id);
+                                let _ = tx.send(Resp::Error(format!("{what}: {err}")));
+                            }
+                        }
+                        wake();
+                    });
+                return;
+            }
+            Req::DownloadMany {
+                target,
+                title,
+                tracks,
+                confirmed,
+                kept,
+            } => {
+                let target = target.clone();
+                let title = title.clone();
+                let tracks = tracks.clone();
+                let confirmed = *confirmed;
+                let kept = kept.clone();
+                let _ = std::thread::Builder::new()
+                    .name("yourust-dl-batch".into())
+                    .spawn(move || {
+                        this.run_download_batch(target, title, tracks, confirmed, kept);
+                    });
+                return;
+            }
             Req::Home(_) => {
                 self.home_epoch.fetch_add(1, Ordering::AcqRel);
             }
@@ -1309,6 +1394,475 @@ impl Backend {
                 wake();
             }
         });
+    }
+
+    fn download_track_to_disk(
+        &self,
+        http: &WinHttpTransport,
+        track: &Track,
+        for_video: Option<&str>,
+        collection: Option<(&str, &str)>,
+        kept_only: bool,
+        abort: &AtomicBool,
+    ) -> Result<(PathBuf, bool), String> {
+        use std::io::Write;
+        const CHUNK_BYTES: u64 = 512 * 1024;
+
+        if abort.load(Ordering::Relaxed) {
+            return Err("cancelled".to_owned());
+        }
+        if let Some(existing) =
+            crate::downloads::has_verified_file(&track.id, !kept_only, for_video)
+        {
+            return Ok((existing, false));
+        }
+
+        let mut tried_clients: Vec<&'static str> = Vec::new();
+        let mut resolved: Option<(yourust_source::AudioFmp4Stream, Vec<u8>, String)> = None;
+        let mut last_err = String::from("no playable fMP4 AAC stream found");
+
+        while tried_clients.len() < 3 {
+            if abort.load(Ordering::Relaxed) {
+                return Err("cancelled".to_owned());
+            }
+            let stream = if tried_clients.is_empty() {
+                self.stream_client.resolve_audio_fmp4(&track.id)
+            } else {
+                self.stream_client
+                    .resolve_audio_fmp4_excluding(&track.id, &tried_clients)
+            };
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = e.to_string();
+                    break;
+                }
+            };
+            if !tried_clients.contains(&stream.client_name) {
+                tried_clients.push(stream.client_name);
+            }
+            let urls =
+                std::iter::once(stream.url.clone()).chain(crate::video::second_host(&stream.url));
+            let mut got_init = None;
+            for url in urls {
+                if abort.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_owned());
+                }
+                let range_url = crate::audio::native_append_range_query(&url, 0, stream.index.1);
+                let mut init_buf =
+                    Vec::with_capacity(usize::try_from(stream.index.1 + 1).unwrap_or(8_192));
+                let headers = [("User-Agent", stream.user_agent.as_str())];
+                match http.stream_bytes(&range_url, &headers, |chunk| {
+                    if abort.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    init_buf.extend_from_slice(chunk);
+                    true
+                }) {
+                    Ok(status)
+                        if (200..300).contains(&status)
+                            && init_buf.len() as u64 > stream.init_end =>
+                    {
+                        got_init = Some((init_buf, url));
+                        break;
+                    }
+                    Ok(status) => {
+                        last_err = format!("HTTP {status} for init+sidx");
+                        if status == 403 && stream.client_name == "VISIONOS" {
+                            self.stream_client.mark_visionos_audio_throttled();
+                        }
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+            if let Some((init_buf, effective_url)) = got_init {
+                resolved = Some((stream, init_buf, effective_url));
+                break;
+            }
+        }
+
+        let Some((stream, init_and_idx, effective_url)) = resolved else {
+            return Err(last_err);
+        };
+        let init_len = usize::try_from(stream.init_end + 1).unwrap_or(0);
+        let sidx_start = usize::try_from(stream.index.0).unwrap_or(init_len);
+        let sidx_end = usize::try_from(stream.index.1 + 1)
+            .unwrap_or(init_and_idx.len())
+            .min(init_and_idx.len());
+        if init_and_idx.len() < init_len || sidx_end <= sidx_start + 8 {
+            return Err("truncated fMP4 init/sidx response".to_owned());
+        }
+
+        let init_slice = &init_and_idx[..init_len];
+        let moov_body = crate::video::boxes(init_slice)
+            .find(|(kind, _)| *kind == b"moov")
+            .map(|(_, body)| body)
+            .ok_or_else(|| "missing moov box in audio init segment".to_owned())?;
+        #[cfg(windows)]
+        if crate::audio::mf_audio::parse_aac_track(moov_body).is_none() {
+            return Err("unsupported audio codec in moov (expected AAC)".to_owned());
+        }
+
+        let sidx_full = &init_and_idx[sidx_start..sidx_end];
+        let sidx_body = crate::video::boxes(sidx_full)
+            .find(|(kind, _)| *kind == b"sidx")
+            .map(|(_, body)| body)
+            .unwrap_or(&sidx_full[8..]);
+        let fragments = crate::video::parse_index(sidx_body, stream.index.1 + 1)
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| "failed to parse sidx fragment index".to_owned())?;
+        let last_frag = fragments[fragments.len() - 1];
+        let total_end = last_frag.offset + u64::from(last_frag.size) - 1;
+
+        let (target_path, list_folder) = crate::downloads::build_target_path(
+            &crate::downloads::folder(),
+            crate::downloads::per_list(),
+            collection,
+            track,
+        );
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create download dir {}: {e}", parent.display()))?;
+        }
+
+        let part_path = target_path.with_extension("m4a.part");
+        let write_result = (|| -> Result<(), String> {
+            let mut file = std::fs::File::create(&part_path)
+                .map_err(|e| format!("create {}: {e}", part_path.display()))?;
+            let header_end = usize::try_from(stream.index.1 + 1)
+                .unwrap_or(init_and_idx.len())
+                .min(init_and_idx.len());
+            file.write_all(&init_and_idx[..header_end])
+                .map_err(|e| format!("write header: {e}"))?;
+
+            let alt_url = crate::video::second_host(&effective_url);
+            let headers = [("User-Agent", stream.user_agent.as_str())];
+            let mut pos = stream.index.1 + 1;
+            while pos <= total_end {
+                if abort.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_owned());
+                }
+                let end = (pos + CHUNK_BYTES - 1).min(total_end);
+                let expected_len = usize::try_from(end - pos + 1).unwrap_or(0);
+                let mut chunk_ok = false;
+                let mut chunk_err = String::from("range download failed");
+                for url in std::iter::once(effective_url.as_str()).chain(alt_url.as_deref()) {
+                    let range_url = crate::audio::native_append_range_query(url, pos, end);
+                    let mut buf = Vec::with_capacity(expected_len);
+                    match http.stream_bytes(&range_url, &headers, |data| {
+                        if abort.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        buf.extend_from_slice(data);
+                        true
+                    }) {
+                        Ok(status) if (200..300).contains(&status) && buf.len() == expected_len => {
+                            file.write_all(&buf)
+                                .map_err(|e| format!("write chunk {pos}..={end}: {e}"))?;
+                            chunk_ok = true;
+                            break;
+                        }
+                        Ok(status) => {
+                            chunk_err = format!("HTTP {status} for bytes {pos}..={end}");
+                        }
+                        Err(e) => {
+                            chunk_err = e.to_string();
+                        }
+                    }
+                }
+                if !chunk_ok {
+                    return Err(chunk_err);
+                }
+                pos = end + 1;
+            }
+            file.flush().map_err(|e| format!("flush: {e}"))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+
+        if target_path.exists() {
+            let _ = std::fs::remove_file(&target_path);
+        }
+        std::fs::rename(&part_path, &target_path).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            format!("rename to {}: {e}", target_path.display())
+        })?;
+
+        let lyrics_mode = crate::downloads::file_lyrics();
+        if lyrics_mode != crate::downloads::FileLyrics::Off {
+            let query = TrackQuery {
+                track_id: Some(track.id.clone()),
+                title: track.title.clone(),
+                artist: track.artist_line(),
+                album: track.album.as_ref().map(|a| a.name.clone()),
+                duration_secs: track.duration,
+            };
+            if let Ok(Some(doc)) = self.lyrics.fetch(&query) {
+                crate::downloads::write_sidecar_lyrics(&target_path, lyrics_mode, track, &doc);
+            }
+        }
+
+        if let Some(thumb) = track.thumbs.last()
+            && let Ok((bytes, _)) = self.fetch_image(&thumb.url)
+        {
+            crate::downloads::save_cover(&track.id, &bytes);
+        }
+
+        let saved_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        crate::downloads::register_saved(
+            crate::downloads::DownloadEntry {
+                track: track.clone(),
+                path: target_path.clone(),
+                list_id: collection.map(|(id, _)| id.to_owned()),
+                list_folder,
+                kept_only,
+                saved_at_ms,
+                sidx_end: Some(stream.index.1),
+            },
+            for_video.map(str::to_owned),
+        );
+        log::info!(
+            "downloaded offline m4a: id={} path={} itag={:?}",
+            track.id,
+            target_path.display(),
+            stream.itag
+        );
+        Ok((target_path, true))
+    }
+
+    fn run_download_batch(
+        &self,
+        target: Option<Target>,
+        title: String,
+        tracks: Option<Vec<Track>>,
+        confirmed: bool,
+        kept: Option<KeptDownload>,
+    ) {
+        let collection_id = target.as_ref().and_then(|t| match t {
+            Target::Album(id) | Target::Playlist(id) => Some(id.clone()),
+            _ => None,
+        });
+        let resolved_tracks = match tracks {
+            Some(list) => list,
+            None => match &target {
+                Some(Target::Album(id)) => match self.ytm.get_album(&AlbumId(id.clone())) {
+                    Ok(detail) => detail.tracks.iter().map(map_track).collect(),
+                    Err(e) => {
+                        let _ = self.tx.send(Resp::Error(format!(
+                            "{}: {e}",
+                            crate::tr!("settings-download")
+                        )));
+                        self.wake();
+                        return;
+                    }
+                },
+                Some(Target::Playlist(id)) => {
+                    match self.ytm.get_playlist(&PlaylistId(id.clone())) {
+                        Ok(detail) => detail.tracks.iter().map(map_track).collect(),
+                        Err(e) => {
+                            let _ = self.tx.send(Resp::Error(format!(
+                                "{}: {e}",
+                                crate::tr!("settings-download")
+                            )));
+                            self.wake();
+                            return;
+                        }
+                    }
+                }
+                _ => Vec::new(),
+            },
+        };
+
+        if kept.as_ref().is_some_and(KeptDownload::is_cancelled) {
+            return;
+        }
+
+        let todo_count = resolved_tracks
+            .iter()
+            .filter(|t| !crate::downloads::is_listed(t))
+            .count();
+
+        if todo_count == 0 {
+            if let Some(k) = kept {
+                let _ = self.tx.send(Resp::KeptDownloadChecked(k));
+                self.wake();
+            } else if !resolved_tracks.is_empty() {
+                let key = collection_id.unwrap_or_else(|| {
+                    let seq = self.download_batch_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                    format!("batch-{seq}")
+                });
+                let total = resolved_tracks.len();
+                let mut snapshot = self
+                    .download_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                snapshot.push(DownloadRun {
+                    key,
+                    title,
+                    total,
+                    done: total,
+                    saved: 0,
+                    skipped: total,
+                    failed: Vec::new(),
+                    failed_ids: Vec::new(),
+                    cancelled: false,
+                    quiet: false,
+                    kept_as: None,
+                });
+                let _ = self.tx.send(Resp::Downloads(snapshot));
+                self.wake();
+            }
+            return;
+        }
+
+        if !confirmed && todo_count > 100 {
+            let _ = self.tx.send(Resp::ConfirmDownload {
+                target,
+                title,
+                tracks: resolved_tracks,
+                count: todo_count,
+                kept,
+            });
+            self.wake();
+            return;
+        }
+
+        let kept_as = kept.as_ref().map(|k| k.id.clone());
+        let quiet = kept.is_some();
+        if let Some(ref k) = kept {
+            let _ = self.tx.send(Resp::KeptDownloadChecked(k.clone()));
+            self.wake();
+        }
+
+        let key = kept_as
+            .clone()
+            .or_else(|| collection_id.clone())
+            .unwrap_or_else(|| {
+                let seq = self.download_batch_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                format!("batch-{seq}")
+            });
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), Arc::clone(&cancel_flag));
+
+        let total = resolved_tracks.len();
+        let initial_run = DownloadRun {
+            key: key.clone(),
+            title: title.clone(),
+            total,
+            done: 0,
+            saved: 0,
+            skipped: 0,
+            failed: Vec::new(),
+            failed_ids: Vec::new(),
+            cancelled: false,
+            quiet,
+            kept_as,
+        };
+        let initial_snapshot = {
+            let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+            runs.retain(|r| r.key != key);
+            runs.push(initial_run);
+            runs.clone()
+        };
+        let _ = self.tx.send(Resp::Downloads(initial_snapshot));
+        self.wake();
+
+        let http = WinHttpTransport::new();
+        let collection_ref = collection_id.as_deref().map(|id| (id, title.as_str()));
+        let kept_only = kept.is_some();
+
+        for track in &resolved_tracks {
+            if cancel_flag.load(Ordering::Relaxed)
+                || kept.as_ref().is_some_and(KeptDownload::is_cancelled)
+            {
+                let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = runs.iter_mut().find(|r| r.key == key) {
+                    r.cancelled = true;
+                    r.done = r.total;
+                }
+                break;
+            }
+            match self.download_track_to_disk(
+                &http,
+                track,
+                None,
+                collection_ref,
+                kept_only,
+                &cancel_flag,
+            ) {
+                Ok((_, newly_saved)) => {
+                    let snapshot = {
+                        let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(r) = runs.iter_mut().find(|r| r.key == key) {
+                            r.done += 1;
+                            if newly_saved {
+                                r.saved += 1;
+                            } else {
+                                r.skipped += 1;
+                            }
+                        }
+                        runs.clone()
+                    };
+                    let _ = self.tx.send(Resp::Downloads(snapshot));
+                    self.wake();
+                    if newly_saved {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                Err(err) => {
+                    if err == "cancelled" || cancel_flag.load(Ordering::Relaxed) {
+                        let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(r) = runs.iter_mut().find(|r| r.key == key) {
+                            r.cancelled = true;
+                            r.done = r.total;
+                        }
+                        break;
+                    }
+                    log::warn!("batch download failed for {}: {err}", track.id);
+                    let snapshot = {
+                        let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(r) = runs.iter_mut().find(|r| r.key == key) {
+                            r.done += 1;
+                            r.failed.push(track.title.clone());
+                            r.failed_ids.push(track.id.clone());
+                        }
+                        runs.clone()
+                    };
+                    let _ = self.tx.send(Resp::Downloads(snapshot));
+                    self.wake();
+                }
+            }
+        }
+
+        // Send final snapshot with finished run so UI displays summary toast, then remove from active list.
+        let final_snapshot = {
+            let mut runs = self.download_runs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = runs.iter_mut().find(|r| r.key == key) {
+                r.done = r.total;
+            }
+            let snap = runs.clone();
+            runs.retain(|r| r.key != key);
+            snap
+        };
+        self.download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        let _ = self.tx.send(Resp::Downloads(final_snapshot));
+        self.wake();
     }
 
     fn cache_tracks(&self, tracks: &[Track]) {
@@ -1790,6 +2344,11 @@ impl Backend {
                 if let Ok(Some(doc)) = self.lyrics.fetch(&query) {
                     sources.push(map_lyrics_doc(doc));
                 }
+                if sources.is_empty()
+                    && let Some(doc) = crate::downloads::read_sidecar_lyrics(&track.id)
+                {
+                    sources.push(map_lyrics_doc(doc));
+                }
                 Ok(Some(Resp::Lyrics {
                     video_id: track.id,
                     lyrics: LyricsSet { sources },
@@ -2245,6 +2804,18 @@ impl Backend {
                     .get_playlists_containing_track(&TrackId(video_id.clone()))
                     .ok();
                 Ok(Some(Resp::PlaylistsWith { video_id, ids }))
+            }
+            Req::Delete { track } => {
+                let path = crate::downloads::delete_track(&track.id);
+                Ok(Some(Resp::Deleted {
+                    id: track.id,
+                    title: track.title,
+                    path,
+                }))
+            }
+            Req::KeptListed { kept, lists } => {
+                let ids = crate::downloads::relist_kept(kept, lists);
+                Ok((!ids.is_empty()).then_some(Resp::KeptDeleted(ids)))
             }
             _ => Ok(None),
         }

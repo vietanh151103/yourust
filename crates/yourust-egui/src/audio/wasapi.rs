@@ -576,6 +576,24 @@ impl NormFollower {
     }
 }
 
+/// Gain step per output frame for smooth pause/resume fading or crisp anti-click cut.
+pub(crate) fn fade_step_per_frame(sample_rate: u32, fading_in: bool, instant_pause: bool) -> f32 {
+    let sr = sample_rate.max(8_000) as f32;
+    if instant_pause {
+        1.0 / (0.005 * sr)
+    } else if fading_in {
+        1.0 / (0.140 * sr)
+    } else {
+        1.0 / (0.180 * sr)
+    }
+}
+
+/// Asymmetric attack/release envelope for reactive UI background pulse.
+pub(crate) fn smooth_level_envelope(prev: f32, target: f32) -> f32 {
+    let k = if target > prev { 0.55 } else { 0.18 };
+    (prev + (target - prev) * k).clamp(0.0, 1.0)
+}
+
 struct DspChain {
     eq: Eq,
     stereo: Stereo,
@@ -585,6 +603,7 @@ struct DspChain {
     norm: NormFollower,
     fade_gain: f32,
     vol_gain: f32,
+    level_env: f32,
     sample_rate: u32,
 }
 
@@ -603,6 +622,7 @@ impl DspChain {
             norm: NormFollower::new(sample_rate),
             fade_gain: 0.0,
             vol_gain: init_vol,
+            level_env: 0.0,
             sample_rate,
         }
     }
@@ -678,7 +698,7 @@ fn render_loop(
                     q.device_dirty = false;
                     q.device_id.clone()
                 });
-                let idle = !q.playing && dsp.fade_gain <= 0.0005;
+                let idle = !q.playing && (dsp.fade_gain <= 0.0005 || q.samples.len() < 2);
                 (false, switch, idle)
             }
         };
@@ -721,7 +741,11 @@ fn render_loop(
                 }
                 started_client = false;
             }
+            dsp.level_env = 0.0;
             status.level.store(0.0f32.to_bits(), Ordering::Relaxed);
+            for bar in &status.spectrum {
+                bar.store(0, Ordering::Relaxed);
+            }
             let (lock, cv) = &*state;
             let q = lock.lock().unwrap_or_else(|p| p.into_inner());
             if !q.shutdown && !q.playing && !q.device_dirty {
@@ -790,11 +814,8 @@ fn render_loop(
         };
         let instant_pause = status.instant_pause.load(Ordering::Relaxed);
         let spectrum_on = status.spectrum_on.load(Ordering::Relaxed);
-        let fade_step = if instant_pause {
-            1.0
-        } else {
-            1.0 / (0.015 * dsp.sample_rate as f32).max(1.0)
-        };
+        let fade_in_step = fade_step_per_frame(dsp.sample_rate, true, instant_pause);
+        let fade_out_step = fade_step_per_frame(dsp.sample_rate, false, instant_pause);
         let vol_alpha = 1.0 - (-1.0 / (0.012 * dsp.sample_rate as f32)).exp();
 
         let (notify_started, notify_finished, new_track_ms) = {
@@ -809,10 +830,17 @@ fn render_loop(
             let mut started_evt = None;
             let mut finished_evt = None;
             let mut peak_abs = 0.0f32;
+            let mut sum_sq = 0.0f32;
+            let mut meter_frames = 0u32;
             let mut consumed_any = false;
 
             for frame in out_slice.chunks_exact_mut(2) {
                 let target_fade = if q.playing { 1.0 } else { 0.0 };
+                let fade_step = if q.playing {
+                    fade_in_step
+                } else {
+                    fade_out_step
+                };
                 if (dsp.fade_gain - target_fade).abs() <= fade_step {
                     dsp.fade_gain = target_fade;
                 } else if dsp.fade_gain < target_fade {
@@ -826,17 +854,16 @@ fn render_loop(
                 let mut stereo_frame = if has_audio {
                     consumed_any = true;
                     let s = interpolate_stereo(&q.samples, q.phase);
-                    if q.playing {
-                        q.phase += step_src;
-                        let advance = q.phase as usize;
-                        if advance > 0 {
-                            let avail_frames = q.samples.len() / 2;
-                            let drain_frames = advance.min(avail_frames.saturating_sub(1).max(1));
-                            let drop_count = (drain_frames * 2).min(q.samples.len());
-                            q.samples.drain(..drop_count);
-                            q.phase -= drain_frames as f64;
-                            q.track_ms += (drain_frames as f64 * 1000.0) / f64::from(q.src_rate);
-                        }
+                    // Keep advancing through queued audio during pause fade-out so playback decays smoothly.
+                    q.phase += step_src;
+                    let advance = q.phase as usize;
+                    if advance > 0 {
+                        let avail_frames = q.samples.len() / 2;
+                        let drain_frames = advance.min(avail_frames.saturating_sub(1).max(1));
+                        let drop_count = (drain_frames * 2).min(q.samples.len());
+                        q.samples.drain(..drop_count);
+                        q.phase -= drain_frames as f64;
+                        q.track_ms += (drain_frames as f64 * 1000.0) / f64::from(q.src_rate);
                     }
                     s
                 } else {
@@ -858,18 +885,30 @@ fn render_loop(
                     stereo_frame[0] = dsp.limiter.process(stereo_frame[0] * norm_g, 0);
                     stereo_frame[1] = dsp.limiter.process(stereo_frame[1] * norm_g, 1);
 
+                    // Pre-volume post-DSP metering keeps Visualizer & Pulse vivid even at low volume.
+                    let meter_g = if target_vol > 1e-4 {
+                        dsp.fade_gain
+                    } else {
+                        0.0
+                    };
+                    let ml = stereo_frame[0] * meter_g;
+                    let mr = stereo_frame[1] * meter_g;
+                    peak_abs = peak_abs.max(ml.abs()).max(mr.abs());
+                    sum_sq += 0.5 * (ml * ml + mr * mr);
+                    meter_frames += 1;
+                    if spectrum_on {
+                        dsp.spectrum.push(ml, &status.spectrum);
+                        dsp.spectrum.push(mr, &status.spectrum);
+                    }
+
                     let total_g = dsp.fade_gain * dsp.vol_gain;
                     stereo_frame[0] *= total_g;
                     stereo_frame[1] *= total_g;
+                } else if spectrum_on {
+                    dsp.spectrum.push(0.0, &status.spectrum);
+                    dsp.spectrum.push(0.0, &status.spectrum);
                 }
 
-                peak_abs = peak_abs
-                    .max(stereo_frame[0].abs())
-                    .max(stereo_frame[1].abs());
-                if spectrum_on {
-                    dsp.spectrum.push(stereo_frame[0], &status.spectrum);
-                    dsp.spectrum.push(stereo_frame[1], &status.spectrum);
-                }
                 frame[0] = stereo_frame[0].clamp(-1.0, 1.0);
                 frame[1] = stereo_frame[1].clamp(-1.0, 1.0);
             }
@@ -886,9 +925,19 @@ fn render_loop(
                 cv.notify_all();
             }
 
+            let rms = if meter_frames > 0 {
+                (sum_sq / meter_frames as f32).sqrt()
+            } else {
+                0.0
+            };
+            let block_level = (0.65 * rms + 0.35 * peak_abs).clamp(0.0, 1.0);
+            dsp.level_env = smooth_level_envelope(dsp.level_env, block_level);
+            status
+                .level
+                .store(dsp.level_env.to_bits(), Ordering::Relaxed);
+
             ui_level_tick = ui_level_tick.wrapping_add(1);
             if ui_level_tick & 3 == 0 {
-                status.level.store(peak_abs.to_bits(), Ordering::Relaxed);
                 status
                     .norm_db
                     .store(dsp.norm.current_db(norm_mode).to_bits(), Ordering::Relaxed);
@@ -980,5 +1029,29 @@ mod tests {
             assert!(!d.id.is_empty());
             assert!(!d.name.is_empty());
         }
+    }
+
+    #[test]
+    fn fade_step_per_frame_distinguishes_smooth_pause_fade_and_instant_anticlick() {
+        let sr = 48_000;
+        let instant = fade_step_per_frame(sr, false, true);
+        let smooth_out = fade_step_per_frame(sr, false, false);
+        let smooth_in = fade_step_per_frame(sr, true, false);
+        assert!(instant > smooth_in);
+        assert!(smooth_in > smooth_out);
+        assert!(((1.0 / instant) - 240.0).abs() < 1.0);
+        assert!(((1.0 / smooth_in) - 6_720.0).abs() < 1.0);
+        assert!(((1.0 / smooth_out) - 8_640.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn smooth_level_envelope_attacks_faster_than_it_releases() {
+        let risen = smooth_level_envelope(0.0, 1.0);
+        let fallen = smooth_level_envelope(1.0, 0.0);
+        assert!((risen - 0.55).abs() < 1e-6);
+        assert!((fallen - 0.82).abs() < 1e-6);
+        assert!(risen > (1.0 - fallen));
+        assert_eq!(smooth_level_envelope(0.5, 5.0), 1.0);
+        assert!((smooth_level_envelope(0.5, -2.0) - 0.05).abs() < 1e-6);
     }
 }

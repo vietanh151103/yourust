@@ -2,6 +2,15 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.6] - 2026-12-20
+
+### Added
+- **Offline M4A (fMP4 AAC) + LRC/TXT Downloads (`EGUI-38`):** Full offline downloads manager with persistent index (`downloads.json`), per-album/playlist subfolders, Windows-safe filenames, cached offline cover art (`download-covers/`), sidecar `.lrc` (timed) / `.txt` (plain) lyrics with offline fallback, batch progress/cancel/cleanup, 100% offline local `.m4a` playback in `NativeAudioEngine` (`TrackSource::LocalFile`), and unlocked **Settings → Downloads** controls (`AAC (.m4a)` native-only).
+- **Audio Effects & Keep Screen On (`EGUI-39`):** Unlocked and wired **Visualizer**, **Pulse with the music**, **Headphone crossfeed** (auto-disabled when **Mono** is active), **Fade when pausing**, and Win32 `SetThreadExecutionState` **Keep screen on** (`awake.rs`) with zero new external crates.
+
+### Improved & Fixed
+- **Smooth Pause/Resume Fade & Pre-Volume Metering (`EGUI-39`):** Added `180 ms` pause fade-out / `140 ms` resume fade-in (`5 ms` anti-click cut when off) while keeping PCM playback advancing through the fade-out tail; moved `level` and `spectrum` metering post-DSP / pre-volume with an asymmetric attack/release envelope (`smooth_level_envelope`) so Visualizer and Pulse stay vivid even at low volume and reset cleanly to zero when paused or disabled.
+
 ## [0.2.5] - 2026-12-19
 
 ### Added

@@ -1,6 +1,9 @@
 //! Native Rust + WinHTTP + Windows Media Foundation AAC + WASAPI fMP4 audio streaming engine.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,9 +28,28 @@ const BATCH_FRAGMENTS: usize = 2;
 const RING_FETCH_THRESHOLD_FRAMES: usize = 48_000 * 2;
 
 #[derive(Clone)]
+enum TrackSource {
+    Remote {
+        stream_url: String,
+        user_agent: String,
+    },
+    LocalFile {
+        path: PathBuf,
+    },
+}
+
+impl TrackSource {
+    fn alt_url(&self) -> Option<String> {
+        match self {
+            Self::Remote { stream_url, .. } => second_host(stream_url),
+            Self::LocalFile { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct CachedTrackIndex {
-    stream_url: String,
-    user_agent: String,
+    source: TrackSource,
     client_name: &'static str,
     itag: Option<u32>,
     bitrate: u64,
@@ -334,7 +356,7 @@ fn stream_worker_loop(
                                 Ok(decoder) => {
                                     let secs = at.as_secs_f64();
                                     let frag_idx = fragment_at(&idx.fragments, secs);
-                                    let alt_url = second_host(&idx.stream_url);
+                                    let alt_url = idx.source.alt_url();
                                     let playing_now = !shared.paused.load(Ordering::Relaxed);
                                     let tried_clients = vec![idx.client_name];
                                     wasapi.reset_stream(
@@ -464,6 +486,7 @@ fn stream_worker_loop(
                 let err_msg = err.to_string();
                 let is_http_403 = err_msg.contains("HTTP 403");
                 let failed_client = track.index.client_name;
+                let was_local = matches!(track.index.source, TrackSource::LocalFile { .. });
                 let vid = track.video_id.clone();
                 let gen_id = track.generation;
                 if is_http_403 && failed_client == "VISIONOS" {
@@ -472,11 +495,17 @@ fn stream_worker_loop(
                 if is_http_403 && !track.started_audio {
                     client.mark_auth_stream_rejected();
                 }
-                warn!(
-                    "native fMP4 error from {failed_client} for {vid}: {err_msg}; trying alternate InnerTube profile"
-                );
+                if was_local {
+                    warn!(
+                        "local m4a read error for {vid}: {err_msg}; falling back to network stream"
+                    );
+                } else {
+                    warn!(
+                        "native fMP4 error from {failed_client} for {vid}: {err_msg}; trying alternate InnerTube profile"
+                    );
+                }
                 shared.evict_cached(&vid);
-                if !track.tried_clients.contains(&failed_client) {
+                if !was_local && !track.tried_clients.contains(&failed_client) {
                     track.tried_clients.push(failed_client);
                 }
                 let resume_secs = track
@@ -486,7 +515,11 @@ fn stream_worker_loop(
                     .max(0.0);
                 let mut switched = false;
                 while track.tried_clients.len() < 4 {
-                    let skip: Vec<&str> = track.tried_clients.clone();
+                    let skip: Vec<&str> = if was_local && track.tried_clients.is_empty() {
+                        vec!["LOCAL_M4A"]
+                    } else {
+                        track.tried_clients.clone()
+                    };
                     let Ok(Some(new_idx)) = prepare_track(
                         &client,
                         transport,
@@ -523,7 +556,7 @@ fn stream_worker_loop(
                     );
                     track.frag_idx = fragment_at(&new_idx.fragments, resume_secs);
                     track.seek_target_secs = Some(resume_secs);
-                    track.alt_url = second_host(&new_idx.stream_url);
+                    track.alt_url = new_idx.source.alt_url();
                     track.index = new_idx;
                     track.decoder = new_dec;
                     switched = true;
@@ -543,6 +576,100 @@ fn stream_worker_loop(
             }
         }
     }
+}
+
+/// Parses `moov` and `sidx` boxes from an offline fragmented MP4 `.m4a` file.
+fn parse_local_fmp4_index(path: &Path, sidx_end_hint: Option<u64>) -> Result<CachedTrackIndex> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    let max_header = file_len.min(4 * 1024 * 1024);
+    let initial = sidx_end_hint
+        .map(|e| e.saturating_add(1))
+        .unwrap_or(262_144)
+        .min(max_header);
+
+    let mut header = Vec::new();
+    let mut read_limit = initial;
+    let mut found_meta: Option<AudioTrackMeta> = None;
+    let mut found_frags: Option<Vec<Fragment>> = None;
+
+    loop {
+        if read_limit == 0 {
+            break;
+        }
+        header.resize(usize::try_from(read_limit).unwrap_or(0), 0);
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut header)?;
+
+        found_meta = None;
+        found_frags = None;
+        let mut at = 0usize;
+        let mut saw_moof_or_mdat = false;
+        while at + 8 <= header.len() {
+            let Some(size32) = crate::video::be32(&header, at) else {
+                break;
+            };
+            let size = usize::try_from(size32).unwrap_or(0);
+            if size < 8 {
+                break;
+            }
+            if at + size > header.len() {
+                break;
+            }
+            let kind = &header[at + 4..at + 8];
+            let body = &header[at + 8..at + size];
+            if kind == b"moov" {
+                found_meta = parse_aac_track(body);
+            } else if kind == b"sidx" {
+                let after = (at + size) as u64;
+                found_frags = parse_index(body, after).filter(|f| !f.is_empty());
+            } else if kind == b"moof" || kind == b"mdat" {
+                saw_moof_or_mdat = true;
+                break;
+            }
+            at += size;
+        }
+
+        if (found_meta.is_some() && found_frags.is_some())
+            || saw_moof_or_mdat
+            || read_limit >= max_header
+        {
+            break;
+        }
+        read_limit = (read_limit.saturating_mul(2)).min(max_header);
+    }
+
+    let meta = found_meta.ok_or_else(|| anyhow!("missing mp4a AAC moov box in local m4a"))?;
+    let fragments = found_frags.ok_or_else(|| anyhow!("missing sidx fragments in local m4a"))?;
+    let duration_ms = meta
+        .duration_secs
+        .map(|s| (s * 1000.0).round() as u64)
+        .or_else(|| {
+            let last = fragments.last()?;
+            let avg_dur = if fragments.len() >= 2 {
+                (last.start - fragments[0].start) / (fragments.len() - 1) as f64
+            } else {
+                0.0
+            };
+            Some(((last.start + avg_dur) * 1000.0).round() as u64)
+        });
+    let bitrate = duration_ms
+        .filter(|&ms| ms > 0)
+        .map(|ms| file_len.saturating_mul(8_000) / ms)
+        .unwrap_or(128_000);
+
+    Ok(CachedTrackIndex {
+        source: TrackSource::LocalFile {
+            path: path.to_path_buf(),
+        },
+        client_name: "LOCAL_M4A",
+        itag: None,
+        bitrate,
+        duration_ms,
+        meta,
+        fragments: Arc::new(fragments),
+        cached_at: Instant::now(),
+    })
 }
 
 fn prepare_track(
@@ -565,9 +692,37 @@ fn prepare_track(
         return Ok(Some(cached));
     }
 
-    let stream: AudioFmp4Stream = if !retry_skip_clients.is_empty() {
+    // Prefer verified local offline `.m4a` whenever available (0 network requests).
+    if retry_skip_clients.is_empty()
+        && let Some((local_path, sidx_end)) = crate::downloads::local_audio_for_playback(video_id)
+    {
+        match parse_local_fmp4_index(&local_path, sidx_end) {
+            Ok(entry) => {
+                if shared.active_gen.load(Ordering::Acquire) != generation
+                    || shared.seek_seq.load(Ordering::Acquire) != seek_seq
+                {
+                    return Ok(None);
+                }
+                shared.put_cached(video_id.to_string(), entry.clone());
+                return Ok(Some(entry));
+            }
+            Err(err) => {
+                warn!(
+                    "local m4a unreadable for {video_id} ({}): {err}; falling back to network",
+                    local_path.display()
+                );
+            }
+        }
+    }
+
+    let net_skip: Vec<&str> = retry_skip_clients
+        .iter()
+        .copied()
+        .filter(|&c| c != "LOCAL_M4A")
+        .collect();
+    let stream: AudioFmp4Stream = if !net_skip.is_empty() {
         client
-            .resolve_audio_fmp4_excluding(video_id, retry_skip_clients)
+            .resolve_audio_fmp4_excluding(video_id, &net_skip)
             .map_err(|e| format!("resolve_audio_fmp4_excluding: {e}"))?
     } else {
         client
@@ -623,8 +778,10 @@ fn prepare_track(
         .ok_or_else(|| "failed to parse audio sidx index".to_string())?;
 
     let entry = CachedTrackIndex {
-        stream_url: effective_url,
-        user_agent: stream.user_agent,
+        source: TrackSource::Remote {
+            stream_url: effective_url,
+            user_agent: stream.user_agent,
+        },
         client_name: stream.client_name,
         itag: stream.itag,
         bitrate: stream.bitrate,
@@ -698,9 +855,76 @@ fn stream_batch(
     };
     let batch_end = (batch_start + count).min(total);
     let gen_id = track.generation;
-    let user_agent = track.index.user_agent.clone();
     let fragments = Arc::clone(&track.index.fragments);
-    let primary = track.index.stream_url.clone();
+
+    // Offline local `.m4a`: read byte ranges directly from disk without WinHTTP.
+    if let TrackSource::LocalFile { ref path } = track.index.source {
+        if shared.active_gen.load(Ordering::Acquire) != gen_id
+            || shared.seek_seq.load(Ordering::Acquire) != seq
+        {
+            return Ok(BatchResult::Aborted);
+        }
+        let cur_start = track.frag_idx;
+        let first_frag = fragments[cur_start];
+        let last_frag = fragments[batch_end - 1];
+        let range_start = first_frag.offset;
+        let byte_len = usize::try_from(last_frag.offset + u64::from(last_frag.size) - range_start)
+            .context("local fragment batch size overflow")?;
+        let mut rx_buf = vec![0u8; byte_len];
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        file.seek(SeekFrom::Start(range_start))?;
+        file.read_exact(&mut rx_buf)?;
+        drop(file);
+
+        if shared.active_gen.load(Ordering::Acquire) != gen_id
+            || shared.seek_seq.load(Ordering::Acquire) != seq
+        {
+            return Ok(BatchResult::Aborted);
+        }
+
+        let mut samples_scratch: Vec<Sample> = Vec::with_capacity(256);
+        let mut pcm_scratch: Vec<f32> = Vec::with_capacity(8_192);
+        let mut consumed = 0usize;
+        let mut cursor_frag = cur_start;
+        while cursor_frag < batch_end {
+            let frag_len = fragments[cursor_frag].size as usize;
+            if rx_buf.len() < consumed + frag_len {
+                break;
+            }
+            let frag_bytes = &rx_buf[consumed..consumed + frag_len];
+            decode_fragment(
+                frag_bytes,
+                track,
+                &mut samples_scratch,
+                &mut pcm_scratch,
+                wasapi,
+                || {
+                    shared.active_gen.load(Ordering::Acquire) != gen_id
+                        || shared.seek_seq.load(Ordering::Acquire) != seq
+                },
+            )?;
+            consumed += frag_len;
+            cursor_frag += 1;
+            track.frag_idx = cursor_frag;
+            track.started_audio = true;
+            if shared.active_gen.load(Ordering::Acquire) != gen_id
+                || shared.seek_seq.load(Ordering::Acquire) != seq
+            {
+                return Ok(BatchResult::Aborted);
+            }
+        }
+        return Ok(BatchResult::Done);
+    }
+
+    let TrackSource::Remote {
+        ref stream_url,
+        ref user_agent,
+    } = track.index.source
+    else {
+        unreachable!()
+    };
+    let user_agent = user_agent.clone();
+    let primary = stream_url.clone();
     let alt = track.alt_url.clone();
     let urls = std::iter::once(primary).chain(alt);
     let mut last_err: Option<anyhow::Error> = None;
@@ -893,5 +1117,121 @@ mod tests {
             append_range_query("https://rr1.googlevideo.com/videoplayback", 1481, 65000),
             "https://rr1.googlevideo.com/videoplayback?range=1481-65000"
         );
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let len = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_synthetic_fmp4(frag_size: u32) -> Vec<u8> {
+        let ftyp = mp4_box(b"ftyp", b"dash\0\0\0\0iso6mp41");
+
+        // Minimal `mdhd` v0: version/flags(4) + ctime(4) + mtime(4) + timescale(4) + duration(4) + lang/predef(4)
+        let mut mdhd_body = vec![0u8; 24];
+        mdhd_body[12..16].copy_from_slice(&44_100u32.to_be_bytes());
+        mdhd_body[16..20].copy_from_slice(&88_200u32.to_be_bytes());
+        let mdhd = mp4_box(b"mdhd", &mdhd_body);
+
+        // Minimal `mp4a` AudioSampleEntry: reserved(6) + data_ref_idx(2) + reserved(8) + channels(2) + sample_size(2) + predef(4) + sample_rate_16_16(4) + esds
+        let mut mp4a_body = vec![0u8; 28];
+        mp4a_body[16..18].copy_from_slice(&2u16.to_be_bytes());
+        mp4a_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+        mp4a_body[24..28].copy_from_slice(&(44_100u32 << 16).to_be_bytes());
+        // `esds` FullBox with ES_Descriptor(0x03) -> DecoderConfigDescriptor(0x04) -> DecoderSpecificInfo(0x05, ASC=[0x12, 0x10])
+        let mut esds_body = vec![0, 0, 0, 0];
+        let dsi = [0x05, 0x02, 0x12, 0x10];
+        let mut dec = vec![0x04, (13 + dsi.len()) as u8];
+        dec.extend_from_slice(&[0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        dec.extend_from_slice(&dsi);
+        let mut es = vec![0x03, (3 + dec.len()) as u8, 0, 1, 0];
+        es.extend_from_slice(&dec);
+        esds_body.extend_from_slice(&es);
+        mp4a_body.extend_from_slice(&mp4_box(b"esds", &esds_body));
+        let mp4a = mp4_box(b"mp4a", &mp4a_body);
+
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&mp4a);
+        let stsd = mp4_box(b"stsd", &stsd_body);
+        let stbl = mp4_box(b"stbl", &stsd);
+        let minf = mp4_box(b"minf", &stbl);
+        // `hdlr` FullBox with handler_type = "soun" at offset 8..12.
+        let mut hdlr_body = vec![0u8; 24];
+        hdlr_body[8..12].copy_from_slice(b"soun");
+        let hdlr = mp4_box(b"hdlr", &hdlr_body);
+        let mut mdia_body = mdhd;
+        mdia_body.extend_from_slice(&hdlr);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = mp4_box(b"mdia", &mdia_body);
+        let trak = mp4_box(b"trak", &mdia);
+
+        // `trex` v0: version/flags(4) + track_id(4) + default_desc_idx(4) + default_duration(4) + default_size(4) + default_flags(4)
+        let mut trex_body = vec![0u8; 24];
+        trex_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        trex_body[12..16].copy_from_slice(&1024u32.to_be_bytes());
+        let mvex = mp4_box(b"mvex", &mp4_box(b"trex", &trex_body));
+
+        let mut moov_body = trak;
+        moov_body.extend_from_slice(&mvex);
+        let moov = mp4_box(b"moov", &moov_body);
+
+        // `sidx` v0 with 2 fragment references
+        let mut sidx_body = vec![0u8; 24 + 24];
+        sidx_body[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+        sidx_body[22..24].copy_from_slice(&2u16.to_be_bytes());
+        // ref 0
+        sidx_body[24..28].copy_from_slice(&frag_size.to_be_bytes());
+        sidx_body[28..32].copy_from_slice(&44_100u32.to_be_bytes());
+        // ref 1
+        sidx_body[36..40].copy_from_slice(&frag_size.to_be_bytes());
+        sidx_body[40..44].copy_from_slice(&44_100u32.to_be_bytes());
+        let sidx = mp4_box(b"sidx", &sidx_body);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ftyp);
+        file.extend_from_slice(&moov);
+        file.extend_from_slice(&sidx);
+        let moof_payload = vec![0u8; (frag_size as usize).saturating_sub(8)];
+        file.extend_from_slice(&mp4_box(b"moof", &moof_payload));
+        file.extend_from_slice(&mp4_box(b"mdat", &moof_payload));
+        file
+    }
+
+    #[test]
+    fn parse_local_fmp4_index_reads_synthetic_m4a_offline() {
+        let dir = std::env::current_dir()
+            .expect("cwd")
+            .join("target")
+            .join(format!("test-tmp-egui38-m4a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("synthetic.m4a");
+        let frag_size = 64u32;
+        let bytes = build_synthetic_fmp4(frag_size);
+        let expected_first_moof = bytes.len() - (frag_size as usize) * 2;
+        std::fs::write(&path, &bytes).expect("write synthetic m4a");
+
+        let idx = parse_local_fmp4_index(&path, Some((expected_first_moof - 1) as u64))
+            .expect("parse local fmp4 index");
+        assert!(matches!(idx.source, TrackSource::LocalFile { .. }));
+        assert_eq!(idx.client_name, "LOCAL_M4A");
+        assert_eq!(idx.meta.sample_rate, 44_100);
+        assert_eq!(idx.meta.channels, 2);
+        assert_eq!(idx.meta.audio_specific_config, vec![0x12, 0x10]);
+        assert_eq!(idx.fragments.len(), 2);
+        assert_eq!(idx.fragments[0].offset, expected_first_moof as u64);
+        assert_eq!(idx.fragments[0].size, frag_size);
+        assert_eq!(
+            idx.fragments[1].offset,
+            expected_first_moof as u64 + u64::from(frag_size)
+        );
+        assert_eq!(idx.duration_ms, Some(2_000));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

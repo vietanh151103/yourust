@@ -4436,17 +4436,14 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             );
         });
         divider(ui);
-        unavailable_setting(ui, |ui| {
-            setting_row(
-                ui,
-                tr!("settings-keep-screen-on"),
-                Some(tr!("settings-keep-screen-on-desc")),
-                |ui| {
-                    let mut off = false;
-                    toggle(ui, &mut off, tr!("settings-keep-screen-on"));
-                },
-            );
-        });
+        setting_row(
+            ui,
+            tr!("settings-keep-screen-on"),
+            Some(tr!("settings-keep-screen-on-desc")),
+            |ui| {
+                toggle(ui, &mut app.keep_screen_on, tr!("settings-keep-screen-on"));
+            },
+        );
     });
 }
 
@@ -4649,17 +4646,16 @@ fn settings_sound(app: &mut App, ui: &mut Ui) {
             },
         );
         divider(ui);
-        unavailable_setting(ui, |ui| {
-            setting_row(
-                ui,
-                tr!("settings-fade-when-pausing"),
-                Some(tr!("settings-fade-when-pausing-desc")),
-                |ui| {
-                    let mut off = false;
-                    toggle(ui, &mut off, tr!("settings-fade-when-pausing"));
-                },
-            );
-        });
+        setting_row(
+            ui,
+            tr!("settings-fade-when-pausing"),
+            Some(tr!("settings-fade-when-pausing-desc")),
+            |ui| {
+                if toggle(ui, &mut app.pause_fade, tr!("settings-fade-when-pausing")).changed() {
+                    app.audio.set_pause_fade(app.pause_fade);
+                }
+            },
+        );
         divider(ui);
         setting_row(
             ui,
@@ -4802,104 +4798,103 @@ fn settings_videos(app: &mut App, ui: &mut Ui) {
 
 /// Settings › Downloads.
 fn settings_downloads(app: &mut App, ui: &mut Ui) {
-    settings_section(
-        ui,
-        tr!("settings-downloads"),
-        None,
-        Some(unavailable_note()),
-        |ui| {
-            unavailable_setting(ui, |ui| {
-                let folder = crate::downloads::folder().display().to_string();
-                setting_row(ui, tr!("settings-download-folder"), Some(&folder), |ui| {
-                    let _ = pill(ui, tr!("settings-change"), None, false);
-                    ui.add_space(6.0);
-                    let _ = pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false);
-                });
-                divider(ui);
-                setting_row(
-                    ui,
-                    tr!("settings-download-liked"),
-                    Some(tr!("settings-download-liked-desc")),
-                    |ui| {
-                        let mut off = false;
-                        toggle(ui, &mut off, tr!("settings-download-liked"));
-                    },
-                );
-                divider(ui);
-                setting_row(
-                    ui,
-                    tr!("settings-kept-cleanup"),
-                    Some(tr!("settings-kept-cleanup-desc")),
-                    |ui| {
-                        let mut off = false;
-                        toggle(ui, &mut off, tr!("settings-kept-cleanup"));
-                    },
-                );
-                divider(ui);
-                setting_row(
-                    ui,
-                    tr!("settings-folder-per-list"),
-                    Some(tr!("settings-folder-per-list-desc")),
-                    |ui| {
-                        let mut off = false;
-                        toggle(ui, &mut off, tr!("settings-folder-per-list"));
-                    },
-                );
-                divider(ui);
-                use crate::downloads::FileLyrics;
-                let label = |m: FileLyrics| match m {
-                    FileLyrics::Synced => tr!("settings-file-lyrics-synced"),
-                    FileLyrics::Plain => tr!("settings-file-lyrics-plain"),
-                    FileLyrics::Off => tr!("settings-file-lyrics-off"),
-                };
-                setting_row(
-                    ui,
-                    tr!("settings-file-lyrics"),
-                    Some(tr!("settings-file-lyrics-desc")),
-                    |ui| {
-                        let now = crate::downloads::file_lyrics();
-                        let _ = dropdown_button(ui, label(now), 160.0, tr!("settings-file-lyrics"));
-                    },
-                );
-                divider(ui);
-                use crate::downloads::FileFormat;
-                let label = |f: FileFormat| match f {
-                    FileFormat::Aac => tr!("settings-file-format-aac"),
-                    FileFormat::Opus => tr!("settings-file-format-opus"),
-                };
-                let now = crate::downloads::format();
-                setting_row(
-                    ui,
-                    tr!("settings-file-format"),
-                    Some(tr!("settings-file-format-desc")),
-                    |ui| {
-                        let _ = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
-                    },
-                );
-                if now == FileFormat::Opus {
-                    divider(ui);
-                    let label = |only: bool| {
-                        if only {
-                            tr!("settings-no-opus-skip")
-                        } else {
-                            tr!("settings-no-opus-aac")
-                        }
-                    };
-                    let only = crate::downloads::opus_only();
-                    setting_row(
-                        ui,
-                        tr!("settings-no-opus"),
-                        Some(tr!("settings-no-opus-desc")),
-                        |ui| {
-                            let _ =
-                                dropdown_button(ui, label(only), 160.0, tr!("settings-no-opus"));
-                        },
-                    );
+    let note = tr!("settings-downloads-note");
+    settings_section(ui, tr!("settings-downloads"), Some(note), None, |ui| {
+        let folder = crate::downloads::folder().display().to_string();
+        setting_row(ui, tr!("settings-download-folder"), Some(&folder), |ui| {
+            if pill(ui, tr!("settings-change"), None, false).clicked() {
+                crate::downloads::pick_folder(ui.ctx());
+            }
+            ui.add_space(6.0);
+            if pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false).clicked() {
+                crate::downloads::open_folder();
+            }
+        });
+        divider(ui);
+        ui.add_enabled_ui(app.logged_in, |ui| {
+            setting_row(
+                ui,
+                tr!("settings-download-liked"),
+                Some(tr!("settings-download-liked-desc")),
+                |ui| {
+                    let mut on = app.keeps_downloaded(super::LIKED_MUSIC);
+                    if toggle(ui, &mut on, tr!("settings-download-liked")).changed() {
+                        app.keep_downloaded(super::LIKED_MUSIC, on);
+                    }
+                },
+            );
+        });
+        divider(ui);
+        setting_row(
+            ui,
+            tr!("settings-kept-cleanup"),
+            Some(tr!("settings-kept-cleanup-desc")),
+            |ui| {
+                let mut cleanup = crate::downloads::cleanup();
+                if toggle(ui, &mut cleanup, tr!("settings-kept-cleanup")).changed() {
+                    crate::downloads::set_cleanup(cleanup);
+                    if cleanup {
+                        app.relist_kept();
+                    }
                 }
-            });
-            let _ = app;
-        },
-    );
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
+            tr!("settings-folder-per-list"),
+            Some(tr!("settings-folder-per-list-desc")),
+            |ui| {
+                let mut per = crate::downloads::per_list();
+                if toggle(ui, &mut per, tr!("settings-folder-per-list")).changed() {
+                    crate::downloads::set_per_list(per);
+                }
+            },
+        );
+        divider(ui);
+        use crate::downloads::FileLyrics;
+        let label = |m: FileLyrics| match m {
+            FileLyrics::Synced => tr!("settings-file-lyrics-synced"),
+            FileLyrics::Plain => tr!("settings-file-lyrics-plain"),
+            FileLyrics::Off => tr!("settings-file-lyrics-off"),
+        };
+        setting_row(
+            ui,
+            tr!("settings-file-lyrics"),
+            Some(tr!("settings-file-lyrics-desc")),
+            |ui| {
+                let now = crate::downloads::file_lyrics();
+                let btn = dropdown_button(ui, label(now), 160.0, tr!("settings-file-lyrics"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 160.0);
+                    for mode in FileLyrics::ALL {
+                        if option_row(ui, label(mode), mode == now).clicked() {
+                            crate::downloads::set_file_lyrics(mode);
+                            ui.close();
+                        }
+                    }
+                });
+            },
+        );
+        divider(ui);
+        // Pure native Media Foundation playback supports AAC (.m4a) only without external decoders.
+        unavailable_setting(ui, |ui| {
+            use crate::downloads::FileFormat;
+            let label = |f: FileFormat| match f {
+                FileFormat::Aac => tr!("settings-file-format-aac"),
+                FileFormat::Opus => tr!("settings-file-format-opus"),
+            };
+            let now = crate::downloads::format();
+            setting_row(
+                ui,
+                tr!("settings-file-format"),
+                Some(tr!("settings-file-format-desc")),
+                |ui| {
+                    let _ = dropdown_button(ui, label(now), 160.0, tr!("settings-file-format"));
+                },
+            );
+        });
+    });
 }
 
 /// Settings › Storage: how much room the cache takes, and clearing it.
@@ -5555,29 +5550,27 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
             );
         }
         divider(ui);
-        unavailable_setting(ui, |ui| {
-            setting_row(
-                ui,
-                tr!("settings-pulse-with-the-music"),
-                Some(tr!("settings-pulse-with-the-music-desc")),
-                |ui| {
-                    let mut off = false;
-                    toggle(ui, &mut off, tr!("settings-pulse-with-the-music"));
-                },
-            );
-        });
+        setting_row(
+            ui,
+            tr!("settings-pulse-with-the-music"),
+            Some(tr!("settings-pulse-with-the-music-desc")),
+            |ui| {
+                toggle(
+                    ui,
+                    &mut app.reactive_bg,
+                    tr!("settings-pulse-with-the-music"),
+                );
+            },
+        );
         divider(ui);
-        unavailable_setting(ui, |ui| {
-            setting_row(
-                ui,
-                tr!("settings-visualizer"),
-                Some(tr!("settings-visualizer-desc")),
-                |ui| {
-                    let mut off = false;
-                    toggle(ui, &mut off, tr!("settings-visualizer"));
-                },
-            );
-        });
+        setting_row(
+            ui,
+            tr!("settings-visualizer"),
+            Some(tr!("settings-visualizer-desc")),
+            |ui| {
+                toggle(ui, &mut app.visualizer, tr!("settings-visualizer"));
+            },
+        );
         divider(ui);
         setting_row(
             ui,
@@ -7788,18 +7781,32 @@ fn stereo_settings(app: &mut App, ui: &mut Ui) {
     use crate::audio::stereo::Crossfeed;
     let before = app.stereo;
     // Nothing for it to do on mono: it's off (and shown off) until then.
-    unavailable_setting(ui, |ui| {
+    ui.add_enabled_ui(!app.stereo.mono, |ui| {
         setting_row(
             ui,
             tr!("settings-headphone-crossfeed"),
             Some(tr!("settings-headphone-crossfeed-desc")),
             |ui| {
-                let _ = dropdown_button(
+                let shown = if app.stereo.mono {
+                    Crossfeed::Off
+                } else {
+                    app.stereo.crossfeed
+                };
+                let btn = dropdown_button(
                     ui,
-                    Crossfeed::Off.label(),
+                    shown.label(),
                     120.0,
                     tr!("settings-headphone-crossfeed"),
                 );
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 120.0);
+                    for mode in Crossfeed::ALL {
+                        if option_row(ui, mode.label(), mode == app.stereo.crossfeed).clicked() {
+                            app.stereo.crossfeed = mode;
+                            ui.close();
+                        }
+                    }
+                });
             },
         );
     });
