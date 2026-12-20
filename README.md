@@ -2,7 +2,7 @@
 
 <img src="crates/yourust-egui/assets/icon/icon.png" width="72" height="72" alt="YouRust app icon">
 
-**YouRust 2.0.8 · Windows x64** · [Installer / Bộ cài](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.exe) · [SHA-256](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.sha256.txt) · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v2.0.8)
+**YouRust 0.2.9 · Windows x64** · [Installer / Bộ cài](https://github.com/vietanh151103/yourust/releases/download/v0.2.9/YouRust-Setup-x64.exe) · [SHA-256](https://github.com/vietanh151103/yourust/releases/download/v0.2.9/YouRust-Setup-x64.sha256.txt) · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v0.2.9)
 
 **English** ([read below](#english)) · **Tiếng Việt** ([đọc bên dưới](#tiếng-việt)) · [Screenshots / Ảnh chụp](#screenshots)
 

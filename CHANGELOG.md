@@ -11,9 +11,12 @@ All notable changes to **YouRust** are documented in this file.
 - **Hosting options** — Choose Internet or LAN/VPN when creating a room. LAN/VPN rooms run directly on the host device and use `IP:PORT#CODE` invitations. YouRust remembers the host's choice.
 
 ### Windows x64
+- Download the [installer](https://github.com/vietanh151103/yourust/releases/download/v0.2.9/YouRust-Setup-x64.exe) and its [SHA-256 checksum](https://github.com/vietanh151103/yourust/releases/download/v0.2.9/YouRust-Setup-x64.sha256.txt).
 - Install `YouRust-Setup-x64.exe` manually when switching from `2.0.8`. The updater treats `0.2.9` as an older version.
 
 ## [2.0.8] - 2026-12-20
+
+This release was published with an incorrect version number and withdrawn. Its changes are available in [v0.2.9](https://github.com/vietanh151103/yourust/releases/tag/v0.2.9).
 
 ### Added
 - **Automatic Discord Rich Presence** — YouRust includes its own Discord Application ID. With activity sharing enabled, Discord Desktop can display the song currently playing without per-user ID setup.
@@ -21,9 +24,6 @@ All notable changes to **YouRust** are documented in this file.
 
 ### Improved & Fixed
 - YouRust retries Rich Presence when Discord Desktop opens after playback starts. Discord acknowledgements and errors now appear in the application log.
-
-### Windows x64
-- Download the [installer](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.exe) and its [SHA-256 checksum](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.sha256.txt).
 
 ## [0.2.7] - 2026-12-20
 
