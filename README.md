@@ -34,7 +34,7 @@
 
 ## English
 
-**YouRust** (`yourust`) is a fast, lightweight, native Windows music player built in Rust — no Electron, ~60–70 MB active RAM, native audio/video playback, synchronized karaoke lyrics, and a Liquid Glass floating mini player.
+**YouRust** (`yourust`) is a fast, lightweight, native Windows Youtube music player built in Rust — no Electron, ~60–70 MB active RAM, native audio/video playback, synchronized karaoke lyrics, and a Liquid Glass floating mini player.
 
 > Personal project, **not affiliated with YouTube or Google**.
 
@@ -104,7 +104,7 @@ cargo build --release --locked -p yourust-egui
 
 ## Tiếng Việt
 
-**YouRust** (`yourust`) là ứng dụng nghe nhạc native, siêu nhẹ cho Windows viết bằng Rust — không dùng Electron, tiêu tốn ~60–70 MB RAM khi phát, hỗ trợ phát âm thanh/video mượt mà, karaoke lyrics đồng bộ và trình phát thu nhỏ Liquid Glass.
+**YouRust** (`yourust`) là ứng dụng nghe nhạc Youtube music native, siêu nhẹ cho Windows viết bằng Rust — không dùng Electron, tiêu tốn ~60–70 MB RAM khi phát, hỗ trợ phát âm thanh/video mượt mà, karaoke lyrics đồng bộ và trình phát thu nhỏ Liquid Glass.
 
 > Dự án cá nhân, **không liên kết với YouTube/Google** (Not affiliated with YouTube or Google).
 
