@@ -1,5 +1,9 @@
 # YouRust
 
+<img src="crates/yourust-egui/assets/icon/icon.png" width="72" height="72" alt="YouRust app icon">
+
+**YouRust 2.0.8 · Windows x64** · [Installer / Bộ cài](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.exe) · [SHA-256](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.sha256.txt) · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v2.0.8)
+
 **English** ([read below](#english)) · **Tiếng Việt** ([đọc bên dưới](#tiếng-việt)) · [Screenshots / Ảnh chụp](#screenshots)
 
 <a id="screenshots"></a>
@@ -36,20 +40,22 @@
 
 ### About YouRust
 
-- **Lightweight native architecture:** Built directly in Rust (`eframe`/`egui` + `libmpv2` + Windows WinRT/Win32 APIs), keeping idle CPU near 0% and active playback memory around ~60–70 MB.
-- **Fast YouTube Music playback & video support:** Direct InnerTube stream resolution with automatic `yt-dlp` fallback, gapless/crossfade/10-band EQ DSP, Music Video switching, and SponsorBlock segment skipping.
+- **Native Windows playback** — Rust desktop UI built with `eframe`/`egui`, with Media Foundation decoding and WASAPI audio output. YouTube Music streams resolve directly through InnerTube, with music video switching, 10-band EQ, and SponsorBlock.
 - **Synchronized Lyrics & Transliteration:** Multi-provider synced lyrics (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, plain YTM, and optional QQ/NetEase/Kugou), offline Chinese Pinyin & Korean Revised Romanization, and batch lyric translation.
 - **Liquid Glass Dynamic Mini Player:** Self-sizing single-line floating capsule (`38 px` tall) with in-place crossfading Latin-only lyrics that morphs smoothly via spring physics into a `444 × 286 px` glass control card on hover/click.
-- **Windows Integration & Self-Updater:** WebView2 in-app sign-in, Windows Credential Manager/DPAPI storage, System Media Transport Controls (SMTC), tray icon, global hotkeys, Discord Rich Presence, Last.fm scrobbling, and built-in background updates via GitHub Releases + Inno Setup.
+- **Offline downloads** — Save tracks as M4A with lyrics in LRC or TXT format and play them offline.
+- **Listening Together / Jam** — Sync playback with friends over LAN/VPN or through a [self-hosted relay](relay/README.md).
+- **Automatic Discord Rich Presence** — Show the current track when Discord Desktop is open and activity sharing is enabled. YouRust ships with a default Application ID.
+- **Windows integration and updates** — WebView2 sign-in, Credential Manager/DPAPI storage, SMTC, system tray, global hotkeys, Last.fm scrobbling, and updates via GitHub Releases and Inno Setup.
 
 ### Workspace Structure
 
 | Crate | Role |
 |---|---|
 | `yourust-egui` | Primary desktop UI (`egui`/`eframe`), 30+ themes, karaoke lyrics, video player, Liquid Glass mini player |
-| `yourust-app` | Minimalist original UI (`iced`, binary `yourust`), configuration, logging, `yt-dlp` CLI updater |
+| `yourust-app` | Legacy desktop UI (`iced`, binary `yourust`), configuration, logging, `yt-dlp` CLI updater |
 | `yourust-source` | `MusicSource` trait, InnerTube API client, and direct stream resolver |
-| `yourust-player` | Audio playback engine, 10-band EQ/DSP, and software video decoder wrapping `libmpv2` |
+| `yourust-player` | Legacy `libmpv2` playback engine, 10-band EQ/DSP, and software video decoder |
 | `yourust-lyrics` | Synced lyric providers, matching, LRC/TTML/QRC/KRC/YRC parsing, and disk cache |
 | `yourust-translit` | Offline Chinese (Pinyin) and Korean (Revised Romanization) transliteration |
 | `yourust-platform` | WebView2 login, Credential Manager/DPAPI, SMTC, system tray, hotkeys, single-instance, Discord RPC |
@@ -63,35 +69,34 @@
 
 ### Installation & Auto-Update
 
-Download **`YouRust-Setup-x64.exe`** (Inno Setup 7 installer) or the portable **`yourust-win-x64.zip`** from [GitHub Releases](https://github.com/vietanh151103/yourust/releases).
-- Installs per-user into `%LOCALAPPDATA%\Programs\YouRust` without Administrator privileges (or system-wide if elevated).
-- Includes built-in **Settings → About → Updates** verification (`SHA-256` checked) and silent in-place updates on restart.
+Download **`YouRust-Setup-x64.exe`** from the latest release. The **`YouRust-Setup-x64.sha256.txt`** asset provides the installer checksum. [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest)
+
+- The default per-user installation path is `%LOCALAPPDATA%\Programs\YouRust`. Select the all-users option in the installer for a system-wide installation.
+- Check for updates in **Settings → About → Updates**. YouRust verifies the installer with SHA-256 before updating.
 
 ### Requirements (From Source)
 
-- Place `libmpv-2.dll`, `yt-dlp.exe`, and `WebView2Loader.dll` in `bin/` before packaging, or alongside the `.exe` / in `PATH`. Binaries, archives (`bin/`, `dist/`, `*.dll`, `*.exe`, `*.zip`), and cookies/tokens are excluded from Git.
-- Ensure **Node.js** is in `PATH` if resolving cookie-authenticated streams with `yt-dlp` (`js_runtime = "node"`).
+- Place `WebView2Loader.dll` in `bin/` before packaging `yourust-egui`. Keep it beside the executable when running the portable build.
+- For the legacy `yourust-app` build, provide `libmpv-2.dll` and `yt-dlp.exe`. Use **Node.js** on `PATH` for cookie-authenticated `yt-dlp` streams with `js_runtime = "node"`.
+- Binaries, archives, and local credentials are listed in [`.gitignore`](.gitignore).
 
 ### Build, Package & Shortcuts
 
 ```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo test --workspace --offline
-cargo build --release --workspace --offline
+cargo build --release --locked -p yourust-egui
 
 # Package portable folder & ZIP (dist/yourust-win-x64)
-.\scripts\package-release.ps1 -Zip
+.\scripts\package-release.ps1 -SkipBuild -Zip
 
 # Build Inno Setup installer (dist/YouRust-Setup-x64.exe + .sha256.txt)
-.\scripts\build-installer.ps1
+.\scripts\build-installer.ps1 -SkipAppBuild -Mode Inno
 ```
 
 - `Ctrl+Shift+Space`: Play / Pause (global)
 - `Ctrl+Shift+Right` / `Ctrl+Shift+Left`: Next / Previous track (global)
 - `Ctrl+M`: Toggle Liquid Glass Mini Player
 - `Ctrl+K`: Command Palette · `Esc`: Collapse Now Playing
-- Update `yt-dlp.exe`: `.\yourust.exe --check-yt-dlp-update` / `.\yourust.exe --update-yt-dlp`
+- Update `yt-dlp.exe` in the legacy build with `.\yourust.exe --check-yt-dlp-update` or `.\yourust.exe --update-yt-dlp`.
 
 ---
 
@@ -105,20 +110,22 @@ cargo build --release --workspace --offline
 
 ### Giới thiệu (About)
 
-- **Kiến trúc native siêu nhẹ:** Xây dựng hoàn toàn bằng Rust (`eframe`/`egui` + `libmpv2` + Windows WinRT/Win32 API), giữ CPU idle gần 0% và RAM khi đang phát ở mức ~60–70 MB.
-- **Phát nhạc tức thì & Music Video:** Giải mã luồng trực tiếp qua InnerTube kèm dự phòng `yt-dlp`, hỗ trợ Equalizer 10 dải, đổi đầu ra âm thanh trực tiếp, chuyển Music Video và tự bỏ qua đoạn SponsorBlock.
+- **Phát nhạc native trên Windows** — Giao diện Rust với `eframe`/`egui`, giải mã qua Media Foundation và xuất âm thanh qua WASAPI. Phát trực tiếp từ YouTube Music qua InnerTube, hỗ trợ chuyển Music Video, EQ 10 dải và SponsorBlock.
 - **Lyrics đồng bộ & Phiên âm:** Hỗ trợ đa nguồn lời bài hát (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, plain YTM và tùy chọn QQ/NetEase/Kugou), phiên âm offline tiếng Trung (Pinyin) & tiếng Hàn (Revised Romanization) cùng dịch lời bài hát.
 - **Trình phát thu nhỏ Liquid Glass:** Con nhộng nổi cao `38 px` hiển thị lời **1 dòng** với crossfade mờ tại chỗ và tự co giãn độ rộng theo câu lời; rê chuột hoặc bấm để bung mượt thành thẻ điều khiển `444 × 286 px` bằng lò xo vật lý.
-- **Tích hợp Windows & Tự cập nhật:** Đăng nhập an toàn qua WebView2, lưu cookie bằng Credential Manager/DPAPI, hỗ trợ SMTC, khay hệ thống, phím tắt toàn cục, Discord Rich Presence, Last.fm và tự cập nhật từ GitHub Releases (`SHA-256` + Inno Setup).
+- **Tải nhạc để nghe offline** — Lưu bài hát dưới dạng M4A kèm lời LRC hoặc TXT và phát khi không có mạng.
+- **Cùng nghe / Jam** — Đồng bộ nhạc với bạn bè qua LAN/VPN hoặc [máy chủ trung chuyển tự triển khai](relay/README.md).
+- **Discord Rich Presence tự động** — Hiển thị bài đang nghe khi Discord Desktop đang mở và cho phép chia sẻ hoạt động. YouRust có sẵn Application ID mặc định.
+- **Tích hợp Windows và cập nhật** — Đăng nhập qua WebView2, lưu cookie bằng Credential Manager/DPAPI, hỗ trợ SMTC, khay hệ thống, phím tắt toàn cục, Last.fm và cập nhật qua GitHub Releases cùng Inno Setup.
 
 ### Cấu trúc workspace
 
 | Crate | Vai trò |
 |---|---|
 | `yourust-egui` | Giao diện desktop chính (`egui`/`eframe`), 30+ theme, karaoke lyrics, video player, mini player Liquid Glass |
-| `yourust-app` | Giao diện gốc tối giản (`iced`, binary `yourust`), cấu hình, logging, trình cập nhật `yt-dlp` |
+| `yourust-app` | Giao diện cũ (`iced`, tệp thực thi `yourust`), cấu hình, nhật ký và trình cập nhật `yt-dlp` |
 | `yourust-source` | Trait `MusicSource`, client API InnerTube và bộ giải mã luồng phát |
-| `yourust-player` | Module phát nhạc, EQ 10 dải/DSP và bộ giải mã khung hình video bọc `libmpv2` |
+| `yourust-player` | Bộ phát cũ dùng `libmpv2`, EQ 10 dải/DSP và bộ giải mã khung hình video |
 | `yourust-lyrics` | Đồng bộ, phân tích và cache lyric (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, tùy chọn QQ/NetEase/Kugou, plain YTM) |
 | `yourust-translit` | Phiên âm tiếng Trung (Pinyin) và tiếng Hàn (Revised Romanization) |
 | `yourust-platform` | WebView2 login, Credential Manager/DPAPI, SMTC, khay hệ thống, phím tắt, 1-instance, Discord RPC |
@@ -132,34 +139,34 @@ cargo build --release --workspace --offline
 
 ### Cài đặt & Tự cập nhật
 
-Tải **`YouRust-Setup-x64.exe`** (trình cài đặt Inno Setup 7) hoặc bản portable **`yourust-win-x64.zip`** tại [GitHub Releases](https://github.com/vietanh151103/yourust/releases).
-- Mặc định cài vào `%LOCALAPPDATA%\Programs\YouRust` không cần quyền Administrator, tự tạo lối tắt Desktop/Start Menu và hỗ trợ cập nhật tự động trong **Cài đặt → Giới thiệu → Cập nhật**.
+Tải **`YouRust-Setup-x64.exe`** từ bản phát hành mới nhất. Tệp **`YouRust-Setup-x64.sha256.txt`** chứa mã kiểm tra của bộ cài. [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest)
+
+- Thư mục cài đặt mặc định cho tài khoản hiện tại là `%LOCALAPPDATA%\Programs\YouRust`. Chọn cài cho mọi người dùng nếu muốn cài cho toàn máy.
+- Kiểm tra phiên bản mới tại **Cài đặt → Giới thiệu → Cập nhật**. YouRust kiểm tra SHA-256 của bộ cài trước khi cập nhật.
 
 ### Yêu cầu chạy thực tế (khi tự build)
 
-- Đặt `libmpv-2.dll`, `yt-dlp.exe` và `WebView2Loader.dll` vào thư mục `bin/` trước khi đóng gói hoặc cạnh file `.exe` / trong `PATH`. Các file nhị phân, thư viện DLL, gói nén (`bin/`, `dist/`, `*.dll`, `*.exe`, `*.zip`) và cookie/token không được đẩy lên Git.
-- Máy Windows cần có Node.js trong `PATH` nếu dùng `yt-dlp` giải stream kèm cookie (`js_runtime = "node"`).
+- Đặt `WebView2Loader.dll` vào `bin/` trước khi đóng gói `yourust-egui`. Khi chạy bản portable, để DLL này cạnh tệp thực thi.
+- Bản cũ `yourust-app` dùng `libmpv-2.dll` và `yt-dlp.exe`. Đặt **Node.js** trong `PATH` nếu `yt-dlp` cần phân giải luồng kèm cookie với `js_runtime = "node"`.
+- Git bỏ qua tệp nhị phân, gói nén và thông tin xác thực cục bộ theo [`.gitignore`](.gitignore).
 
 ### Build, đóng gói & phím tắt
 
 ```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo test --workspace --offline
-cargo build --release --workspace --offline
+cargo build --release --locked -p yourust-egui
 
 # Đóng gói bản portable & ZIP (dist/yourust-win-x64)
-.\scripts\package-release.ps1 -Zip
+.\scripts\package-release.ps1 -SkipBuild -Zip
 
 # Tạo bộ cài đặt Inno Setup (dist/YouRust-Setup-x64.exe + .sha256.txt)
-.\scripts\build-installer.ps1
+.\scripts\build-installer.ps1 -SkipAppBuild -Mode Inno
 ```
 
 - `Ctrl+Shift+Space`: Phát / Tạm dừng (toàn cục).
 - `Ctrl+Shift+Right` / `Ctrl+Shift+Left`: Bài tiếp / Bài trước (toàn cục).
 - `Ctrl+M`: Bật / Tắt trình phát thu nhỏ Liquid Glass.
 - `Ctrl+K`: Bảng lệnh nhanh · `Esc`: Thu gọn trang "Đang phát".
-- Kiểm tra / cập nhật `yt-dlp.exe` từ GitHub Releases (kèm kiểm tra SHA-256, chỉ chạy khi bạn gọi lệnh):
+- Kiểm tra hoặc cập nhật `yt-dlp.exe` cho bản cũ:
 
 ```powershell
 .\yourust.exe --check-yt-dlp-update
