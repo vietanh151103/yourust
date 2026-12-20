@@ -1097,6 +1097,10 @@ impl Backend {
         (self.wake)()
     }
 
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.wake.clone()
+    }
+
     pub fn check_offline_playlist(
         &self,
         tracks: Vec<Track>,

@@ -55,6 +55,8 @@ pub struct Session {
     next: Option<String>,
     /// The code typed on the page.
     code_input: String,
+    /// Optional relay server URL (`wss://...`); empty hosts directly over LAN / VPN.
+    pub relay: String,
     /// The name others see (saved); empty: the account's name.
     pub name: String,
     error: Option<String>,
@@ -137,13 +139,15 @@ fn my_name(app: &App) -> String {
         .unwrap_or_else(|| crate::tr!("jam-guest").to_owned())
 }
 
-/// A new session, keeping what the page holds (the typed code, the name).
+/// A new session, keeping what the page holds (the typed code, relay URL, the name).
 fn fresh(app: &mut App, created: bool) {
     let code_input = std::mem::take(&mut app.jam.code_input);
+    let relay = std::mem::take(&mut app.jam.relay);
     let name = std::mem::take(&mut app.jam.name);
     app.jam = Session {
         created,
         code_input,
+        relay,
         name,
         queue: true,
         load_ms: 800,
@@ -164,11 +168,12 @@ fn start_with(app: &mut App, code: String) {
     app.play_listed_upload();
 }
 
-pub fn join(app: &mut App, code: &str) {
-    let Some(code) = crate::jam::normalize_code(code) else {
+pub fn join(app: &mut App, raw_input: &str) {
+    let Some((code, parsed_ep)) = crate::jam::parse_join_input(raw_input) else {
         app.jam.error = Some(crate::tr!("jam-code-length").into());
         return;
     };
+    let endpoint_override = parsed_ep.or_else(crate::jam::take_pending_join_endpoint);
     if app.jam.conn.as_ref().is_some_and(|c| c.code == code) {
         return;
     }
@@ -177,7 +182,13 @@ pub fn join(app: &mut App, code: &str) {
     app.note_where_left();
     app.left_from = None;
     fresh(app, false);
-    app.jam.conn = Some(Jam::start(&app.backend, code, false, my_name(app)));
+    app.jam.conn = Some(Jam::start_with_endpoint(
+        &app.backend,
+        code,
+        false,
+        my_name(app),
+        endpoint_override,
+    ));
     app.play_listed_upload();
 }
 
@@ -1072,6 +1083,33 @@ fn lobby(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(
             ui,
+            crate::tr!("jam-relay"),
+            Some(crate::tr!("jam-relay-desc")),
+            |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(260.0, 36.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
+                let inner = rect.shrink2(vec2(12.0, 4.0));
+                let edit = ui.put(
+                    inner,
+                    egui::TextEdit::singleline(&mut app.jam.relay)
+                        .hint_text(
+                            RichText::new("LAN / VPN  |  wss://...").color(theme::text_faint()),
+                        )
+                        .font(theme::regular(13.0))
+                        .char_limit(200)
+                        .frame(egui::Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(inner.width()),
+                );
+                if edit.changed() {
+                    crate::jam::set_relay_url(&app.jam.relay);
+                }
+            },
+        );
+        divider(ui);
+        setting_row(
+            ui,
             crate::tr!("jam-host-session"),
             Some(crate::tr!("jam-host-desc")),
             |ui| {
@@ -1102,8 +1140,11 @@ fn lobby(app: &mut App, ui: &mut Ui) {
                 let edit = ui.put(
                     inner,
                     egui::TextEdit::singleline(&mut app.jam.code_input)
-                        .hint_text(RichText::new("ABC234").color(theme::text_faint()))
-                        .font(theme::semibold(16.0))
+                        .hint_text(
+                            RichText::new("ABC234  |  IP:PORT#ABC234").color(theme::text_faint()),
+                        )
+                        .font(theme::semibold(15.0))
+                        .char_limit(220)
                         .frame(egui::Frame::NONE)
                         .align(egui::Align2::LEFT_CENTER)
                         .desired_width(inner.width()),
@@ -1131,11 +1172,17 @@ fn lobby(app: &mut App, ui: &mut Ui) {
 }
 
 fn room(app: &mut App, ui: &mut Ui) {
-    let code = app
+    let (code, local_addr, share_ep) = app
         .jam
         .conn
         .as_ref()
-        .map(|c| c.code.clone())
+        .map(|c| {
+            (
+                c.code.clone(),
+                c.local_addr.clone(),
+                c.share_endpoint().map(str::to_owned),
+            )
+        })
         .unwrap_or_default();
     let host = app.jam.is_host();
     let status = if !app.jam.welcomed {
@@ -1166,6 +1213,10 @@ fn room(app: &mut App, ui: &mut Ui) {
                 .font(theme::bold(40.0))
                 .color(theme::text()),
         );
+        if let Some(addr) = &local_addr {
+            ui.add_space(4.0);
+            dim(ui, &format!("LAN / VPN: {addr}#{code}"));
+        }
         if let Some(s) = status {
             ui.horizontal(|ui| {
                 super::widgets::loader(ui);
@@ -1175,12 +1226,19 @@ fn room(app: &mut App, ui: &mut Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if pill(ui, crate::tr!("ui-copy-link"), Some(icon::LINK), true).clicked() {
-                app.share_pending = Some(crate::jam::share_link(&code));
+                app.share_pending = Some(crate::jam::share_link_with_relay(
+                    &code,
+                    share_ep.as_deref(),
+                ));
                 app.toast(crate::tr!("status-link-copied"));
             }
             ui.add_space(8.0);
             if pill(ui, crate::tr!("jam-copy-code"), Some(icon::COPY), false).clicked() {
-                app.share_pending = Some(code.clone());
+                let token = match &local_addr {
+                    Some(addr) => format!("{addr}#{code}"),
+                    None => code.clone(),
+                };
+                app.share_pending = Some(token);
                 app.toast(crate::tr!("jam-code-copied"));
             }
         });

@@ -2,6 +2,16 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.7] - 2026-12-20
+
+### Added
+- **Listening Together / Jam (`EGUI-41`):** Implemented full dual-mode room sync using native Windows WinHTTP WebSockets (`wss://` Relay + built-in RFC 6455 LAN/VPN `LocalRelay` on port `39472` with auto-fallback port) and zero new external crates. Added random 6-char room codes, flexible join parsing (`ABC234`, `IP:PORT#CODE`, `yourust://jam/CODE?r=...`), **Relay server** (`jam_relay`) UI setting, keepalive pings, bounded 3-attempt auto-reconnect, and late-join elapsed position sync.
+- **Self-Hostable Cloudflare Worker Relay (`EGUI-41`):** Added `relay/` (`wrangler.toml`, `src/worker.js`, `README.md`) using SQLite-backed Durable Objects compatible with the Cloudflare Workers Free Plan.
+
+### Improved & Fixed
+- **Vietnamese Jam Localization (`EGUI-41`):** Rewrote all entries in `locales/vi-VN/jam.ftl` into natural Vietnamese and added `jam-relay` / `jam-relay-desc` to both `en-US` and `vi-VN`.
+- **Clean Room Disconnect (`EGUI-41`):** Emitted `Event::Closed` immediately when the host ends a session and shortened writer-thread shutdown wait to `<= 250 ms`.
+
 ## [0.2.6] - 2026-12-20
 
 ### Added

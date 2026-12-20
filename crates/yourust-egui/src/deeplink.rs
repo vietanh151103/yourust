@@ -19,11 +19,11 @@ const RELAUNCH_FLAG: &str = "--relaunch";
 const EXIT_AFTER_FLAG: &str = "--exit-after";
 
 pub fn parse(arg: &str) -> Option<String> {
-    let raw = arg
-        .strip_prefix("ytm-rs://jam/")
-        .or_else(|| arg.strip_prefix("yourust://jam/"))
-        .or_else(|| arg.strip_prefix("https://grapedjuice.github.io/ytm-rs/jam/?c="));
-    raw.and_then(normalize)
+    let (code, relay) = crate::jam::parse_join_input(arg)?;
+    if let Some(ep) = relay {
+        crate::jam::set_pending_join_endpoint(Some(ep));
+    }
+    Some(code)
 }
 
 fn message(link: &Link, word: &str) -> String {
