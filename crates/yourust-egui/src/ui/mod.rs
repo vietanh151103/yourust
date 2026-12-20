@@ -1229,8 +1229,8 @@ impl App {
         let wgpu_renderer =
             crate::renderer::load(backend.data_dir()) == crate::renderer::Renderer::Wgpu;
         let disable_rtss = crate::rtss::load(backend.data_dir());
-        // Updates reinstall the shortcuts with the classic icon.
-        if app_icon != crate::appicon::CLASSIC {
+        // Windows and macOS ship the default icon. On Linux the launcher is updated here.
+        if app_icon != crate::appicon::DEFAULT_ICON || cfg!(target_os = "linux") {
             crate::appicon::sync_shortcuts(app_icon, backend.data_dir());
         }
         crate::downloads::init(

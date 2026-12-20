@@ -1,6 +1,11 @@
 // Embed theme covers, theme presets, and locales into yourust-egui.
+mod windows_icon;
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon/icon.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        windows_icon::generate();
+    }
     theme_covers();
     theme_presets();
     locales();

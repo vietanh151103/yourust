@@ -1,6 +1,6 @@
 //! Settings › App icon: alternative icons for the window, the tray and the Start menu,
-//! desktop and pinned taskbar shortcuts that launch this exe. The exe's own embedded
-//! icon (Explorer's file view) stays the classic one. On Linux, the app's menu entry
+//! desktop and pinned taskbar shortcuts that launch this exe. Explorer uses the
+//! embedded default icon. On Linux, the app's menu entry
 //! (its .desktop file), where the desktop takes the icon from. On macOS, the `.app`
 //! bundle's custom icon, which the Dock shows once the app quits.
 //!
@@ -17,7 +17,7 @@ pub struct Variant {
     ico: &'static [u8],
     /// A 128 px square of it filled to the edges, for a badge cut to a circle (Discord's
     /// card): the website serves the same file, at [`Variant::badge_url`].
-    pub badge: &'static [u8],
+    badge: Option<&'static [u8]>,
 }
 
 macro_rules! variant {
@@ -26,20 +26,22 @@ macro_rules! variant {
             id: $id,
             label: $label,
             ico: include_bytes!(concat!("../assets/icon/variants/", $id, ".ico")),
-            badge: include_bytes!(concat!("../site/badge/", $id, ".png")),
+            badge: Some(include_bytes!(concat!("../site/badge/", $id, ".png"))),
         }
     };
 }
 
 pub const CLASSIC: &str = "classic";
+pub const DEFAULT_ICON: &str = "yourust";
 
 pub static ALL: &[Variant] = &[
     Variant {
-        id: CLASSIC,
-        label: || crate::tr!("settings-app-icon-classic"),
+        id: DEFAULT_ICON,
+        label: || "YouRust",
         ico: include_bytes!("../assets/icon/icon.ico"),
-        badge: include_bytes!("../site/badge/classic.png"),
+        badge: None,
     },
+    variant!("classic", || crate::tr!("settings-app-icon-classic")),
     variant!("official", || "YT Music"),
     variant!("smilering", || crate::tr!("settings-app-icon-smile-ring")),
     variant!("gear", || crate::tr!("settings-app-icon-rust-gear")),
@@ -65,6 +67,10 @@ impl Variant {
 
     pub fn badge_url(&self) -> String {
         format!("{BADGE_BASE}{}.png", self.id)
+    }
+
+    pub fn badge(&self) -> &'static [u8] {
+        self.badge.unwrap_or_else(|| self.png(128))
     }
 
     /// The icon whose badge is at `url`.
@@ -115,8 +121,8 @@ impl Variant {
 
     /// Side, in px of the 256 px canvas, of the square the artwork is shrunk to for the Dock.
     fn dock_body(&self) -> u32 {
-        if self.id == CLASSIC {
-            CLASSIC_BODY
+        if matches!(self.id, CLASSIC | DEFAULT_ICON) {
+            PADDED_BODY
         } else {
             DOCK_BODY
         }
@@ -127,9 +133,8 @@ const ICON_CANVAS: u32 = 256;
 /// Apple's icon grid puts the body at about 80% of the canvas (824 of 1024 px); the other icons
 /// are full-bleed squares, so they shrink to this.
 const DOCK_BODY: u32 = 208;
-/// The classic logo is already padded inside its canvas and wider than tall (about 242 px of 256
-/// wide), so it shrinks by 0.85 to land at the same visible width as the others.
-const CLASSIC_BODY: u32 = 218;
+/// Icons with an existing transparent margin need a slightly larger inset body.
+const PADDED_BODY: u32 = 218;
 
 /// `img` shrunk to `body` px square and centered on a transparent canvas of its own size.
 fn inset(img: &image::RgbaImage, body: u32) -> image::RgbaImage {
@@ -295,7 +300,7 @@ mod shortcuts {
     /// How many shortcuts were changed.
     pub fn sync(v: &Variant, data_dir: &Path) -> anyhow::Result<usize> {
         let exe = std::env::current_exe()?;
-        let icon = if v.id == super::CLASSIC {
+        let icon = if v.id == super::DEFAULT_ICON {
             exe.clone()
         } else {
             super::icon_file(v, data_dir)?
@@ -347,7 +352,7 @@ mod shortcuts {
     /// Without admin rights an all-users Start menu shortcut can't change, and Windows
     /// shows its icon on the taskbar over the window's. A shortcut at the same place in
     /// the user's own Start menu takes its place, so give that one the icon, and remove
-    /// it again once the all-users one shows the right icon (always so for classic).
+    /// it again once the all-users one shows the right icon.
     fn per_user_copies(
         user: &Path,
         common: &Path,
@@ -428,7 +433,7 @@ mod shortcuts {
         // SAFETY: the buffer outlives the call, which is told its length.
         unsafe { link.GetIconLocation(&mut buf, &mut index)? };
         let current = from_wide(&buf);
-        // No icon of its own means the exe's, which is the classic one.
+        // No icon of its own means the exe's default icon.
         let showing = if current.as_os_str().is_empty() {
             exe.to_owned()
         } else {
@@ -534,7 +539,7 @@ mod shortcuts {
         }
 
         #[test]
-        fn a_stuck_all_users_shortcut_gets_a_copy_until_classic_is_back() {
+        fn a_stuck_all_users_shortcut_gets_a_copy_until_the_default_is_back() {
             let dir = scratch("copy");
             let (user, common) = (dir.join("user"), dir.join("common"));
             let (exe, icon) = (std::env::current_exe().unwrap(), dir.join("wave.ico"));
@@ -554,7 +559,7 @@ mod shortcuts {
             per_user_copies(&user, &common, &exe, &icon, &mut changed);
             assert!(changed.is_empty());
 
-            // Classic: the all-users shortcut is right again, so the copy goes.
+            // The all-users shortcut is right again, so the copy goes.
             per_user_copies(&user, &common, &exe, &exe, &mut changed);
             assert_eq!(changed, std::slice::from_ref(&own));
             assert!(!own.exists() && !own.parent().unwrap().exists());
@@ -589,7 +594,7 @@ mod shortcuts {
 }
 
 /// macOS: once the app quits, the Dock shows the icon of its `.app` bundle, so the chosen
-/// icon goes on the bundle as a custom icon (Classic takes it away). An update puts a new
+/// icon goes on the bundle as a custom icon (the default takes it away). An update puts a new
 /// bundle in place without it, so this also runs at launch.
 #[cfg(target_os = "macos")]
 mod shortcuts {
@@ -611,7 +616,7 @@ mod shortcuts {
         };
         let has_custom = bundle.join(CUSTOM_ICON).exists();
         let mark = data_dir.join(MARK);
-        if v.id == super::CLASSIC {
+        if v.id == super::DEFAULT_ICON {
             if !has_custom {
                 return Ok(0);
             }
@@ -968,7 +973,9 @@ mod tests {
         assert_eq!(w(v.png(16)), 16);
         assert_eq!(w(v.png(50)), 64);
         assert_eq!(w(v.png(300)), 256);
-        assert_eq!(get("nonsense").id, CLASSIC);
+        assert_eq!(get("").id, DEFAULT_ICON);
+        assert_eq!(get("nonsense").id, DEFAULT_ICON);
+        assert_eq!(get(CLASSIC).id, CLASSIC);
     }
 
     /// Width of the part of `img` that isn't transparent.
@@ -1006,13 +1013,14 @@ mod tests {
     const MACOS_ICON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon/icon-macos.png");
 
     fn macos_icon() -> image::RgbaImage {
-        inset(&get(CLASSIC).rgba(ICON_CANVAS).unwrap(), CLASSIC_BODY)
+        let icon = get(DEFAULT_ICON);
+        inset(&icon.rgba(ICON_CANVAS).unwrap(), icon.dock_body())
     }
 
-    /// The app bundle's icon (macos/bundle.sh) is the classic icon shrunk for the Dock, drawn
+    /// The app bundle's icon (macos/bundle.sh) is the default icon shrunk for the Dock, drawn
     /// ahead of time because `sips` can't be trusted to pad with transparency.
     #[test]
-    fn the_bundle_icon_is_the_classic_icon_inset_for_the_dock() {
+    fn the_bundle_icon_is_the_default_icon_inset_for_the_dock() {
         const REGENERATE: &str =
             "run `cargo test --locked -- --ignored regenerate_the_bundle_icon`";
         let made = image::open(MACOS_ICON)

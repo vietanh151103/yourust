@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+core::arch::global_asm!(include_str!(concat!(env!("OUT_DIR"), "/windows_icon.s")));
+
 #[macro_use]
 mod i18n;
 mod appicon;

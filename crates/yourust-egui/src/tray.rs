@@ -799,11 +799,13 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn create_hicon_succeeds_for_classic_icon() {
-        let hicon = win::create_hicon(crate::appicon::get(crate::appicon::CLASSIC))
-            .expect("classic bundled icon should produce an HICON");
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+    fn creates_hicon_for_the_default_and_classic_icons() {
+        for id in [crate::appicon::DEFAULT_ICON, crate::appicon::CLASSIC] {
+            let hicon = win::create_hicon(crate::appicon::get(id))
+                .unwrap_or_else(|| panic!("{id} icon should produce an HICON"));
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+            }
         }
     }
 }

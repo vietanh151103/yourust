@@ -1,7 +1,8 @@
 //! Discord Rich Presence UI configuration, card formatting, and Windows IPC worker.
 
+use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ pub const ICON: &str = "";
 
 const DISCORD_MIN_UPDATE_GAP: Duration = Duration::from_secs(4);
 const DISCORD_RECONNECT_GAP: Duration = Duration::from_secs(15);
+const YOURUST_APPLICATION_ID: &str = "1584164035341848698";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -376,28 +378,25 @@ fn parse_client_id_from_toml(text: &str) -> Option<String> {
 }
 
 fn resolve_client_id_from_dir(data_dir: &Path) -> Option<String> {
-    for var in ["YOURUST_DISCORD_CLIENT_ID", "YTM_DISCORD_CLIENT_ID"] {
-        if let Ok(val) = std::env::var(var)
-            && let Some(id) = digits_only(&val)
-        {
-            return Some(id);
-        }
-    }
     if let Ok(raw) = std::fs::read_to_string(data_dir.join("discord_client_id.txt"))
         && let Some(id) = digits_only(&raw)
     {
         return Some(id);
     }
-    if let Ok(raw) = std::fs::read_to_string(data_dir.join("config.toml"))
-        && let Some(id) = parse_client_id_from_toml(&raw)
-    {
-        return Some(id);
-    }
-    None
+    let config = std::fs::read_to_string(data_dir.join("config.toml")).ok()?;
+    parse_client_id_from_toml(&config)
 }
 
-pub fn resolve_client_id() -> Option<String> {
+fn resolve_client_id() -> String {
+    for var in ["YOURUST_DISCORD_CLIENT_ID", "YTM_DISCORD_CLIENT_ID"] {
+        if let Ok(val) = std::env::var(var)
+            && let Some(id) = digits_only(&val)
+        {
+            return id;
+        }
+    }
     resolve_client_id_from_dir(&crate::data_dir())
+        .unwrap_or_else(|| YOURUST_APPLICATION_ID.to_owned())
 }
 
 /// Converts a UI preview [`Card`] into a `yourust-platform` Discord IPC payload.
@@ -458,75 +457,20 @@ pub struct Discord {
 
 impl Discord {
     pub fn spawn() -> Option<Self> {
-        let client_id = resolve_client_id()?;
+        let client_id = resolve_client_id();
         let (tx, rx) = mpsc::channel::<Msg>();
         let thread = thread::Builder::new()
             .name("yourust-discord".to_owned())
             .spawn(move || {
-                let mut client: Option<DiscordRpcClient<std::fs::File>> = None;
-                let mut pending: Option<Option<Card>> = None;
-                let mut last_sent: Option<Instant> = None;
-                let mut last_connect_fail: Option<Instant> = None;
-
-                loop {
-                    let wait = match (&pending, last_sent) {
-                        (Some(_), Some(t)) => DISCORD_MIN_UPDATE_GAP.saturating_sub(t.elapsed()),
-                        (Some(_), None) => Duration::ZERO,
-                        (None, _) => Duration::from_secs(3600),
-                    };
-                    match rx.recv_timeout(wait) {
-                        Ok(Msg::Set(card)) => {
-                            pending = Some(card);
-                            while let Ok(next) = rx.try_recv() {
-                                match next {
-                                    Msg::Set(c) => pending = Some(c),
-                                    Msg::Stop => {
-                                        if let Some(mut c) = client {
-                                            let _ = c.set_activity(None);
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) => {}
-                    }
-
-                    let Some(next_card) = pending.take() else {
-                        continue;
-                    };
-                    if next_card.is_none() && client.is_none() {
-                        continue;
-                    }
-                    if client.is_none() {
-                        if last_connect_fail.is_some_and(|t| t.elapsed() < DISCORD_RECONNECT_GAP) {
-                            continue;
-                        }
-                        match DiscordRpcClient::connect(&client_id) {
-                            Ok(c) => client = Some(c),
-                            Err(err) => {
-                                log::debug!("Discord IPC not running: {err}");
-                                last_connect_fail = Some(Instant::now());
-                                continue;
-                            }
-                        }
-                    }
-
-                    let activity = next_card.as_ref().map(card_to_activity);
-                    if let Some(ref mut c) = client
-                        && let Err(err) = c.set_activity(activity.as_ref())
-                    {
-                        log::debug!("Discord IPC set_activity failed: {err}");
-                        client = None;
-                    }
-                    last_sent = Some(Instant::now());
-                }
-
-                if let Some(mut c) = client {
-                    let _ = c.set_activity(None);
-                }
+                let source = if client_id == YOURUST_APPLICATION_ID {
+                    "YouRust application ID"
+                } else {
+                    "custom application ID"
+                };
+                log::info!("Discord Rich Presence enabled ({source})");
+                run_worker(rx, DISCORD_RECONNECT_GAP, || {
+                    DiscordRpcClient::connect(&client_id)
+                });
             })
             .ok()?;
 
@@ -538,6 +482,85 @@ impl Discord {
 
     pub fn set(&self, card: Option<Card>) {
         let _ = self.tx.send(Msg::Set(card));
+    }
+}
+
+fn run_worker<S: Read + Write>(
+    rx: Receiver<Msg>,
+    reconnect_gap: Duration,
+    mut connect: impl FnMut() -> io::Result<DiscordRpcClient<S>>,
+) {
+    let mut client = None;
+    let mut pending = None;
+    let mut next_attempt = Instant::now();
+    let mut last_error = None;
+
+    'worker: loop {
+        let message = if pending.is_some() {
+            rx.recv_timeout(next_attempt.saturating_duration_since(Instant::now()))
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match message {
+            Ok(Msg::Set(card)) => {
+                pending = Some(card);
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        Msg::Set(card) => pending = Some(card),
+                        Msg::Stop => break 'worker,
+                    }
+                }
+                continue;
+            }
+            Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let Some(card) = pending.take() else { continue };
+        let connecting = client.is_none();
+        if connecting && card.is_some() {
+            match connect() {
+                Ok(connection) => client = Some(connection),
+                Err(err) => {
+                    report_rpc_error(&mut last_error, &err);
+                    pending = Some(card);
+                    next_attempt = Instant::now() + reconnect_gap;
+                    continue;
+                }
+            }
+        }
+
+        let Some(connection) = client.as_mut() else {
+            continue;
+        };
+        let activity = card.as_ref().map(card_to_activity);
+        match connection.set_activity(activity.as_ref()) {
+            Ok(()) => {
+                if connecting {
+                    log::info!("Discord accepted the Rich Presence activity");
+                }
+                last_error = None;
+                next_attempt = Instant::now() + DISCORD_MIN_UPDATE_GAP;
+            }
+            Err(err) => {
+                report_rpc_error(&mut last_error, &err);
+                client = None;
+                pending = card.map(Some);
+                next_attempt = Instant::now() + reconnect_gap;
+            }
+        }
+    }
+
+    if let Some(mut connection) = client {
+        let _ = connection.set_activity(None);
+    }
+}
+
+fn report_rpc_error(last_error: &mut Option<String>, error: &io::Error) {
+    let message = error.to_string();
+    if last_error.as_ref() != Some(&message) {
+        log::warn!("Discord Rich Presence update failed: {message}");
+        *last_error = Some(message);
     }
 }
 
@@ -553,6 +576,29 @@ impl Drop for Discord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct MockPipe {
+        replies: io::Cursor<Vec<u8>>,
+        frames: Sender<serde_json::Value>,
+    }
+
+    impl Read for MockPipe {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.replies.read(bytes)
+        }
+    }
+
+    impl Write for MockPipe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let payload = serde_json::from_slice(&bytes[8..]).unwrap();
+            self.frames.send(payload).unwrap();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn sample_presence() -> Presence {
         Presence {
@@ -573,6 +619,40 @@ mod tests {
             paused: false,
             jam: None,
         }
+    }
+
+    #[test]
+    fn sends_current_song_when_discord_opens_after_playback_starts() {
+        use yourust_platform::discord::encode_frame;
+
+        let (messages, rx) = mpsc::channel();
+        let (frames, received) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut attempts = 0;
+            run_worker(rx, Duration::from_millis(10), || {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                let mut replies = encode_frame(1, r#"{"cmd":"DISPATCH","evt":"READY"}"#);
+                replies.extend(encode_frame(1, r#"{"cmd":"SET_ACTIVITY","nonce":"1"}"#));
+                replies.extend(encode_frame(1, r#"{"cmd":"SET_ACTIVITY","nonce":"2"}"#));
+                let pipe = MockPipe {
+                    replies: io::Cursor::new(replies),
+                    frames: frames.clone(),
+                };
+                DiscordRpcClient::with_stream(pipe, YOURUST_APPLICATION_ID)
+            });
+        });
+
+        let card = Card::new(&sample_presence(), &Prefs::default());
+        messages.send(Msg::Set(Some(card))).unwrap();
+        let receive = || received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(receive()["client_id"], YOURUST_APPLICATION_ID);
+        assert_eq!(receive()["args"]["activity"]["details"], "What is Love?");
+        messages.send(Msg::Stop).unwrap();
+        assert!(receive()["args"]["activity"].is_null());
+        worker.join().unwrap();
     }
 
     #[test]

@@ -1,14 +1,16 @@
 //! Minimal Discord Rich Presence client over the local IPC named pipe.
 //!
-//! Disabled by default; only used when the user enables it and provides a Discord
-//! application client id. Talks only to the local Discord desktop client.
+//! Talks only to the local Discord desktop client.
 
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
+const OP_CLOSE: u32 = 2;
+const OP_PING: u32 = 3;
+const OP_PONG: u32 = 4;
 const MAX_FRAME_BYTES: u32 = 64 * 1024;
 
 /// Activity shown on the user's Discord profile.
@@ -32,8 +34,8 @@ pub struct DiscordActivity {
 }
 
 /// Encodes one IPC frame: little-endian opcode, little-endian length, JSON payload.
-pub fn encode_frame(opcode: u32, payload: &str) -> Vec<u8> {
-    let bytes = payload.as_bytes();
+pub fn encode_frame(opcode: u32, payload: impl AsRef<[u8]>) -> Vec<u8> {
+    let bytes = payload.as_ref();
     let mut out = Vec::with_capacity(8 + bytes.len());
     out.extend_from_slice(&opcode.to_le_bytes());
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -180,7 +182,8 @@ impl DiscordRpcClient<File> {
             let path = format!(r"\\.\pipe\discord-ipc-{idx}");
             match OpenOptions::new().read(true).write(true).open(&path) {
                 Ok(file) => return Self::with_stream(file, client_id),
-                Err(err) => last_err = err,
+                Err(err) if err.kind() != io::ErrorKind::NotFound => last_err = err,
+                Err(_) => {}
             }
         }
         Err(last_err)
@@ -191,12 +194,12 @@ impl<S: Read + Write> DiscordRpcClient<S> {
     /// Performs the handshake on an already-open stream.
     pub fn with_stream(stream: S, client_id: &str) -> io::Result<Self> {
         let mut client = Self { stream, nonce: 0 };
-        client.write_frame(OP_HANDSHAKE, &handshake_payload(client_id))?;
-        let (op, _payload) = client.read_frame()?;
-        if op != OP_FRAME {
+        client.write_frame(OP_HANDSHAKE, handshake_payload(client_id))?;
+        let response = client.read_response()?;
+        if response["cmd"] != "DISPATCH" || response["evt"] != "READY" {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
-                format!("Discord handshake rejected (opcode {op})"),
+                "Discord handshake did not return READY",
             ));
         }
         Ok(client)
@@ -207,17 +210,51 @@ impl<S: Read + Write> DiscordRpcClient<S> {
         self.nonce = self.nonce.wrapping_add(1);
         let payload = activity_payload(std::process::id(), self.nonce, activity);
         self.write_frame(OP_FRAME, &payload)?;
-        let (op, _payload) = self.read_frame()?;
-        if op != OP_FRAME {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                format!("unexpected Discord opcode {op}"),
-            ));
+        let nonce = self.nonce.to_string();
+        loop {
+            let response = self.read_response()?;
+            if response["cmd"] == "SET_ACTIVITY" && response["nonce"] == nonce.as_str() {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
-    fn write_frame(&mut self, opcode: u32, payload: &str) -> io::Result<()> {
+    fn read_response(&mut self) -> io::Result<Value> {
+        loop {
+            let (opcode, payload) = self.read_frame()?;
+            match opcode {
+                OP_FRAME => {
+                    let response: Value = serde_json::from_slice(&payload)?;
+                    if response["evt"] == "ERROR" {
+                        return Err(io::Error::other(format!(
+                            "Discord RPC error (code {})",
+                            response["data"]["code"]
+                        )));
+                    }
+                    return Ok(response);
+                }
+                OP_CLOSE => {
+                    let code = serde_json::from_slice::<Value>(&payload)
+                        .ok()
+                        .and_then(|response| response["code"].as_u64());
+                    let reason = code.map_or_else(
+                        || "Discord closed the IPC connection".to_owned(),
+                        |code| format!("Discord closed the IPC connection (code {code})"),
+                    );
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, reason));
+                }
+                OP_PING => self.write_frame(OP_PONG, payload)?,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Unexpected Discord IPC opcode {opcode}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn write_frame(&mut self, opcode: u32, payload: impl AsRef<[u8]>) -> io::Result<()> {
         self.stream.write_all(&encode_frame(opcode, payload))?;
         self.stream.flush()
     }
@@ -351,7 +388,7 @@ mod tests {
     #[test]
     fn performs_handshake_and_set_activity_over_mock_pipe() {
         let mut incoming = encode_frame(1, r#"{"cmd":"DISPATCH","evt":"READY"}"#);
-        incoming.extend(encode_frame(1, r#"{"cmd":"SET_ACTIVITY"}"#));
+        incoming.extend(encode_frame(1, r#"{"cmd":"SET_ACTIVITY","nonce":"1"}"#));
         let pipe = MockPipe {
             incoming: Cursor::new(incoming),
             written: Vec::new(),
@@ -371,6 +408,24 @@ mod tests {
             serde_json::from_slice(&written[8..8 + hs_len]).expect("handshake json");
         assert_eq!(hs["client_id"], "123");
         assert_eq!(&written[8 + hs_len..12 + hs_len], &1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn reports_discord_activity_rejection_instead_of_accepting_the_frame() {
+        let mut incoming = encode_frame(1, r#"{"cmd":"DISPATCH","evt":"READY"}"#);
+        incoming.extend(encode_frame(
+            1,
+            r#"{"cmd":"SET_ACTIVITY","evt":"ERROR","nonce":"1","data":{"code":4000}}"#,
+        ));
+        let pipe = MockPipe {
+            incoming: Cursor::new(incoming),
+            written: Vec::new(),
+        };
+        let mut client = DiscordRpcClient::with_stream(pipe, "123").expect("handshake ok");
+        let error = client
+            .set_activity(Some(&DiscordActivity::default()))
+            .expect_err("Discord rejected the activity");
+        assert_eq!(error.to_string(), "Discord RPC error (code 4000)");
     }
 
     #[test]

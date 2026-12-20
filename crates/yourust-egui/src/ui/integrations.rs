@@ -14,7 +14,7 @@ impl App {
             if self.discord.is_none() {
                 self.discord = crate::discord::Discord::spawn();
                 if self.discord.is_none() {
-                    self.toast("Chưa có Discord Client ID: đặt YOURUST_DISCORD_CLIENT_ID hoặc tạo file discord_client_id.txt trong thư mục dữ liệu app.");
+                    self.toast("Không thể khởi động Discord Rich Presence.");
                 }
             }
         } else {

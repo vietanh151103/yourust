@@ -631,11 +631,12 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32) {
                 .circle_filled(b.center(), 11.0, theme::glass(0.12));
             // The app icon's badge is in the app: the website may not serve it yet.
             match crate::appicon::Variant::by_badge_url(&pic.url) {
-                Some(v) => {
-                    egui::Image::from_bytes(format!("bytes://discord-badge/{}.png", v.id), v.badge)
-                        .corner_radius(11.0)
-                        .paint_at(ui, b)
-                }
+                Some(v) => egui::Image::from_bytes(
+                    format!("bytes://discord-badge/{}.png", v.id),
+                    v.badge(),
+                )
+                .corner_radius(11.0)
+                .paint_at(ui, b),
                 None => widgets::paint_remote(ui, &pic.url, b, 11.0, full_uv(), Color32::WHITE),
             }
         }

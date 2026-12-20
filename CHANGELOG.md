@@ -2,6 +2,15 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [2.0.8] - 2026-12-20
+
+### Added
+- **Automatic Discord Rich Presence** — YouRust includes its own Discord Application ID. With activity sharing enabled, Discord Desktop can display the song currently playing without per-user ID setup.
+- **New default YouRust icon** — The new artwork appears in the app, Windows executable, system tray, and installer. Classic remains available in the icon picker.
+
+### Improved & Fixed
+- YouRust retries Rich Presence when Discord Desktop opens after playback starts. Discord acknowledgements and errors now appear in the application log.
+
 ## [0.2.7] - 2026-12-20
 
 ### Added
