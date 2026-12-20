@@ -12,7 +12,7 @@ use super::queue::Entry;
 use super::widgets::{icon_at, pill};
 use super::{Action, App, Page};
 use crate::audio::AudioCmd;
-use crate::jam::{Cmd, Event, Jam, Member, QueueEntry, RoomState, Tick};
+use crate::jam::{Cmd, Event, Jam, Member, ParsedEndpoint, QueueEntry, RoomState, Tick};
 use crate::model::{Target, Track};
 use crate::theme::{self, icon};
 
@@ -36,6 +36,30 @@ pub enum Order {
     ByListener,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostNetwork {
+    #[default]
+    Internet,
+    Lan,
+}
+
+impl HostNetwork {
+    pub fn from_key(setting: Option<&str>) -> Self {
+        if setting == Some("lan") {
+            Self::Lan
+        } else {
+            Self::Internet
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Internet => "internet",
+            Self::Lan => "lan",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     conn: Option<Jam>,
@@ -55,8 +79,9 @@ pub struct Session {
     next: Option<String>,
     /// The code typed on the page.
     code_input: String,
-    /// Optional relay server URL (`wss://...`); empty hosts directly over LAN / VPN.
+    /// Optional Internet relay override.
     pub relay: String,
+    pub host_network: HostNetwork,
     /// The name others see (saved); empty: the account's name.
     pub name: String,
     error: Option<String>,
@@ -144,10 +169,12 @@ fn fresh(app: &mut App, created: bool) {
     let code_input = std::mem::take(&mut app.jam.code_input);
     let relay = std::mem::take(&mut app.jam.relay);
     let name = std::mem::take(&mut app.jam.name);
+    let host_network = app.jam.host_network;
     app.jam = Session {
         created,
         code_input,
         relay,
+        host_network,
         name,
         queue: true,
         load_ms: 800,
@@ -160,21 +187,47 @@ pub fn start(app: &mut App) {
 }
 
 fn start_with(app: &mut App, code: String) {
+    let relay = if app.jam.host_network == HostNetwork::Internet {
+        let Some(endpoint) = connection_endpoint(app, None) else {
+            return;
+        };
+        Some(endpoint)
+    } else {
+        None
+    };
     leave(app);
     fresh(app, true);
-    app.jam.conn = Some(Jam::start(&app.backend, code, true, my_name(app)));
+    let name = my_name(app);
+    let connection = match relay {
+        Some(endpoint) => Jam::connect(&app.backend, code, true, name, endpoint),
+        None => match Jam::host_lan(&app.backend, code, name) {
+            Ok(connection) => connection,
+            Err(err) => {
+                let error = err.to_string();
+                app.jam.error = Some(crate::tr!("jam-lan-start-failed", error = error).into());
+                return;
+            }
+        },
+    };
+    app.jam.conn = Some(connection);
     // Guests get the host's exact upload: a song version standing in for a music video
     // goes back to the video, from the same point.
     app.play_listed_upload();
 }
 
 pub fn join(app: &mut App, raw_input: &str) {
+    let pending_ep = crate::jam::take_pending_join_endpoint();
     let Some((code, parsed_ep)) = crate::jam::parse_join_input(raw_input) else {
         app.jam.error = Some(crate::tr!("jam-code-length").into());
         return;
     };
-    let endpoint_override = parsed_ep.or_else(crate::jam::take_pending_join_endpoint);
-    if app.jam.conn.as_ref().is_some_and(|c| c.code == code) {
+    let endpoint_override = parsed_ep.or(pending_ep);
+    let Some(endpoint) = connection_endpoint(app, endpoint_override) else {
+        return;
+    };
+    if app.jam.conn.as_ref().is_some_and(|connection| {
+        connection.code == code && connection.endpoint == endpoint.to_ws_url()
+    }) {
         return;
     }
     leave(app);
@@ -182,14 +235,28 @@ pub fn join(app: &mut App, raw_input: &str) {
     app.note_where_left();
     app.left_from = None;
     fresh(app, false);
-    app.jam.conn = Some(Jam::start_with_endpoint(
+    app.jam.conn = Some(Jam::connect(
         &app.backend,
         code,
         false,
         my_name(app),
-        endpoint_override,
+        endpoint,
     ));
     app.play_listed_upload();
+}
+
+fn connection_endpoint(app: &mut App, invitation: Option<String>) -> Option<ParsedEndpoint> {
+    let Some(address) = invitation.or_else(|| crate::jam::internet_relay(&app.jam.relay)) else {
+        app.jam.error = Some(crate::tr!("jam-internet-unavailable").into());
+        return None;
+    };
+    match crate::jam::parse_endpoint(&address) {
+        Ok(endpoint) => Some(endpoint),
+        Err(err) => {
+            app.jam.error = Some(err);
+            None
+        }
+    }
 }
 
 /// Leave the room (the host ends it for everyone). Playback carries on locally.
@@ -1081,30 +1148,26 @@ fn lobby(app: &mut App, ui: &mut Ui) {
             },
         );
         divider(ui);
+        let network_desc = match app.jam.host_network {
+            HostNetwork::Internet => crate::tr!("jam-host-internet-desc"),
+            HostNetwork::Lan => crate::tr!("jam-host-lan-desc"),
+        };
         setting_row(
             ui,
-            crate::tr!("jam-relay"),
-            Some(crate::tr!("jam-relay-desc")),
+            crate::tr!("jam-host-network"),
+            Some(network_desc),
             |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(260.0, 36.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
-                let inner = rect.shrink2(vec2(12.0, 4.0));
-                let edit = ui.put(
-                    inner,
-                    egui::TextEdit::singleline(&mut app.jam.relay)
-                        .hint_text(
-                            RichText::new("LAN / VPN  |  wss://...").color(theme::text_faint()),
-                        )
-                        .font(theme::regular(13.0))
-                        .char_limit(200)
-                        .frame(egui::Frame::NONE)
-                        .align(egui::Align2::LEFT_CENTER)
-                        .desired_width(inner.width()),
-                );
-                if edit.changed() {
-                    crate::jam::set_relay_url(&app.jam.relay);
-                }
+                ui.horizontal(|ui| {
+                    for (network, label) in [
+                        (HostNetwork::Internet, "Internet"),
+                        (HostNetwork::Lan, "LAN / VPN"),
+                    ] {
+                        if pill(ui, label, None, app.jam.host_network == network).clicked() {
+                            app.jam.host_network = network;
+                            app.jam.error = None;
+                        }
+                    }
+                });
             },
         );
         divider(ui);
@@ -1169,6 +1232,35 @@ fn lobby(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(14.0);
     });
+    ui.add_space(12.0);
+    ui.collapsing(crate::tr!("jam-relay-settings"), |ui| {
+        settings_card(ui, |ui| {
+            setting_row(
+                ui,
+                crate::tr!("jam-relay"),
+                Some(crate::tr!("jam-relay-desc")),
+                |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(240.0, 36.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, theme::corner(10.0), theme::glass(0.08));
+                    let inner = rect.shrink2(vec2(12.0, 4.0));
+                    let edit = ui.put(
+                        inner,
+                        egui::TextEdit::singleline(&mut app.jam.relay)
+                            .hint_text(RichText::new("wss://...").color(theme::text_faint()))
+                            .font(theme::regular(13.0))
+                            .char_limit(200)
+                            .frame(egui::Frame::NONE)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .desired_width(inner.width()),
+                    );
+                    if edit.changed() {
+                        app.jam.error = None;
+                    }
+                },
+            );
+        });
+    });
 }
 
 fn room(app: &mut App, ui: &mut Ui) {
@@ -1196,7 +1288,9 @@ fn room(app: &mut App, ui: &mut Ui) {
         ui.add_space(16.0);
         dim(
             ui,
-            if host {
+            if host && local_addr.is_some() {
+                crate::tr!("jam-share-lan")
+            } else if host {
                 crate::tr!("jam-share-code")
             } else {
                 crate::tr!("jam-you-joined")
@@ -1225,21 +1319,30 @@ fn room(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if pill(ui, crate::tr!("ui-copy-link"), Some(icon::LINK), true).clicked() {
-                app.share_pending = Some(crate::jam::share_link_with_relay(
-                    &code,
-                    share_ep.as_deref(),
-                ));
-                app.toast(crate::tr!("status-link-copied"));
-            }
-            ui.add_space(8.0);
-            if pill(ui, crate::tr!("jam-copy-code"), Some(icon::COPY), false).clicked() {
+            let copy_label = if local_addr.is_some() {
+                crate::tr!("jam-copy-lan")
+            } else {
+                crate::tr!("jam-copy-code")
+            };
+            if pill(ui, copy_label, Some(icon::COPY), true).clicked() {
                 let token = match &local_addr {
                     Some(addr) => format!("{addr}#{code}"),
                     None => code.clone(),
                 };
                 app.share_pending = Some(token);
-                app.toast(crate::tr!("jam-code-copied"));
+                app.toast(if local_addr.is_some() {
+                    crate::tr!("jam-lan-invite-copied")
+                } else {
+                    crate::tr!("jam-code-copied")
+                });
+            }
+            ui.add_space(8.0);
+            if pill(ui, crate::tr!("ui-copy-link"), Some(icon::LINK), false).clicked() {
+                app.share_pending = Some(crate::jam::share_link_with_relay(
+                    &code,
+                    share_ep.as_deref(),
+                ));
+                app.toast(crate::tr!("status-link-copied"));
             }
         });
         ui.add_space(16.0);
@@ -1491,6 +1594,20 @@ mod order_tests {
         assert_eq!(turns(&[y, x, a], &["a", "b"], None), [a, x, y]);
         assert_eq!(turns(&[x, y, a], &["a", "b"], None), [a, x, y]);
         assert_eq!(turns(&[y, a, x], &["a", "b"], Some("x")), [y, a, x]);
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::HostNetwork;
+
+    #[test]
+    fn internet_is_the_default_and_a_saved_lan_choice_survives_restart() {
+        assert_eq!(HostNetwork::from_key(None), HostNetwork::Internet);
+        assert_eq!(
+            HostNetwork::from_key(Some(HostNetwork::Lan.key())),
+            HostNetwork::Lan
+        );
     }
 }
 

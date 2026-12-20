@@ -26,35 +26,26 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const RECONNECT_BACKOFF_MS: [u64; 3] = [1_000, 2_000, 4_000];
 const PING_EVERY: Duration = Duration::from_secs(25);
 
-static RELAY_URL: OnceLock<Mutex<String>> = OnceLock::new();
-static PENDING_JOIN_ENDPOINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+const DEFAULT_INTERNET_RELAY: &str = include_str!("../../../relay/default-url.txt");
 
-fn relay_slot() -> &'static Mutex<String> {
-    RELAY_URL.get_or_init(|| Mutex::new(String::new()))
-}
+static PENDING_JOIN_ENDPOINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn pending_endpoint_slot() -> &'static Mutex<Option<String>> {
     PENDING_JOIN_ENDPOINT.get_or_init(|| Mutex::new(None))
 }
 
-pub fn set_relay_url(url: &str) {
-    *relay_slot().lock().unwrap_or_else(|e| e.into_inner()) = url.trim().to_owned();
-}
-
-/// Configured relay URL, falling back to `YOURUST_JAM_RELAY` env var when unset.
-pub fn relay_url() -> String {
-    let saved = relay_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .trim()
-        .to_owned();
-    if !saved.is_empty() {
-        return saved;
+/// A listener's custom relay takes precedence over the shipped Internet relay.
+pub fn internet_relay(custom: &str) -> Option<String> {
+    if !custom.trim().is_empty() {
+        return Some(custom.trim().to_owned());
     }
-    std::env::var("YOURUST_JAM_RELAY")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default()
+    let runtime = std::env::var("YOURUST_JAM_RELAY").unwrap_or_default();
+    let effective = if runtime.trim().is_empty() {
+        DEFAULT_INTERNET_RELAY.trim()
+    } else {
+        runtime.trim()
+    };
+    (!effective.is_empty()).then(|| effective.to_owned())
 }
 
 pub fn set_pending_join_endpoint(endpoint: Option<String>) {
@@ -1378,7 +1369,7 @@ mod ws_client {
                     WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
                     None,
                 )
-                    .map_err(|e| format!("WebSocket upgrade option failed: {e}"))?;
+                .map_err(|e| format!("WebSocket upgrade option failed: {e}"))?;
                 WinHttpSendRequest(req.0, None, None, 0, 0, 0)
                     .map_err(|_| map_error_code("connection_lost"))?;
                 WinHttpReceiveResponse(req.0, std::ptr::null_mut())
@@ -1666,104 +1657,39 @@ pub struct Jam {
 }
 
 impl Jam {
-    pub fn start(
+    pub fn host_lan(
         backend: &crate::backend::Backend,
         code: String,
-        host: bool,
         name: String,
-    ) -> Self {
-        Self::start_with_endpoint(backend, code, host, name, None)
+    ) -> std::io::Result<Self> {
+        let relay = LocalRelay::bind(DEFAULT_LAN_PORT)?;
+        let port = relay.port();
+        let lan_addr = format!("{}:{port}", detect_lan_ipv4());
+        let connect_ep = ParsedEndpoint {
+            secure: false,
+            host: "127.0.0.1".to_owned(),
+            port,
+            path: "/jam".to_owned(),
+        };
+        Ok(Self::spawn_ws(
+            code,
+            true,
+            name,
+            connect_ep,
+            Some(lan_addr),
+            Some(relay),
+            backend.waker(),
+        ))
     }
 
-    pub fn start_with_endpoint(
+    pub fn connect(
         backend: &crate::backend::Backend,
         code: String,
         host: bool,
         name: String,
-        endpoint_override: Option<String>,
+        endpoint: ParsedEndpoint,
     ) -> Self {
-        let wake = backend.waker();
-        let raw_ep = endpoint_override
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(relay_url);
-
-        if raw_ep.trim().is_empty() {
-            if host {
-                match LocalRelay::bind(DEFAULT_LAN_PORT) {
-                    Ok(relay) => {
-                        let port = relay.port();
-                        let lan_addr = format!("{}:{port}", detect_lan_ipv4());
-                        let connect_ep = ParsedEndpoint {
-                            secure: false,
-                            host: "127.0.0.1".to_owned(),
-                            port,
-                            path: "/jam".to_owned(),
-                        };
-                        return Self::spawn_ws(
-                            code,
-                            true,
-                            name,
-                            connect_ep,
-                            Some(lan_addr),
-                            Some(relay),
-                            wake,
-                        );
-                    }
-                    Err(err) => {
-                        let (tx, rx) = unbounded();
-                        let (out_tx, _) = unbounded();
-                        let _ = tx.send(Event::Closed(format!(
-                            "Could not start LAN Jam server: {err}"
-                        )));
-                        wake();
-                        return Self {
-                            code,
-                            endpoint: String::new(),
-                            local_addr: None,
-                            rx,
-                            out_tx,
-                            stop: Arc::new(AtomicBool::new(true)),
-                            _local_relay: None,
-                        };
-                    }
-                }
-            } else {
-                let (tx, rx) = unbounded();
-                let (out_tx, _) = unbounded();
-                let _ = tx.send(Event::Closed(
-                    "Set a Relay URL or paste IP:PORT#CODE to join".to_owned(),
-                ));
-                wake();
-                return Self {
-                    code,
-                    endpoint: String::new(),
-                    local_addr: None,
-                    rx,
-                    out_tx,
-                    stop: Arc::new(AtomicBool::new(true)),
-                    _local_relay: None,
-                };
-            }
-        }
-
-        match parse_endpoint(&raw_ep) {
-            Ok(ep) => Self::spawn_ws(code, host, name, ep, None, None, wake),
-            Err(err) => {
-                let (tx, rx) = unbounded();
-                let (out_tx, _) = unbounded();
-                let _ = tx.send(Event::Closed(err));
-                wake();
-                Self {
-                    code,
-                    endpoint: raw_ep,
-                    local_addr: None,
-                    rx,
-                    out_tx,
-                    stop: Arc::new(AtomicBool::new(true)),
-                    _local_relay: None,
-                }
-            }
-        }
+        Self::spawn_ws(code, host, name, endpoint, None, None, backend.waker())
     }
 
     fn spawn_ws(
@@ -1891,6 +1817,14 @@ mod tests {
             assert_eq!(normalize_code(c).as_deref(), Some(c.as_str()));
         }
         assert!(codes.iter().any(|c| c != &codes[0]));
+    }
+
+    #[test]
+    fn custom_internet_relay_overrides_the_shared_address() {
+        assert_eq!(
+            internet_relay(" https://private-relay.example.org/ ").as_deref(),
+            Some("https://private-relay.example.org/")
+        );
     }
 
     #[test]

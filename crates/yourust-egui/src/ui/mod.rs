@@ -1807,7 +1807,7 @@ impl App {
         }
         app.jam.name = get("jam_name").unwrap_or_default();
         app.jam.relay = get("jam_relay").unwrap_or_default();
-        crate::jam::set_relay_url(&app.jam.relay);
+        app.jam.host_network = jam::HostNetwork::from_key(get("jam_host_network").as_deref());
         // Last launch's name, picture and playlists, so they show at once; the account
         // menu and the library replace them when they arrive.
         if app.logged_in
@@ -3403,6 +3403,7 @@ impl eframe::App for App {
         storage.set_string("shuffle_unplayed_albums", b(self.shuffle_unplayed_albums));
         storage.set_string("jam_name", self.jam.name.clone());
         storage.set_string("jam_relay", self.jam.relay.clone());
+        storage.set_string("jam_host_network", self.jam.host_network.key().to_owned());
         let cache = self.logged_in.then(|| AccountCache {
             name: self.account_name.clone(),
             avatar: self.account_avatar.clone(),

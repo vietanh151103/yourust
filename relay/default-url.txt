@@ -1,0 +1,1 @@
+wss://yourust-jam-relay.vietanh151103.workers.dev/jam

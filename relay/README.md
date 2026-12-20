@@ -3,7 +3,8 @@
 Self-hostable WebSocket relay for **YouRust** Listening Together ("Jam") rooms. Compatible with the **Cloudflare Workers Free Plan** (uses SQLite-backed Durable Objects).
 
 - **Privacy:** Only relays 6-character room codes, display names, `video_id`, queue items, and millisecond playback positions. Audio, Google cookies, and account tokens never touch the relay.
-- **No setup needed for LAN / VPN:** Leave **Relay server** blank in YouRust to host rooms directly over Wi-Fi / Tailscale / Radmin VPN (`IP:PORT#CODE`).
+- **Internet** — Host a room using the shared YouRust relay. Friends with the same relay can enter the six-character code.
+- **LAN / VPN** — Select **LAN / VPN** when hosting. The app opens the room on the host's device, and guests paste `IP:PORT#CODE`.
 
 ## Deploy (Tiếng Việt / English)
 
@@ -17,7 +18,7 @@ Self-hostable WebSocket relay for **YouRust** Listening Together ("Jam") rooms. 
    wrangler login
    wrangler deploy
    ```
-3. Copy the printed URL (e.g. `https://yourust-jam-relay.<subdomain>.workers.dev`), change `https://` to `wss://` (YouRust also auto-upgrades `https://`), and paste it into **YouRust → Cùng nghe → Máy chủ trung chuyển (Relay server)**.
+3. Verify that `GET /health` on the printed Worker URL returns `ok`. For a shared YouRust build, put the public URL in [`default-url.txt`](default-url.txt) and rebuild. For a private override, paste it into **Listening Together → Custom Internet relay**. Both `https://` and `wss://` are accepted.
 
 ## Local Health Check
 `GET /health` returns HTTP `200 ok`.

@@ -2,6 +2,17 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [0.2.9] - 2026-12-20
+
+### Added
+- **Internet rooms by code** — Listening Together uses the shared YouRust relay by default. Create a room and share its six-character code so friends can join from another network.
+
+### Changed
+- **Hosting options** — Choose Internet or LAN/VPN when creating a room. LAN/VPN rooms run directly on the host device and use `IP:PORT#CODE` invitations. YouRust remembers the host's choice.
+
+### Windows x64
+- Install `YouRust-Setup-x64.exe` manually when switching from `2.0.8`. The updater treats `0.2.9` as an older version.
+
 ## [2.0.8] - 2026-12-20
 
 ### Added
@@ -10,6 +21,9 @@ All notable changes to **YouRust** are documented in this file.
 
 ### Improved & Fixed
 - YouRust retries Rich Presence when Discord Desktop opens after playback starts. Discord acknowledgements and errors now appear in the application log.
+
+### Windows x64
+- Download the [installer](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.exe) and its [SHA-256 checksum](https://github.com/vietanh151103/yourust/releases/download/v2.0.8/YouRust-Setup-x64.sha256.txt).
 
 ## [0.2.7] - 2026-12-20
 
