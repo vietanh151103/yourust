@@ -73,8 +73,12 @@ pub fn activity_payload(pid: u32, nonce: u64, activity: Option<&DiscordActivity>
         if let Some(display_type) = a.status_display_type {
             obj.insert("status_display_type".to_string(), json!(display_type));
         }
-        obj.insert("details".to_string(), json!(clamp_field(&a.details)));
-        obj.insert("state".to_string(), json!(clamp_field(&a.state)));
+        if !a.details.trim().is_empty() {
+            obj.insert("details".to_string(), json!(clamp_field(&a.details)));
+        }
+        if !a.state.trim().is_empty() {
+            obj.insert("state".to_string(), json!(clamp_field(&a.state)));
+        }
         if let Some(url) = a
             .details_url
             .as_deref()
@@ -151,7 +155,10 @@ pub fn activity_payload(pid: u32, nonce: u64, activity: Option<&DiscordActivity>
             .filter_map(|(label, url)| {
                 let lbl: String = label.trim().chars().take(32).collect();
                 let u = url.trim();
-                (!lbl.is_empty() && !u.is_empty()).then(|| json!({ "label": lbl, "url": u }))
+                (!lbl.is_empty()
+                    && (u.starts_with("https://") || u.starts_with("http://"))
+                    && u.chars().count() <= 512)
+                    .then(|| json!({ "label": lbl, "url": u }))
             })
             .take(2)
             .collect();
@@ -355,6 +362,10 @@ mod tests {
             small_text: Some("TWICE".to_string()),
             buttons: vec![
                 (
+                    "Unsupported".to_string(),
+                    "yourust://jam/ABC234".to_string(),
+                ),
+                (
                     "Listen on YouTube Music".to_string(),
                     "https://music.youtube.com/watch?v=w4nihuYVTW0".to_string(),
                 ),
@@ -379,6 +390,10 @@ mod tests {
             "https://lh3.googleusercontent.com/cover"
         );
         assert_eq!(v["args"]["activity"]["assets"]["small_text"], "TWICE");
+        assert_eq!(
+            v["args"]["activity"]["buttons"][0]["label"],
+            "Listen on YouTube Music"
+        );
         assert_eq!(
             v["args"]["activity"]["buttons"].as_array().map(Vec::len),
             Some(2)

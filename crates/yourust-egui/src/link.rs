@@ -13,8 +13,10 @@ pub enum Link {
     Page(Target),
     /// Only YouTube Music knows what this address stands for (`ytm::resolve`).
     Resolve(String),
-    /// A jam's code.
-    Jam(String),
+    Jam {
+        code: String,
+        endpoint: Option<String>,
+    },
 }
 
 /// The first link in `text`.
@@ -35,8 +37,8 @@ pub fn pasted(events: &[egui::Event]) -> Option<Link> {
 
 fn parse_one(word: &str) -> Option<Link> {
     let word = word.trim_matches(['<', '>', '(', ')', '"', '\'', ',', '.', '!', ';']);
-    if let Some(code) = crate::deeplink::parse(word) {
-        return Some(Link::Jam(code));
+    if let Some((code, endpoint)) = crate::jam::parse_join_input(word) {
+        return Some(Link::Jam { code, endpoint });
     }
     let rest = match word.split_once("://") {
         Some((scheme, rest)) => (scheme.eq_ignore_ascii_case("https")
@@ -267,11 +269,17 @@ mod tests {
     fn jams() {
         assert_eq!(
             parse("ytm-rs://jam/ABC234"),
-            Some(Link::Jam("ABC234".into()))
+            Some(Link::Jam {
+                code: "ABC234".into(),
+                endpoint: None
+            })
         );
         assert_eq!(
             parse("https://grapedjuice.github.io/ytm-rs/jam/?c=abc234"),
-            Some(Link::Jam("ABC234".into()))
+            Some(Link::Jam {
+                code: "ABC234".into(),
+                endpoint: None
+            })
         );
     }
 

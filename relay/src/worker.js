@@ -9,6 +9,36 @@
 const MAX_ROOM_MEMBERS = 32;
 const CODE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
 
+const JOIN_PAGE = `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Listen together in YouRust</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 35rem; margin: 12vh auto; padding: 0 1rem; }
+  input { width: 100%; box-sizing: border-box; font: inherit; }
+</style>
+<main>
+  <h1>Listen together in YouRust</h1>
+  <p id="invalid">No valid room invitation was found.</p>
+  <div id="invite" hidden>
+    <p><a id="open">Open YouRust</a></p>
+    <p><label for="link">Using the portable app? Copy this link into Listen together.</label></p>
+    <input id="link" readonly>
+  </div>
+</main>
+<script>
+  const link = location.hash.slice(1);
+  if (/^yourust:\\/\\/jam\\/[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}(?:\\?r=[A-Za-z0-9%._~-]+)?$/.test(link)) {
+    document.getElementById('open').href = link;
+    document.getElementById('link').value = link;
+    document.getElementById('invite').hidden = false;
+    document.getElementById('invalid').hidden = true;
+  }
+</script>
+</html>`;
+
 function normalizeCode(raw) {
   if (typeof raw !== "string") return null;
   const cleaned = raw.replace(/[\s-]/g, "").toUpperCase();
@@ -23,6 +53,11 @@ export default {
       return new Response("ok", { status: 200 });
     }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      if (request.method === "GET" && url.pathname === "/join") {
+        return new Response(JOIN_PAGE, {
+          headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
+        });
+      }
       return new Response("YouRust Jam Relay (WebSocket endpoint: /jam)", { status: 200 });
     }
 

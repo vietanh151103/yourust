@@ -77,6 +77,8 @@ Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, ch
 | v2.0.8 | Đóng gói Windows x64 với Discord Rich Presence tự động và biểu tượng mặc định mới | Xong | Bản phát hành và tag trên GitHub đã được gỡ. Các thay đổi trong commit lịch sử `6a9effa` có trong `v2.0.9`. |
 | v0.2.9 | Phát hành Cùng nghe qua Internet mặc định và LAN/VPN | Xong | Đã kiểm tra mở phòng, vào bằng mã, đồng bộ và kết thúc trên relay công khai. Đã đối chiếu SHA-256 của bộ cài trên GitHub với bản build cục bộ. |
 | v2.0.9 | Đổi số phiên bản của bản `v0.2.9` để cập nhật tự động từ `2.0.8` | Chuẩn bị phát hành | Bộ cập nhật đã được kiểm tra chọn `2.0.9` cho các bản cài `0.2.7`, `0.2.9` và `2.0.8`. |
+| Discord | Hoàn thiện các tùy chọn trong Cài đặt → Discord | Xong | Huy hiệu biểu tượng ứng dụng, trạng thái ghép hai dòng, chú thích ảnh bìa và nút Cùng nghe đã được nối. Lời mời giữ địa chỉ relay khi chuyển tới YouRust đang mở. Inno Setup đăng ký `yourust://`. Build Windows và Clippy đạt. Có 699 kiểm thử egui và 17 kiểm thử platform đạt, bao gồm 12 kiểm thử Discord và 4 kiểm thử liên kết mời. |
+| v2.0.10 | Build và đóng gói Windows x64 với bản sửa Discord | Xong | Bản release, bộ cài Inno Setup 7.1.1 và ZIP portable đã được tạo tại `dist/2.0.10/`. Đã đối chiếu phiên bản bộ cài, SHA-256 và tệp EXE trong ZIP với bản build. 19 kiểm thử Discord, liên kết mời và cập nhật đạt. |
 
 Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 
@@ -153,7 +155,12 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - Release `0.2.9` — Đồng bộ phiên bản workspace, lockfile và bộ cài. Build release Windows x64 với relay công khai mặc định. Bản portable `yourust-egui.exe` có kích thước 22.432.256 byte, bộ cài có kích thước 9.842.778 byte và SHA-256 `7111d921dc5eb02b68930ce84cfc3e3f7f2546e5d52e26bb452c35123b882acc`. Đã xác minh icon, phiên bản và checksum. Người dùng đang ở `2.0.8` cần chạy bộ cài thủ công.
 - Release `2.0.9` — Đổi số phiên bản để trình cập nhật chọn bản này từ `2.0.8` và `0.2.9`. Đã đồng bộ workspace, tám crate trong lockfile và Inno Setup. Bộ cài Windows x64 tại `dist/2.0.9/` có kích thước 9.841.470 byte và SHA-256 `b10c9697367a209046cad209ab40da7a980ff3b75810e159aac4a11e5a44bfe7`. Đã đối chiếu phiên bản trong cả hai EXE và xác minh tệp checksum đi kèm. Chủ dự án sẽ đăng bộ cài và tệp checksum lên GitHub Release.
 
+- 2026-12-21 — Cài đặt Discord dùng ảnh huy hiệu đã có trong kho YouRust và chuyển lời mời Cùng nghe qua trang HTTPS `/join`. Hai URL ảnh kiểm tra trả `200 image/png`. Relay công khai trả trang mời cho Internet, LAN/VPN và relay riêng, đồng thời qua kiểm tra `/health` và WebSocket mở phòng. Discord Desktop xác nhận nhận và xóa trạng thái thử. Hộp thoại vào phòng giữ nguyên URL và chờ người dùng chọn tham gia. `ISCC /O-` kiểm tra được cấu hình Inno Setup. Chưa chạy bộ cài hoặc kiểm tra thao tác mở giao thức từ trình duyệt trên máy thật.
+- 2026-12-21 — Kiểm thử egui bằng `ld.lld` của dự án. Bài named pipe chạy riêng ngoài sandbox và đạt. Hai bài kiểm thử ngoài phạm vi Discord bị loại khỏi lượt chạy cuối do lỗi `Speed and effects` trong `Playback` và `mini_all_spaces isn't saved as 1 or 0`. Lượt workspace trước đó còn ghi nhận `yt-dlp --version` trả `0xffffffff`. `cargo fmt --all --check` báo lệch định dạng có sẵn trong `crates/yourust-egui/build.rs`, còn các tệp Rust đã sửa qua `rustfmt --check`. Bản debug nằm tại `target/debug/yourust-egui.exe`.
+
 ## Dịch vụ và quyền đã được cấp
+- YouRust `v2.0.10` — Chủ dự án duyệt build bản Windows x64, commit mã nguồn và push lên `origin/main` cùng tag `v2.0.10`.
+- 2026-12-21 — Chủ dự án duyệt bổ sung route `/join` trên Cloudflare Worker `yourust-jam-relay` và gửi rồi xóa một trạng thái thử qua Discord Desktop. Phiên bản Worker `c99bd68f-92e8-4e8c-9c22-f2674891bc2c` đang phục vụ 100% lưu lượng với cùng binding `JAM_ROOM`. Có thể quay về phiên bản `b8629270-4615-4491-9555-d10ef449b313`.
 - YouRust `v0.2.9` — Chủ dự án duyệt commit và push mã nguồn, tài liệu cùng tag. Dùng danh tính GitHub noreply. Bộ cài, dữ liệu máy và tệp cá nhân nằm ngoài commit.
 - Cloudflare Workers — Chủ dự án duyệt triển khai relay YouRust và hoàn thành đăng nhập Wrangler. Worker công khai `yourust-jam-relay` chạy trên địa chỉ trong `relay/default-url.txt`.
 - YouRust `v2.0.8` — Chủ dự án duyệt build bộ cài Windows x64, commit thay đổi Discord Rich Presence và biểu tượng ứng dụng, tạo tag `v2.0.8` và push lên `origin/main`.
@@ -164,6 +171,12 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - 2026-12-14 (EGUI-21) — Chủ dự án đã đồng ý clone tạm `AndrewQng/DynamicRust` (`GPL-3.0`) vào `target\tmp\DynamicRust` để tham khảo kích thước và hiệu ứng Liquid Glass (đã xóa thư mục tạm sau khi hoàn thành).
 
 ## Số đo
+
+### v2.0.10 · Gói Windows x64
+
+- `cargo build --release --locked --offline -p yourust-egui --bin yourust-egui` hoàn tất. `yourust-egui.exe` có 22.457.856 byte, ZIP portable có 10.580.298 byte và bộ cài có 9.843.248 byte.
+- Bộ cài có `ProductVersion` `2.0.10` và SHA-256 `ab63e4ec9d5e1f00f8180318869686a0de11cf9b197c585b10e631ba9c303227`. Tệp `YouRust-Setup-x64.sha256.txt` khớp với bộ cài.
+- `cargo clippy` cho `yourust-egui` và `yourust-platform` hoàn tất với các cảnh báo egui đã có. Các tệp Rust đã sửa qua `rustfmt --check`. Kiểm tra định dạng toàn workspace vẫn báo lệch trong `crates/yourust-egui/build.rs`.
 (Bảng RAM, CPU, bitrate, kích thước theo từng mốc)
 
 ### EGUI-1 · Windows x64, release, 30 giây mỗi lượt

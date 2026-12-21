@@ -56,7 +56,7 @@ impl App {
             start_ms,
             end_ms: (dur > 0).then_some(start_ms + dur),
             paused: !self.playing() || self.buffering,
-            jam: self.jam.code().map(crate::jam::share_link),
+            jam: self.jam.discord_invite(),
         })
     }
 
@@ -104,18 +104,27 @@ impl App {
     /// Look up the playing artist's picture once, when the card's badge shows it.
     fn want_artist_pic(&mut self) {
         let p = &self.discord_prefs;
-        if p.badge != crate::discord::BadgeShows::Artist || !p.art || p.hide_details {
+        if p.badge != crate::discord::BadgeShows::Artist
+            || !p.art
+            || p.hide_details
+            || ((!self.playing() || self.buffering) && !p.when_paused)
+        {
             return;
         }
-        let Some(a) = self
-            .playing_track()
-            .and_then(|t| t.artists.iter().find(|a| a.id.is_some()))
+        let Some(track) = self.playing_track().filter(|t| !t.thumbs.is_empty()) else {
+            return;
+        };
+        let Some((id, name)) = track
+            .artists
+            .iter()
+            .find_map(|a| Some((a.id.as_deref()?, &a.name)))
+            .filter(|(id, _)| !crate::ytm::uploaded(id))
         else {
             return;
         };
-        let id = a.id.clone().unwrap_or_default();
-        if !self.artist_pics.contains_key(&id) {
-            let name = a.name.clone();
+        if !self.artist_pics.contains_key(id) {
+            let id = id.to_owned();
+            let name = name.clone();
             self.artist_pics.insert(id.clone(), None);
             self.backend
                 .request(backend::Req::ArtistPicture { id, name });

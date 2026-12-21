@@ -2,6 +2,13 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [2.0.10] - 2026-12-21
+
+### Fixed
+
+- Discord Rich Presence uses the selected app icon as a badge and combines both lines when requested. Hidden card fields stay out of the activity, and the third line appears as the cover tooltip.
+- The Discord Listen together button opens a YouRust invitation that preserves the room's relay or LAN/VPN address, including when YouRust is already open. The Inno Setup installer registers the `yourust://` links used by the invitation page.
+
 ## [2.0.9] - 2026-12-20
 
 ### Added

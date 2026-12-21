@@ -3,7 +3,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::jam::normalize_code as normalize;
 use crate::link::Link;
 
 static PENDING: Mutex<Vec<Link>> = Mutex::new(Vec::new());
@@ -18,27 +17,13 @@ const HERE_MSG: &str = "here";
 const RELAUNCH_FLAG: &str = "--relaunch";
 const EXIT_AFTER_FLAG: &str = "--exit-after";
 
-pub fn parse(arg: &str) -> Option<String> {
-    let (code, relay) = crate::jam::parse_join_input(arg)?;
-    if let Some(ep) = relay {
-        crate::jam::set_pending_join_endpoint(Some(ep));
-    }
-    Some(code)
-}
-
 fn message(link: &Link, word: &str) -> String {
     match link {
-        Link::Jam(code) => code.clone(),
+        Link::Jam { code, endpoint } => {
+            crate::jam::share_link_with_relay(code, endpoint.as_deref())
+        }
         _ => word.to_owned(),
     }
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn received(msg: &str) -> Option<Link> {
-    let msg = msg.trim();
-    normalize(msg)
-        .map(Link::Jam)
-        .or_else(|| crate::link::parse(msg))
 }
 
 pub fn from_args() -> Option<(Link, String)> {
@@ -143,7 +128,7 @@ mod win {
     };
     use windows::core::HSTRING;
 
-    use super::{HERE_MSG, MAX_MSG, SHOW, SHOW_MSG, pipe_name, push, received};
+    use super::{HERE_MSG, MAX_MSG, SHOW, SHOW_MSG, pipe_name, push};
 
     pub(super) fn forward_to_pipe(name: &str, msg: &str) -> bool {
         for _ in 0..20 {
@@ -238,9 +223,9 @@ mod win {
             wake();
             return true;
         }
-        match received(trimmed) {
+        match crate::link::parse(trimmed) {
             Some(link) => {
-                log::info!("link received from another launch: {link:?}");
+                log::info!("link received from another launch");
                 push(link);
                 wake();
             }
@@ -277,18 +262,34 @@ mod tests {
     }
 
     #[test]
-    fn parse_jam_links() {
-        assert!(parse("yourust://jam/ABCDEF").is_some());
-        assert!(parse("ytm-rs://jam/ABCDEF").is_some());
-        assert!(parse("yourust://jam/ABCD").is_none());
-        assert!(parse("https://example.com").is_none());
+    fn forwards_jam_invites_with_the_original_endpoint() {
+        for endpoint in [
+            None,
+            Some("192.168.1.25:39472"),
+            Some("wss://custom.example/jam?room=abc"),
+        ] {
+            let url = crate::jam::discord_invite_link("ABC234", endpoint).unwrap();
+            let link = crate::link::parse(&url).unwrap();
+            assert_eq!(
+                link,
+                Link::Jam {
+                    code: "ABC234".into(),
+                    endpoint: endpoint.map(str::to_owned)
+                }
+            );
+            assert_eq!(crate::link::parse(&message(&link, &url)), Some(link));
+        }
+        assert!(crate::link::parse("yourust://jam/ABCD").is_none());
     }
 
     #[test]
     fn push_and_take_links_and_show_flag() {
         let _ = take();
         let _ = take_show();
-        push(Link::Jam("ABCDEF".into()));
+        push(Link::Jam {
+            code: "ABCDEF".into(),
+            endpoint: None,
+        });
         assert_eq!(take().len(), 1);
         assert!(take().is_empty());
         SHOW.store(true, Ordering::Relaxed);

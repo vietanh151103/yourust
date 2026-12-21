@@ -53,8 +53,10 @@ pub static ALL: &[Variant] = &[
     variant!("fluent", || "Fluent"),
 ];
 
-/// Where the website serves the icons' badges (`site/badge`).
-const BADGE_BASE: &str = "https://grapedjuice.github.io/ytm-rs/badge/";
+const ASSET_BASE: &str =
+    "https://raw.githubusercontent.com/vietanh151103/yourust/main/crates/yourust-egui/";
+const DEFAULT_BADGE_PATH: &str = "assets/icon/icon.png";
+const VARIANT_BADGE_DIR: &str = "site/badge/";
 
 pub fn get(id: &str) -> &'static Variant {
     ALL.iter().find(|v| v.id == id).unwrap_or(&ALL[0])
@@ -66,7 +68,11 @@ impl Variant {
     }
 
     pub fn badge_url(&self) -> String {
-        format!("{BADGE_BASE}{}.png", self.id)
+        if self.id == DEFAULT_ICON {
+            format!("{ASSET_BASE}{DEFAULT_BADGE_PATH}")
+        } else {
+            format!("{ASSET_BASE}{VARIANT_BADGE_DIR}{}.png", self.id)
+        }
     }
 
     pub fn badge(&self) -> &'static [u8] {
@@ -75,11 +81,12 @@ impl Variant {
 
     /// The icon whose badge is at `url`.
     pub fn by_badge_url(url: &str) -> Option<&'static Self> {
-        ALL.iter().find(|v| {
-            url.strip_prefix(BADGE_BASE)
-                .and_then(|f| f.strip_suffix(".png"))
-                == Some(v.id)
-        })
+        let path = url.strip_prefix(ASSET_BASE)?;
+        if path == DEFAULT_BADGE_PATH {
+            return Some(get(DEFAULT_ICON));
+        }
+        let id = path.strip_prefix(VARIANT_BADGE_DIR)?.strip_suffix(".png")?;
+        ALL.iter().find(|v| v.badge.is_some() && v.id == id)
     }
 
     /// The PNG of the smallest entry at least `size` px wide (else the largest).

@@ -23,3 +23,5 @@ Self-hostable WebSocket relay for **YouRust** Listening Together ("Jam") rooms. 
 ## Local Health Check
 `GET /health` returns HTTP `200 ok`.
 WebSocket endpoint: `wss://<your-worker>.workers.dev/jam`.
+
+`GET /join` serves the page opened by the Discord **Listen together** button. The browser reads the invitation from the URL fragment. **Open YouRust** uses the `yourust://` protocol registered by the Inno Setup installer. Guests can also copy the invitation into the app, including when running the portable build.

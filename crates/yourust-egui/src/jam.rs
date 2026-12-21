@@ -28,12 +28,6 @@ const PING_EVERY: Duration = Duration::from_secs(25);
 
 const DEFAULT_INTERNET_RELAY: &str = include_str!("../../../relay/default-url.txt");
 
-static PENDING_JOIN_ENDPOINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
-fn pending_endpoint_slot() -> &'static Mutex<Option<String>> {
-    PENDING_JOIN_ENDPOINT.get_or_init(|| Mutex::new(None))
-}
-
 /// A listener's custom relay takes precedence over the shipped Internet relay.
 pub fn internet_relay(custom: &str) -> Option<String> {
     if !custom.trim().is_empty() {
@@ -46,19 +40,6 @@ pub fn internet_relay(custom: &str) -> Option<String> {
         runtime.trim()
     };
     (!effective.is_empty()).then(|| effective.to_owned())
-}
-
-pub fn set_pending_join_endpoint(endpoint: Option<String>) {
-    *pending_endpoint_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = endpoint.filter(|s| !s.trim().is_empty());
-}
-
-pub fn take_pending_join_endpoint() -> Option<String> {
-    pending_endpoint_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -99,15 +80,33 @@ fn new_client_id() -> String {
     format!("m-{:016x}", splitmix64(&mut seed))
 }
 
-pub fn share_link(code: &str) -> String {
-    share_link_with_relay(code, None)
-}
-
 pub fn share_link_with_relay(code: &str, endpoint: Option<&str>) -> String {
     match endpoint.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ep) => format!("yourust://jam/{code}?r={}", percent_encode_query(ep)),
         None => format!("yourust://jam/{code}"),
     }
+}
+
+fn discord_invite_page() -> Option<&'static str> {
+    static PAGE: OnceLock<Option<String>> = OnceLock::new();
+    PAGE.get_or_init(|| {
+        let relay = url::Url::parse(DEFAULT_INTERNET_RELAY.trim()).ok()?;
+        if !matches!(relay.scheme(), "wss" | "https") || relay.host().is_none() {
+            return None;
+        }
+        let origin = relay.origin().ascii_serialization();
+        let (_, authority) = origin.split_once("://")?;
+        Some(format!("https://{authority}/join"))
+    })
+    .as_deref()
+}
+
+/// Rich Presence buttons take web URLs. The fragment keeps the invite out of relay HTTP requests.
+pub fn discord_invite_link(code: &str, endpoint: Option<&str>) -> Option<String> {
+    let page = discord_invite_page()?;
+    let target = share_link_with_relay(&normalize_code(code)?, endpoint);
+    let link = format!("{page}#{target}");
+    (link.len() <= 512).then_some(link)
 }
 
 fn percent_encode_query(s: &str) -> String {
@@ -299,6 +298,9 @@ pub fn parse_join_input(raw: &str) -> Option<(String, Option<String>)> {
         return None;
     }
 
+    let text = discord_invite_page()
+        .and_then(|page| text.strip_prefix(page)?.strip_prefix('#'))
+        .unwrap_or(text);
     if let Some(rest) = text
         .strip_prefix("yourust://jam/")
         .or_else(|| text.strip_prefix("ytm-rs://jam/"))

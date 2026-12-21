@@ -421,7 +421,7 @@ fn example(app_icon: &'static str) -> Presence {
         artist_id: None,
         album: Some(crate::tr!("ui-album").into()),
         album_id: None,
-        art: Some(discord::ICON.into()),
+        art: Some(crate::appicon::get(app_icon).badge_url()),
         artist_pic: None,
         app_icon,
         start_ms: now - 79_000,
@@ -580,8 +580,8 @@ const GAP: f32 = 8.0;
 const GREEN: Color32 = Color32::from_rgb(0x23, 0xa5, 0x5a);
 
 fn profile_card(ui: &mut Ui, c: &Card, width: f32) {
-    let lines: Vec<_> = c.lines.iter().flatten().collect();
-    let text_h = lines.len() as f32 * LINE + if c.times.is_some() { TIME } else { 0.0 };
+    let lines = c.lines[..2].iter().flatten();
+    let text_h = lines.clone().count() as f32 * LINE + if c.times.is_some() { TIME } else { 0.0 };
     let body_h = if c.art.is_some() {
         ART.max(text_h)
     } else {
@@ -622,29 +622,26 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32) {
     if let Some(art) = &c.art {
         let r = Rect::from_min_size(pos2(x, y), Vec2::splat(ART));
         ui.painter().rect_filled(r, 8.0, theme::glass(0.08));
-        widgets::paint_remote(ui, art, r, 8.0, full_uv(), Color32::WHITE);
+        paint_art(ui, art, r, 8.0);
+        if let Some(line) = &c.lines[2] {
+            ui.interact(r, ui.id().with("presence-art"), Sense::hover())
+                .on_hover_text(&line.text);
+        }
         if let Some(pic) = &c.badge {
             let b = Rect::from_center_size(r.right_bottom() - vec2(3.0, 3.0), Vec2::splat(22.0));
             ui.painter()
                 .circle_filled(b.center(), 13.5, Color32::from_black_alpha(200));
             ui.painter()
                 .circle_filled(b.center(), 11.0, theme::glass(0.12));
-            // The app icon's badge is in the app: the website may not serve it yet.
-            match crate::appicon::Variant::by_badge_url(&pic.url) {
-                Some(v) => egui::Image::from_bytes(
-                    format!("bytes://discord-badge/{}.png", v.id),
-                    v.badge(),
-                )
-                .corner_radius(11.0)
-                .paint_at(ui, b),
-                None => widgets::paint_remote(ui, &pic.url, b, 11.0, full_uv(), Color32::WHITE),
-            }
+            paint_art(ui, &pic.url, b, 11.0);
+            ui.interact(b, ui.id().with("presence-badge"), Sense::hover())
+                .on_hover_text(&pic.name);
         }
         x += ART + 12.0;
     }
     let tw = rect.right() - PAD - x;
     let mut ty = y + ((body_h - text_h) / 2.0).max(0.0);
-    for (i, l) in lines.iter().enumerate() {
+    for (i, l) in lines.enumerate() {
         let (font, color) = if i == 0 && c.lines[0].is_some() {
             (theme::bold(15.0), theme::text())
         } else {
@@ -668,6 +665,19 @@ fn profile_card(ui: &mut Ui, c: &Card, width: f32) {
             theme::text(),
         );
         y += BUTTON + GAP;
+    }
+}
+
+fn paint_art(ui: &Ui, url: &str, rect: Rect, radius: f32) {
+    if let Some(variant) = crate::appicon::Variant::by_badge_url(url) {
+        egui::Image::from_bytes(
+            format!("bytes://discord-badge/{}.png", variant.id),
+            variant.badge(),
+        )
+        .corner_radius(radius)
+        .paint_at(ui, rect);
+    } else {
+        widgets::paint_remote(ui, url, rect, radius, full_uv(), Color32::WHITE);
     }
 }
 

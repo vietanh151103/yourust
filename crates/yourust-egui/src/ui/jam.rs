@@ -131,12 +131,13 @@ impl Session {
         self.guest() && !self.control
     }
 
-    /// The room's code, once it has let you in.
-    pub fn code(&self) -> Option<&str> {
-        self.conn
+    /// A room invitation to share from Discord after the relay has confirmed membership.
+    pub(super) fn discord_invite(&self) -> Option<String> {
+        let conn = self
+            .conn
             .as_ref()
-            .filter(|_| self.welcomed)
-            .map(|c| c.code.as_str())
+            .filter(|_| self.welcomed && !self.reconnecting)?;
+        crate::jam::discord_invite_link(&conn.code, conn.share_endpoint())
     }
 
     pub fn member_count(&self) -> usize {
@@ -216,13 +217,11 @@ fn start_with(app: &mut App, code: String) {
 }
 
 pub fn join(app: &mut App, raw_input: &str) {
-    let pending_ep = crate::jam::take_pending_join_endpoint();
-    let Some((code, parsed_ep)) = crate::jam::parse_join_input(raw_input) else {
+    let Some((code, endpoint)) = crate::jam::parse_join_input(raw_input) else {
         app.jam.error = Some(crate::tr!("jam-code-length").into());
         return;
     };
-    let endpoint_override = parsed_ep.or(pending_ep);
-    let Some(endpoint) = connection_endpoint(app, endpoint_override) else {
+    let Some(endpoint) = connection_endpoint(app, endpoint) else {
         return;
     };
     if app.jam.conn.as_ref().is_some_and(|connection| {
@@ -338,17 +337,19 @@ pub fn dev_script(app: &mut App, ctx: &egui::Context, now: f64) {
     }
 }
 
-/// A link (or a code from another launch) asked to join a room: its code is filled in on
+/// A link from another launch asked to join a room: its invitation is filled in on
 /// the page, and joining waits for Join, so a web page can't put anyone in a room.
-pub fn open_link(app: &mut App, code: String) {
+pub fn open_link(app: &mut App, code: &str, endpoint: Option<&str>) {
     app.go(Page::Jam);
-    let normalized = crate::jam::normalize_code(&code);
-    if normalized.is_some()
-        && app.jam.conn.as_ref().map(|c| Some(&c.code)) == Some(normalized.as_ref())
-    {
+    if app.jam.conn.as_ref().is_some_and(|conn| {
+        conn.code == code && endpoint.is_none_or(|ep| conn.share_endpoint() == Some(ep))
+    }) {
         return;
     }
-    app.jam.code_input = normalized.unwrap_or(code);
+    app.jam.code_input = match endpoint {
+        Some(_) => crate::jam::share_link_with_relay(code, endpoint),
+        None => code.to_owned(),
+    };
     app.jam.error = None;
     if app.jam.conn.is_some() {
         app.toast(crate::tr!("jam-leave-before-joining"));
@@ -1207,7 +1208,7 @@ fn lobby(app: &mut App, ui: &mut Ui) {
                             RichText::new("ABC234  |  IP:PORT#ABC234").color(theme::text_faint()),
                         )
                         .font(theme::semibold(15.0))
-                        .char_limit(220)
+                        .char_limit(512)
                         .frame(egui::Frame::NONE)
                         .align(egui::Align2::LEFT_CENTER)
                         .desired_width(inner.width()),

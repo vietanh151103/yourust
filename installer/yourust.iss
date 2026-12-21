@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.9"
+  #define MyAppVersion "2.0.10"
 #endif
 #ifndef StageDir
   #define StageDir "..\target\tmp\setup-stage\payload"
@@ -43,6 +43,7 @@ CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 OutputDir={#OutDir}
 OutputBaseFilename={#OutBaseFilename}
+ChangesAssociations=yes
 
 [Languages]
 Name: "vietnamese"; MessagesFile: "compiler:Default.isl,Vietnamese.isl"
@@ -61,6 +62,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Registry]
+Root: HKA; Subkey: "Software\Classes\yourust"; ValueType: string; ValueData: "URL:YouRust"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\yourust"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\yourust\shell\open\command"; ValueType: string; ValueData: """{app}\yourust-egui.exe"" ""%1"""
 
 [Icons]
 Name: "{autoprograms}\YouRust"; Filename: "{app}\yourust-egui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\yourust.ico"

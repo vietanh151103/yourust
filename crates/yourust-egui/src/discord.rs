@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use yourust_platform::{DiscordActivity, DiscordRpcClient};
 
 pub const APP_NAME: &str = "YouRust";
-pub const ICON: &str = "";
 
 const DISCORD_MIN_UPDATE_GAP: Duration = Duration::from_secs(4);
 const DISCORD_RECONNECT_GAP: Duration = Duration::from_secs(15);
@@ -222,7 +221,7 @@ impl Card {
                 ..Default::default()
             };
         }
-        let song_url = (!p.video_id.is_empty())
+        let song_url = crate::jam::is_video_id(&p.video_id)
             .then(|| format!("https://music.youtube.com/watch?v={}", p.video_id));
         let artist_url = p
             .artist_id
@@ -234,21 +233,17 @@ impl Card {
             .map(|id| format!("https://music.youtube.com/browse/{id}"));
 
         let field = |s: Show, allow_link: bool| -> Option<Line> {
-            match s {
-                Show::Title => Some(Line {
-                    text: p.title.clone(),
-                    url: allow_link.then(|| song_url.clone()).flatten(),
-                }),
-                Show::Artist => Some(Line {
-                    text: p.artist.clone(),
-                    url: allow_link.then(|| artist_url.clone()).flatten(),
-                }),
-                Show::Album => p.album.clone().map(|a| Line {
-                    text: a,
-                    url: allow_link.then(|| album_url.clone()).flatten(),
-                }),
-                Show::Nothing => None,
-            }
+            let (text, url) = match s {
+                Show::Title => (p.title.as_str(), &song_url),
+                Show::Artist => (p.artist.as_str(), &artist_url),
+                Show::Album => (p.album.as_deref()?, &album_url),
+                Show::Nothing => return None,
+            };
+            let text = text.trim();
+            (!text.is_empty()).then(|| Line {
+                text: text.to_owned(),
+                url: allow_link.then(|| url.clone()).flatten(),
+            })
         };
 
         let mut buttons: Vec<(&'static str, String)> = Vec::new();
@@ -282,28 +277,36 @@ impl Card {
         }
 
         let art = prefs.art.then(|| p.art.clone()).flatten();
-        let show_badge = prefs.badge == BadgeShows::Artist && art.is_some();
+        let badge = art.as_ref().and_then(|_| match prefs.badge {
+            BadgeShows::Nothing => None,
+            BadgeShows::Artist => p.artist_pic.clone(),
+            BadgeShows::AppIcon => Some(Badge {
+                name: APP_NAME.to_owned(),
+                url: crate::appicon::get(p.app_icon).badge_url(),
+            }),
+        });
         let art_url = if art.is_some() && prefs.art_link {
             album_url.clone().or_else(|| song_url.clone())
         } else {
             None
         };
+        let mut line1 = field(prefs.lines[0], prefs.links[0]);
+        let line2 = field(prefs.lines[1], prefs.links[1]);
+        // Discord's member list can use only one activity field for the status text.
+        if prefs.status == Status::Both
+            && let (Some(first), Some(second)) = (&mut line1, &line2)
+        {
+            first.text = format!("{} - {}", first.text, second.text);
+        }
+        let line3 = art.as_ref().and_then(|_| field(prefs.lines[2], false));
 
         Self {
             name,
             status: prefs.status,
-            lines: [
-                field(prefs.lines[0], prefs.links[0]),
-                field(prefs.lines[1], prefs.links[1]),
-                field(prefs.lines[2], false),
-            ],
+            lines: [line1, line2, line3],
             art,
             art_url,
-            badge: if show_badge {
-                p.artist_pic.clone()
-            } else {
-                None
-            },
+            badge,
             times: if prefs.progress && !p.paused {
                 Some((p.start_ms, p.end_ms))
             } else {
@@ -348,13 +351,18 @@ impl Card {
     }
 
     pub fn status_text(&self) -> &str {
-        let line = |i: usize| self.lines[i].as_ref().map(|l| l.text.as_str());
+        self.status_line()
+            .and_then(|i| self.lines[i].as_ref())
+            .map_or_else(|| self.name(), |line| line.text.as_str())
+    }
+
+    fn status_line(&self) -> Option<usize> {
         match self.status {
             Status::Name => None,
-            Status::Line1 | Status::Both => line(0),
-            Status::Line2 => line(1),
+            Status::Line1 => self.lines[0].as_ref().map(|_| 0),
+            Status::Line2 => self.lines[1].as_ref().map(|_| 1),
+            Status::Both => self.lines[..2].iter().position(Option::is_some),
         }
-        .unwrap_or(self.name())
     }
 }
 
@@ -405,31 +413,18 @@ pub fn card_to_activity(card: &Card) -> DiscordActivity {
     let line1 = card.lines[1].as_ref();
     let line2 = card.lines[2].as_ref();
 
-    let details = line0
-        .map(|l| l.text.clone())
-        .unwrap_or_else(|| card.name().to_owned());
-    let state = if card.status == Status::Name && line0.is_none() && line1.is_none() {
-        "Listening to music".to_owned()
-    } else {
-        line1
-            .map(|l| l.text.clone())
-            .or_else(|| line2.map(|l| l.text.clone()))
-            .unwrap_or_else(|| card.name().to_owned())
-    };
-    let status_display_type = match card.status {
-        Status::Name => Some(0),
-        Status::Line1 | Status::Both => Some(2),
-        Status::Line2 => Some(1),
-    };
+    let status_display_type = card
+        .status_line()
+        .map_or(0, |line| if line == 0 { 2 } else { 1 });
 
     DiscordActivity {
-        details,
-        state,
+        details: line0.map_or_else(String::new, |l| l.text.clone()),
+        state: line1.map_or_else(String::new, |l| l.text.clone()),
         start_unix: card.times.map(|(s, _)| s / 1000),
         end_unix: card.times.and_then(|(_, e)| e.map(|v| v / 1000)),
         activity_type: Some(2),
         name: card.name.clone(),
-        status_display_type,
+        status_display_type: Some(status_display_type),
         details_url: line0.and_then(|l| l.url.clone()),
         state_url: line1.and_then(|l| l.url.clone()),
         large_image: card.art.clone(),
@@ -688,6 +683,101 @@ mod tests {
         );
         assert!(hidden.art.is_none() && hidden.buttons.is_empty());
         assert_eq!(hidden.status, Status::Name);
+        let activity = activity_json(&hidden);
+        for key in ["details", "state", "assets", "timestamps", "buttons"] {
+            assert!(activity.get(key).is_none(), "unexpected field {key}");
+        }
+    }
+
+    fn activity_json(card: &Card) -> serde_json::Value {
+        let payload =
+            yourust_platform::discord::activity_payload(1, 1, Some(&card_to_activity(card)));
+        let json: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        json["args"]["activity"].clone()
+    }
+
+    #[test]
+    fn publishes_combined_status_and_falls_back_to_the_available_line() {
+        let presence = sample_presence();
+        let mut prefs = Prefs {
+            status: Status::Both,
+            app_name: "My Music".into(),
+            ..Prefs::default()
+        };
+        let card = Card::new(&presence, &prefs);
+        let activity = activity_json(&card);
+        assert_eq!(card.status_text(), "What is Love? - TWICE");
+        assert_eq!(activity["details"], card.status_text());
+        assert_eq!(activity["status_display_type"], 2);
+        assert_eq!(activity["name"], "My Music");
+        assert!(activity["details_url"].is_string() && activity["state_url"].is_string());
+
+        prefs.lines[0] = Show::Nothing;
+        let card = Card::new(&presence, &prefs);
+        let activity = activity_json(&card);
+        assert_eq!(card.status_text(), "TWICE");
+        assert_eq!(activity["status_display_type"], 1);
+        assert!(activity.get("details").is_none());
+
+        prefs.lines[1] = Show::Nothing;
+        let card = Card::new(&presence, &prefs);
+        let activity = activity_json(&card);
+        assert_eq!(card.status_text(), "My Music");
+        assert_eq!(activity["status_display_type"], 0);
+        assert!(activity.get("state").is_none());
+        assert_eq!(activity["assets"]["large_text"], "What is Love?");
+    }
+
+    #[test]
+    fn sends_selected_app_icon_as_a_badge_only_with_artwork() {
+        let mut presence = sample_presence();
+        let mut prefs = Prefs {
+            badge: BadgeShows::AppIcon,
+            ..Prefs::default()
+        };
+        for id in [crate::appicon::DEFAULT_ICON, "wave"] {
+            presence.app_icon = id;
+            let card = Card::new(&presence, &prefs);
+            let activity = activity_json(&card);
+            let url = activity["assets"]["small_image"].as_str().unwrap();
+            let icon = crate::appicon::Variant::by_badge_url(url).unwrap();
+            assert_eq!(icon.id, id);
+            assert_eq!(activity["assets"]["small_text"], APP_NAME);
+        }
+
+        prefs.art = false;
+        let card = Card::new(&presence, &prefs);
+        assert!(activity_json(&card).get("assets").is_none());
+        assert!(card.lines[2].is_none());
+    }
+
+    #[test]
+    fn sends_a_room_invite_and_keeps_song_and_album_buttons_conditional() {
+        let mut presence = sample_presence();
+        let mut prefs = Prefs {
+            buttons: [Page::Jam, Page::Album],
+            ..Prefs::default()
+        };
+        assert_eq!(Card::new(&presence, &prefs).buttons.len(), 1);
+
+        presence.jam = crate::jam::discord_invite_link("ABC234", Some("192.168.1.25:39472"));
+        let activity = activity_json(&Card::new(&presence, &prefs));
+        let jam_url = activity["buttons"][0]["url"].as_str().unwrap();
+        assert!(jam_url.starts_with("https://"));
+        assert_eq!(
+            crate::jam::parse_join_input(jam_url),
+            Some(("ABC234".into(), Some("192.168.1.25:39472".into())))
+        );
+        assert_eq!(
+            activity["buttons"][1]["url"],
+            "https://music.youtube.com/browse/MPREb_album123"
+        );
+
+        prefs.buttons = [Page::Song, Page::None];
+        presence.video_id = "local:example.m4a".into();
+        let activity = activity_json(&Card::new(&presence, &prefs));
+        assert!(activity.get("buttons").is_none());
+        assert!(activity.get("details_url").is_none());
     }
 
     #[test]
