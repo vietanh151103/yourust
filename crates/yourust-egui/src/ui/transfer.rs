@@ -6,9 +6,7 @@ use std::sync::atomic::Ordering;
 
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use super::pages::{
-    filter_show, page_title, setting_row, settings_card, settings_section as section,
-};
+use super::pages::{page_title, setting_row, settings_card, settings_section as section};
 use super::widgets::{self, icon_at, named, paint_cover, pill, text_at};
 use super::{Action, App, LibTab, Page};
 use crate::model::{Target, Thumb, Track as YtTrack};
@@ -65,9 +63,8 @@ pub struct Setup {
     pub signed_out_query: Option<String>,
     /// The review is open; until then the song list stays up so the matches can be looked over.
     reviewing: bool,
-    /// Expandable "Paste sp_dc cookie" input in the Spotify account section.
-    cookie_import_open: bool,
-    cookie_input: String,
+    /// The user's public Spotify developer application ID.
+    pub(super) spotify_client_id: String,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -457,7 +454,7 @@ fn setup(app: &mut App, ui: &mut Ui) {
                             dim(ui, crate::tr!("transfer-loading-library"));
                         });
                     }
-                    Account::SignedOut | Account::Failed(_) => {
+                    Account::SignedOut | Account::AccessDenied { .. } | Account::Failed(_) => {
                         dim(ui, crate::tr!("transfer-spotify-sign-in-desc"));
                     }
                 }
@@ -508,6 +505,9 @@ fn setup(app: &mut App, ui: &mut Ui) {
                     }
                     None => {}
                 }
+                if let Some(entry) = chosen {
+                    ui.hyperlink_to(crate::tr!("transfer-open-on-spotify"), entry.source.url());
+                }
                 ui.add_space(14.0);
             });
         } else {
@@ -543,14 +543,10 @@ fn setup(app: &mut App, ui: &mut Ui) {
                 start = true;
             }
             ui.add_space(8.0);
-            let estimate = match chosen.and_then(|c| c.count) {
+            let estimate = match chosen {
                 _ if batch => crate::tr!("transfer-batch-sequence").to_owned(),
                 _ if needs_sign_in => crate::tr!("transfer-sign-in-liked").to_owned(),
-                Some(n) => {
-                    let secs = (n as u64 / 20).max(5);
-                    crate::tr!("transfer-estimate", time = fmt_secs(secs), count = fmt_n(n))
-                }
-                None if chosen.is_some() => crate::tr!("transfer-listen-while-running").to_owned(),
+                Some(_) => crate::tr!("transfer-listen-while-running").to_owned(),
                 None => crate::tr!("transfer-pick-playlist").to_owned(),
             };
             ui.vertical_centered(|ui| dim(ui, &estimate));
@@ -668,7 +664,7 @@ fn synced(app: &mut App, ui: &mut Ui) {
         );
         ui.add_space(6.0);
         for link in &links {
-            let own = Transfer::own(link, &api);
+            let own = xfer.own(link, &api);
             let busy = checking.as_deref() == Some(link.key.as_str());
             let to_review = link.to_review;
             let gone = matches!(
@@ -688,7 +684,7 @@ fn synced(app: &mut App, ui: &mut Ui) {
                 pos2(rect.left() + 2.0, rect.center().y - 22.0),
                 vec2(44.0, 44.0),
             );
-            if link.key == Source::Liked.key() {
+            if link.liked {
                 ui.painter()
                     .rect_filled(img, theme::corner(8.0), Color32::from_rgb(80, 56, 200));
                 widgets::heart(ui, img.center(), 20.0, 1.0, Color32::WHITE, Color32::WHITE);
@@ -707,9 +703,7 @@ fn synced(app: &mut App, ui: &mut Ui) {
             widgets::menu_popup(&more).show(|ui| act = link_menu(ui, link, own, false));
             let need = if busy {
                 None
-            } else if !own {
-                Some((crate::tr!("sync-use-sign-in"), LinkAct::Adopt, false))
-            } else if gone {
+            } else if own && gone {
                 Some((crate::tr!("sync-stop"), LinkAct::Stop, false))
             } else if link.problem == Some(Problem::SpotifySignIn) {
                 Some((
@@ -808,10 +802,11 @@ fn synced(app: &mut App, ui: &mut Ui) {
                     xfer.review_link(&app.backend, &link.key);
                     reset_run(app);
                 }
-                Some(LinkAct::Adopt) => xfer.adopt_link(&link.key, &api),
                 Some(LinkAct::Stop) => xfer.unlink(&link.key),
                 Some(LinkAct::Remove(on)) => xfer.set_remove(&link.key, on),
-                Some(LinkAct::SignIn) => app.start_spotify_sign_in(ui.ctx()),
+                Some(LinkAct::SignIn) => {
+                    app.start_spotify_sign_in(ui.ctx(), spotify_client_id_field(true))
+                }
                 Some(LinkAct::Open) => match &link.playlist {
                     Some(id) => app.actions.push(Action::Open(Target::Playlist(id.clone()))),
                     None => app.actions.push(Action::Go(Page::Library(LibTab::Songs))),
@@ -831,7 +826,6 @@ const WARN: Color32 = Color32::from_rgb(255, 207, 92);
 pub(super) enum LinkAct {
     Check,
     Review,
-    Adopt,
     Stop,
     Open,
     SignIn,
@@ -1072,7 +1066,9 @@ fn source_row(ui: &mut Ui, e: &Entry, selected: bool, multiple: bool, accent: Co
 
 fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: bool) {
     let xfer = app.transfer.clone();
+    let client_id_field = spotify_client_id_field(compact);
     let busy = xfer.signing_in.load(Ordering::Relaxed);
+    let importing = xfer.running();
     let (mut sign_in, mut sign_out) = (false, false);
     let (title, desc) = match account {
         Account::SignedIn { name, .. } if compact => (
@@ -1117,6 +1113,10 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
                 crate::tr!("transfer-private-sign-in")
             ),
         ),
+        Account::AccessDenied { .. } => (
+            crate::tr!("transfer-spotify-account").to_owned(),
+            crate::tr!("transfer-spotify-access-denied").to_owned(),
+        ),
         Account::Failed(e) => (crate::tr!("transfer-spotify-account").to_owned(), e.clone()),
     };
     let signed_in = matches!(
@@ -1126,7 +1126,7 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
     setting_row(ui, &title, Some(&desc), |ui| {
         if busy {
             widgets::loader(ui);
-        } else if signed_in {
+        } else if signed_in && !importing {
             sign_out = pill(
                 ui,
                 if compact {
@@ -1138,56 +1138,71 @@ fn spotify_account_row(app: &mut App, ui: &mut Ui, account: &Account, compact: b
                 false,
             )
             .clicked();
-        } else {
+        } else if !importing {
             sign_in = pill(ui, crate::tr!("transfer-sign-in-spotify"), None, true).clicked();
         }
     });
     if busy {
-        dim(ui, crate::tr!("settings-sign-in-finish"));
+        dim(ui, crate::tr!("transfer-spotify-checking-access"));
+    } else if importing {
+        dim(ui, crate::tr!("transfer-spotify-account-busy"));
+    } else if matches!(account, Account::SignedIn { .. }) {
+        dim(ui, crate::tr!("transfer-spotify-disconnect-desc"));
     }
-    if !signed_in && !busy {
-        super::pages::divider(ui);
-        setting_row(
-            ui,
-            crate::tr!("settings-sign-in-with-cookies"),
-            Some(crate::tr!("transfer-sp-dc-desc")),
-            |ui| {
-                if pill(ui, crate::tr!("transfer-paste-sp-dc"), None, false).clicked() {
-                    app.xfer.cookie_import_open = !app.xfer.cookie_import_open;
-                }
-            },
-        );
-        if app.xfer.cookie_import_open {
-            ui.add_space(4.0);
-            if super::account::cookie_paste_box(
-                ui,
-                &mut app.xfer.cookie_input,
-                crate::tr!("transfer-sp-dc-instructions"),
-                crate::tr!("transfer-sp-dc-hint"),
-                "https://open.spotify.com/",
-                busy,
-            ) {
-                let sp_dc = super::account::normalize_spotify_sp_dc(&app.xfer.cookie_input);
-                if !sp_dc.is_empty() {
-                    xfer.set_cookie(Some(sp_dc), &app.backend);
-                    app.xfer.cookie_input.clear();
-                    app.xfer.cookie_import_open = false;
-                }
+    if !signed_in && !busy && !importing {
+        if let Account::AccessDenied { details, reconnect } = account {
+            dim(ui, details);
+            if !reconnect
+                && pill(
+                    ui,
+                    crate::tr!("transfer-spotify-recheck-access"),
+                    None,
+                    false,
+                )
+                .clicked()
+            {
+                xfer.retry_access(&app.backend);
             }
+        }
+        super::pages::divider(ui);
+        setting_row(ui, crate::tr!("transfer-spotify-client-id"), None, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.xfer.spotify_client_id)
+                    .id(client_id_field)
+                    .desired_width(210.0)
+                    .char_limit(64),
+            );
+        });
+        dim(
+            ui,
+            &crate::tr!(
+                "transfer-spotify-client-id-desc",
+                uri = crate::transfer::REDIRECT_REGISTRATION
+            ),
+        );
+        ui.hyperlink_to(
+            crate::tr!("transfer-spotify-dashboard"),
+            "https://developer.spotify.com/dashboard",
+        );
+        if pill(ui, crate::tr!("transfer-copy-redirect"), None, false).clicked() {
+            ui.ctx()
+                .copy_text(crate::transfer::REDIRECT_REGISTRATION.to_owned());
         }
     }
     if sign_out {
         app.xfer.pending.clear();
-        xfer.set_cookie(None, &app.backend);
+        xfer.disconnect(&app.backend);
         app.xfer.picked.clear();
-        // "Change" signs straight in again.
-        if compact {
-            sign_in = true;
-        }
+        app.xfer.link.clear();
     }
     if sign_in {
-        app.start_spotify_sign_in(ui.ctx());
+        app.start_spotify_sign_in(ui.ctx(), client_id_field);
     }
+}
+
+fn spotify_client_id_field(in_transfer: bool) -> egui::Id {
+    // The import page can already be visible while the Settings sheet fades out.
+    egui::Id::unique(("spotify-oauth-client-id", in_transfer))
 }
 
 fn destination(app: &mut App, ui: &mut Ui, chosen: Option<&Entry>, accent: Color32) {
@@ -2893,82 +2908,56 @@ fn failed(app: &mut App, ui: &mut Ui, e: &str) {
 
 // ------------------------------------------------------------ settings, sidebar
 
-/// Settings › Import.
+/// Settings › Connections › Import.
 pub fn settings_section(app: &mut App, ui: &mut Ui) {
     let xfer = app.transfer.clone();
     xfer.ensure_account(&app.backend);
     let account = xfer.account.lock().unwrap().clone();
-    section(
-        ui,
-        crate::tr!("transfer-import"),
-        None,
-        Some(super::pages::unavailable_note()),
-        |ui| {
-            if !filter_show(
-                ui,
-                &format!(
-                    "{} {}",
-                    crate::tr!("transfer-title"),
-                    crate::tr!("transfer-intro")
-                ),
-            ) {
-                return;
-            }
-            super::pages::unavailable_setting(ui, |ui| {
-                let w = ui.available_width();
-                let (rect, _) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
-                let b = Rect::from_min_size(
-                    pos2(rect.left(), rect.center().y - 22.0),
-                    vec2(44.0, 44.0),
-                );
-                badge(ui, b);
-                let x = b.right() + 16.0;
-                let tw = rect.right() - x - 120.0;
-                ui.painter().text(
-                    pos2(x, rect.center().y - 10.0),
-                    Align2::LEFT_CENTER,
-                    crate::tr!("transfer-title"),
-                    theme::semibold(14.5),
-                    theme::text(),
-                );
-                let intro = crate::tr!("transfer-intro");
-                let g = widgets::galley_wrapped(
-                    ui,
-                    intro,
-                    theme::regular(12.5),
-                    theme::text_dim(),
-                    tw,
-                    2,
-                );
-                let pos = pos2(x, rect.center().y + 2.0);
-                widgets::galley_tipped(ui, pos, g, theme::text_dim(), intro);
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect)
-                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                );
-                let _ = pill(&mut child, crate::tr!("settings-open"), None, false);
-                super::pages::divider(ui);
-                spotify_account_row(app, ui, &account, false);
-                super::pages::divider(ui);
-                let title = crate::tr!("sync-auto");
-                setting_row(ui, title, Some(crate::tr!("sync-auto-desc")), |ui| {
-                    let auto = xfer.auto();
-                    let _ = super::pages::dropdown_button(ui, auto.label(), 190.0, title);
-                });
+    section(ui, crate::tr!("transfer-import"), None, None, |ui| {
+        setting_row(
+            ui,
+            crate::tr!("transfer-title"),
+            Some(crate::tr!("transfer-intro")),
+            |ui| {
+                if pill(ui, crate::tr!("settings-open"), None, false).clicked() {
+                    app.actions.push(Action::Go(Page::Transfer));
+                }
+            },
+        );
+        super::pages::divider(ui);
+        spotify_account_row(app, ui, &account, false);
+        super::pages::divider(ui);
+        let title = crate::tr!("sync-auto");
+        setting_row(ui, title, Some(crate::tr!("sync-auto-desc")), |ui| {
+            let saved = xfer.auto();
+            let button = super::pages::dropdown_button(ui, saved.label(), 190.0, title);
+            widgets::menu_popup(&button).show(|ui| {
+                widgets::menu_body(ui, 190.0);
+                for value in Auto::ALL {
+                    if super::pages::option_row(ui, value.label(), value == saved).clicked() {
+                        xfer.set_auto(value);
+                        ui.close();
+                    }
+                }
             });
-        },
-    );
+        });
+    });
 }
 
 /// Whether the sidebar shows the transfer card: while it runs, waits or failed, and for
 /// a few seconds after it finishes (the summary stays on the transfer page).
-pub fn sidebar_visible(app: &App, now: f64) -> bool {
-    match app.transfer.job.lock().unwrap().as_ref().map(|j| &j.phase) {
+pub fn sidebar_visible(transfer: &Transfer, setup: &Setup, show_sync: bool, now: f64) -> bool {
+    let is_done = transfer
+        .job
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|job| job.phase == Phase::Done);
+    match is_done {
         // No transfer: a synced playlist that needs a look.
-        None => app.page != Page::Transfer && app.transfer.needs_you(&app.backend.api()).is_some(),
-        Some(Phase::Done) => app.xfer.done_at.is_none_or(|t| now - t < DONE_LINGER),
-        Some(_) => true,
+        None => show_sync && transfer.needs_you().is_some(),
+        Some(true) => setup.done_at.is_none_or(|t| now - t < DONE_LINGER),
+        Some(false) => true,
     }
 }
 
@@ -2977,7 +2966,7 @@ const DONE_LINGER: f64 = 6.0;
 
 /// The card above Settings in the sidebar while a transfer runs, waits or just finished.
 pub fn sidebar_card(app: &mut App, ui: &mut Ui, collapsed: bool, fade: f32, icon_x: f32) {
-    let synced = app.transfer.needs_you(&app.backend.api());
+    let synced = app.transfer.needs_you();
     let (frac, status, needs_review) = {
         let guard = app.transfer.job.lock().unwrap();
         let Some(job) = guard.as_ref() else {
@@ -3145,6 +3134,9 @@ fn synced_card(app: &mut App, ui: &mut Ui, row: &Row, collapsed: bool, fade: f32
 pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     if app.logged_in {
         app.transfer.ensure_schedule(&app.backend);
+        if let Some(delay) = app.transfer.scheduled_repaint() {
+            ctx.request_repaint_after(delay);
+        }
     }
     for notice in app.transfer.take_notices() {
         app.toast(notice);
@@ -3225,6 +3217,43 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spotify_client_id_fields_render_during_settings_close() {
+        let ctx = egui::Context::default();
+        let mut client_id = String::new();
+        let transfer_field = spotify_client_id_field(true);
+        let settings_field = spotify_client_id_field(false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut client_id).id(transfer_field));
+            egui::Area::new(egui::Id::new("settings-sheet"))
+                .fixed_pos(pos2(30.0, 40.0))
+                .show(ui.ctx(), |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut client_id).id(settings_field));
+                });
+        });
+        output.textures_delta.clear();
+        assert_ne!(transfer_field, settings_field);
+    }
+
+    #[test]
+    fn idle_transfer_sidebar_returns_on_the_first_frame() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-tmp")
+                .join(format!("spotify-idle-sidebar-{}", std::process::id()));
+            let transfer = Transfer::new(&root, std::sync::Arc::new(|| {}));
+            sender
+                .send(sidebar_visible(&transfer, &Setup::default(), true, 0.0))
+                .unwrap();
+        });
+        let visible = receiver
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("the first sidebar render must not block on the transfer job");
+        assert!(!visible);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn batch_done_shows_the_previous_playlists_missing_songs() {

@@ -49,6 +49,14 @@ impl SessionStore {
         }
     }
 
+    /// Keep Spotify credentials and the encrypted fallback separate from YouTube Music.
+    pub fn spotify(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into().join("spotify"),
+            target_name: "YouRust:spotify_oauth".to_owned(),
+        }
+    }
+
     /// Path to the DPAPI-encrypted session file used when cookies exceed CredMan size limits.
     pub fn dpapi_path(&self) -> PathBuf {
         self.data_dir.join("session.dpapi")
@@ -61,7 +69,11 @@ impl SessionStore {
 
     /// Persists Netscape-formatted cookies into Credential Manager or DPAPI-encrypted file.
     pub fn save_netscape_cookies(&self, netscape_text: &str) -> Result<StorageBackend, AuthError> {
-        let bytes = netscape_text.as_bytes();
+        self.save_secret(netscape_text)
+    }
+
+    pub fn save_secret(&self, value: &str) -> Result<StorageBackend, AuthError> {
+        let bytes = value.as_bytes();
         if bytes.len() <= CRED_MAX_SAFE_BYTES {
             cred_write_bytes(&self.target_name, bytes)?;
             secure_delete_file(&self.dpapi_path());
@@ -83,6 +95,10 @@ impl SessionStore {
 
     /// Loads persisted Netscape cookie text and identifies which backend stored it.
     pub fn load_netscape_cookies(&self) -> Result<Option<(String, StorageBackend)>, AuthError> {
+        self.load_secret()
+    }
+
+    pub fn load_secret(&self) -> Result<Option<(String, StorageBackend)>, AuthError> {
         if let Some(raw) = cred_read_bytes(&self.target_name)? {
             let text = String::from_utf8(raw)
                 .map_err(|e| AuthError::Storage(format!("stored cookie UTF-8 error: {e}")))?;
@@ -155,6 +171,43 @@ impl SessionStore {
 
         Ok(())
     }
+}
+
+/// Generates independent PKCE verifier and OAuth state values with the system RNG.
+#[cfg(windows)]
+pub fn pkce_material() -> Result<(String, [u8; 32], String), AuthError> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCryptHash, BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+
+    let mut random = [0u8; 64];
+    let mut challenge = [0u8; 32];
+    // SAFETY: The slices point to writable buffers and the handles select system providers.
+    unsafe {
+        BCryptGenRandom(
+            BCRYPT_ALG_HANDLE::default(),
+            &mut random,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    }
+    .ok()
+    .map_err(|e| AuthError::Storage(format!("OAuth randomness unavailable: {e}")))?;
+    let hex = |data: &[u8]| data.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let verifier = hex(&random[..32]);
+    let state = hex(&random[32..]);
+    // SAFETY: The SHA-256 provider writes at most the stated digest length.
+    unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            None,
+            verifier.as_bytes(),
+            &mut challenge,
+        )
+    }
+    .ok()
+    .map_err(|e| AuthError::Storage(format!("OAuth challenge unavailable: {e}")))?;
+    Ok((verifier, challenge, state))
 }
 
 #[cfg(windows)]

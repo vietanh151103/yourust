@@ -1031,7 +1031,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
     }
     ui.add_space(14.0 - 4.0 * t);
 
-    let transferring = super::transfer::sidebar_visible(app, ui.input(|i| i.time));
+    let transferring = super::transfer::sidebar_visible(
+        &app.transfer,
+        &app.xfer,
+        p != Page::Transfer,
+        ui.input(|i| i.time),
+    );
     // A downloaded update (Restart), or for a packaged copy a new one that's out (its notes).
     let (ready, available) = match app.updater.as_ref().map(|u| u.state()) {
         Some(crate::update::State::Ready { version, .. }) => (Some(version), false),

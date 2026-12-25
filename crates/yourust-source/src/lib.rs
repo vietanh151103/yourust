@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod cache;
 pub mod http;
+pub mod js_solver;
 pub mod model;
 pub mod rate_limit;
 pub mod stream;

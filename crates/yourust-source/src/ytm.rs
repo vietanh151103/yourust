@@ -1483,7 +1483,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             ));
         }
         let cache_key = format!(
-            "{}:{}:{}",
+            "v2:{}:{}:{}",
             self.auth_scope(),
             self.auth_epoch.load(Ordering::Relaxed),
             trimmed
@@ -3292,6 +3292,7 @@ struct RawShelf<'a> {
     title: String,
     strapline: Option<String>,
     strap_thumb: Option<String>,
+    is_list_shelf: bool,
     node: &'a Value,
 }
 
@@ -3321,6 +3322,7 @@ fn walk_shelves<'a>(val: &'a Value, out: &mut Vec<RawShelf<'a>>) {
                     title,
                     strapline,
                     strap_thumb,
+                    is_list_shelf: false,
                     node: carousel,
                 });
                 return;
@@ -3333,6 +3335,7 @@ fn walk_shelves<'a>(val: &'a Value, out: &mut Vec<RawShelf<'a>>) {
                     title,
                     strapline,
                     strap_thumb: None,
+                    is_list_shelf: true,
                     node: shelf,
                 });
                 return;
@@ -3347,6 +3350,7 @@ fn walk_shelves<'a>(val: &'a Value, out: &mut Vec<RawShelf<'a>>) {
                     title,
                     strapline: None,
                     strap_thumb: None,
+                    is_list_shelf: false,
                     node: grid,
                 });
                 return;
@@ -4338,6 +4342,7 @@ fn find_header_renderer(root: &Value) -> Option<&Value> {
         h.get("musicResponsiveHeaderRenderer")
             .or_else(|| h.get("musicDetailHeaderRenderer"))
             .or_else(|| h.get("musicImmersiveHeaderRenderer"))
+            .or_else(|| h.get("musicVisualHeaderRenderer"))
             .or_else(|| h.get("musicHeaderRenderer"))
             .or_else(|| {
                 h.get("musicEditablePlaylistDetailHeaderRenderer")
@@ -4361,6 +4366,7 @@ fn find_header_renderer(root: &Value) -> Option<&Value> {
                         .get("musicResponsiveHeaderRenderer")
                         .or_else(|| m.get("musicDetailHeaderRenderer"))
                         .or_else(|| m.get("musicImmersiveHeaderRenderer"))
+                        .or_else(|| m.get("musicVisualHeaderRenderer"))
                         .or_else(|| m.get("musicHeaderRenderer"))
                     {
                         *dst = Some(h);
@@ -4481,6 +4487,58 @@ fn parse_album_detail(album_id: &str, root: &Value) -> Result<AlbumDetail, Sourc
     })
 }
 
+fn extract_shelf_playlist_id(node: &Value) -> Option<String> {
+    const POINTERS: &[&str] = &[
+        "/bottomEndpoint/browseEndpoint/browseId",
+        "/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint/browseId",
+        "/title/runs/0/navigationEndpoint/browseEndpoint/browseId",
+        "/header/musicCarouselShelfBasicHeaderRenderer/moreContentButton/buttonRenderer/navigationEndpoint/browseEndpoint/browseId",
+        "/header/musicCarouselShelfBasicHeaderRenderer/title/runs/0/navigationEndpoint/browseEndpoint/browseId",
+        "/bottomEndpoint/watchPlaylistEndpoint/playlistId",
+        "/playButton/buttonRenderer/navigationEndpoint/watchPlaylistEndpoint/playlistId",
+        "/title/runs/0/navigationEndpoint/watchPlaylistEndpoint/playlistId",
+    ];
+    for ptr in POINTERS {
+        let Some(raw) = node
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if raw.starts_with("MPAD") || raw.starts_with("UC") {
+            continue;
+        }
+        if let Some(stripped) = raw.strip_prefix("VL") {
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+            continue;
+        }
+        if raw.starts_with("PL")
+            || raw.starts_with("OLAK")
+            || raw.starts_with("RDCLAK")
+            || raw.starts_with("FEmusic_")
+            || raw == "LM"
+        {
+            return Some(raw.to_string());
+        }
+    }
+    None
+}
+
+fn fill_track_artist(track: &mut TrackSummary, artist_ref: Option<&ArtistRef>) {
+    if track.artists.is_empty() {
+        if let Some(ar) = artist_ref {
+            track.artists.push(ar.name.clone());
+            if track.artist_refs.is_empty() {
+                track.artist_refs.push(ar.clone());
+            }
+        }
+    }
+}
+
 fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, SourceError> {
     let header = find_header_renderer(root)
         .ok_or_else(|| SourceError::Parse("missing artist header renderer".to_string()))?;
@@ -4488,13 +4546,28 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
     let name = collect_runs_text(header.get("title"));
     let description = Some(collect_runs_text(header.get("description"))).filter(|s| !s.is_empty());
     let thumbnails = parse_thumbnails(header.get("thumbnail"));
+    let monthly_audience = header
+        .get("monthlyListenerCount")
+        .map(|v| collect_runs_text(Some(v)))
+        .filter(|s| !s.is_empty());
     let sub_btn = header
         .get("subscriptionButton")
         .and_then(|b| b.get("subscribeButtonRenderer"));
-    let subscribers = sub_btn
-        .and_then(|s| s.get("subscriberCountText"))
-        .map(|v| collect_runs_text(Some(v)))
-        .filter(|s| !s.is_empty());
+    let subscribers = sub_btn.and_then(|s| {
+        s.get("subscriberCountText")
+            .map(|v| collect_runs_text(Some(v)))
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                s.get("shortSubscriberCountText")
+                    .map(|v| collect_runs_text(Some(v)))
+                    .filter(|t| !t.is_empty())
+            })
+            .or_else(|| {
+                s.get("longSubscriberCountText")
+                    .map(|v| collect_runs_text(Some(v)))
+                    .filter(|t| !t.is_empty())
+            })
+    });
     let subscribed = sub_btn
         .and_then(|s| s.get("subscribed"))
         .and_then(Value::as_bool)
@@ -4505,23 +4578,34 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| artist_id.starts_with("UC").then(|| artist_id.to_string()));
+    let mix = header
+        .pointer("/startRadioButton/buttonRenderer/navigationEndpoint/watchEndpoint/playlistId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    let mut raw_list = Vec::new();
-    walk_list_items(root, &mut raw_list);
+    let artist_ref = (!name.is_empty()).then(|| ArtistRef {
+        name: name.clone(),
+        id: Some(ArtistId(artist_id.to_string())),
+    });
+
     let mut top_tracks = Vec::new();
+    let mut top_playlist = None;
     let mut albums = Vec::new();
-    let mut dummy_artists = Vec::new();
-    for item in raw_list {
-        classify_list_item(item, &mut top_tracks, &mut albums, &mut dummy_artists);
-    }
-
     let mut singles = Vec::new();
+    let mut videos = Vec::new();
+    let mut library = Vec::new();
+    let mut library_list = None;
     let mut similar_artists = Vec::new();
     let mut playlists = Vec::new();
     let mut albums_browse = None;
     let mut singles_browse = None;
 
-    let mut seen_albums: HashSet<String> = albums.iter().map(|a| a.id.0.clone()).collect();
+    let mut seen_top: HashSet<String> = HashSet::new();
+    let mut seen_videos: HashSet<String> = HashSet::new();
+    let mut seen_library: HashSet<String> = HashSet::new();
+    let mut seen_albums: HashSet<String> = HashSet::new();
     let mut seen_singles: HashSet<String> = HashSet::new();
     let mut seen_artists: HashSet<String> = HashSet::new();
     let mut seen_playlists: HashSet<String> = HashSet::new();
@@ -4529,7 +4613,164 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
     let mut raw_shelves = Vec::new();
     walk_shelves(root, &mut raw_shelves);
     for raw in raw_shelves {
-        let lower = raw.title.trim().to_ascii_lowercase();
+        let lower = raw.title.trim().to_lowercase();
+        let shelf_pid = extract_shelf_playlist_id(raw.node);
+        let is_library_shelf = shelf_pid
+            .as_deref()
+            .is_some_and(|id| id.starts_with("FEmusic_library") || id.starts_with("FEmusic_liked"))
+            || lower.contains("from your library")
+            || lower.contains("in your library")
+            || lower.contains("thư viện của bạn")
+            || lower.contains("bibliothèque")
+            || lower.contains("bibliothek")
+            || lower.contains("biblioteca")
+            || lower.contains("ライブラリ")
+            || lower.contains("보관함")
+            || lower.contains("媒体库")
+            || lower.contains("媒體庫")
+            || lower.contains("библиотек");
+
+        let mut two_row = Vec::new();
+        walk_two_row_items(raw.node, &mut two_row);
+
+        let is_video_title = lower == "videos"
+            || lower == "video"
+            || lower.starts_with("video")
+            || lower.contains("music video")
+            || lower.contains("video âm nhạc")
+            || lower.contains("비디오")
+            || lower.contains("동영상")
+            || lower.contains("動画")
+            || lower.contains("视频")
+            || lower.contains("影片")
+            || lower.contains("vídeos")
+            || lower.contains("vidéos")
+            || lower.contains("видео");
+        let is_video_carousel = !raw.is_list_shelf
+            && !two_row.is_empty()
+            && two_row.iter().all(|c| {
+                c.pointer("/navigationEndpoint/watchEndpoint/videoId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+            })
+            && two_row.iter().any(|c| {
+                matches!(
+                    c.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                        .and_then(Value::as_str),
+                    Some(
+                        "MUSIC_VIDEO_TYPE_OMV"
+                            | "MUSIC_VIDEO_TYPE_UGC"
+                            | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"
+                    )
+                )
+            });
+        let is_video_shelf = !is_library_shelf && (is_video_title || is_video_carousel);
+
+        if is_library_shelf {
+            if library_list.is_none() {
+                library_list = shelf_pid;
+            }
+            let mut s_tracks = Vec::new();
+            let mut dummy_albums = Vec::new();
+            let mut dummy_playlists = Vec::new();
+            let mut dummy_artists = Vec::new();
+            for card in two_row {
+                classify_two_row_card(
+                    card,
+                    &mut s_tracks,
+                    &mut dummy_albums,
+                    &mut dummy_playlists,
+                    &mut dummy_artists,
+                );
+            }
+            let mut s_list = Vec::new();
+            walk_list_items(raw.node, &mut s_list);
+            for item in s_list {
+                classify_list_item_full(
+                    item,
+                    artist_ref.as_ref(),
+                    &mut s_tracks,
+                    &mut dummy_albums,
+                    &mut dummy_artists,
+                    None,
+                );
+            }
+            for mut t in s_tracks {
+                fill_track_artist(&mut t, artist_ref.as_ref());
+                if seen_library.insert(t.id.0.clone()) {
+                    library.push(t);
+                }
+            }
+            continue;
+        }
+
+        if is_video_shelf {
+            let mut s_tracks = Vec::new();
+            let mut dummy_albums = Vec::new();
+            let mut dummy_playlists = Vec::new();
+            let mut dummy_artists = Vec::new();
+            for card in two_row {
+                classify_two_row_card(
+                    card,
+                    &mut s_tracks,
+                    &mut dummy_albums,
+                    &mut dummy_playlists,
+                    &mut dummy_artists,
+                );
+            }
+            let mut s_list = Vec::new();
+            walk_list_items(raw.node, &mut s_list);
+            for item in s_list {
+                classify_list_item_full(
+                    item,
+                    artist_ref.as_ref(),
+                    &mut s_tracks,
+                    &mut dummy_albums,
+                    &mut dummy_artists,
+                    None,
+                );
+            }
+            for mut t in s_tracks {
+                fill_track_artist(&mut t, artist_ref.as_ref());
+                if seen_videos.insert(t.id.0.clone()) {
+                    videos.push(t);
+                }
+            }
+            continue;
+        }
+
+        if raw.is_list_shelf {
+            if top_playlist.is_none() {
+                top_playlist = shelf_pid;
+            }
+            let mut s_list = Vec::new();
+            walk_list_items(raw.node, &mut s_list);
+            let mut s_tracks = Vec::new();
+            let mut s_albums = Vec::new();
+            let mut dummy_artists = Vec::new();
+            for item in s_list {
+                classify_list_item_full(
+                    item,
+                    artist_ref.as_ref(),
+                    &mut s_tracks,
+                    &mut s_albums,
+                    &mut dummy_artists,
+                    None,
+                );
+            }
+            for t in s_tracks {
+                if seen_top.insert(t.id.0.clone()) {
+                    top_tracks.push(t);
+                }
+            }
+            for a in s_albums {
+                if seen_albums.insert(a.id.0.clone()) {
+                    albums.push(a);
+                }
+            }
+            continue;
+        }
+
         let is_single_shelf =
             lower == "singles" || lower.starts_with("singles") || lower.contains("đĩa đơn");
         let is_album_shelf = !is_single_shelf && lower.contains("album");
@@ -4556,8 +4797,6 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
             }
         }
 
-        let mut two_row = Vec::new();
-        walk_two_row_items(raw.node, &mut two_row);
         let mut s_tracks = Vec::new();
         let mut s_albums = Vec::new();
         let mut s_playlists = Vec::new();
@@ -4591,6 +4830,34 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
         for ar in s_artists {
             if seen_artists.insert(ar.id.0.clone()) {
                 similar_artists.push(ar);
+            }
+        }
+    }
+
+    if top_tracks.is_empty() && videos.is_empty() && library.is_empty() {
+        let mut raw_list = Vec::new();
+        walk_list_items(root, &mut raw_list);
+        let mut fallback_tracks = Vec::new();
+        let mut fallback_albums = Vec::new();
+        let mut dummy_artists = Vec::new();
+        for item in raw_list {
+            classify_list_item_full(
+                item,
+                artist_ref.as_ref(),
+                &mut fallback_tracks,
+                &mut fallback_albums,
+                &mut dummy_artists,
+                None,
+            );
+        }
+        for t in fallback_tracks {
+            if seen_top.insert(t.id.0.clone()) {
+                top_tracks.push(t);
+            }
+        }
+        for a in fallback_albums {
+            if seen_albums.insert(a.id.0.clone()) {
+                albums.push(a);
             }
         }
     }
@@ -4634,7 +4901,13 @@ fn parse_artist_detail(artist_id: &str, root: &Value) -> Result<ArtistDetail, So
         extras: Box::new(ArtistDetailExtras {
             subscribed,
             channel_id,
+            monthly_audience,
+            mix,
+            top_playlist,
             singles,
+            videos,
+            library,
+            library_list,
             similar_artists,
             playlists,
             albums_browse,
@@ -7740,5 +8013,248 @@ mod tests {
         assert_eq!(client.transport.captured().len(), 1);
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn parse_artist_detail_extracts_audience_mix_top_playlist_videos_and_library() {
+        let body = json!({
+            "header": {
+                "musicVisualHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Test Artist" }] },
+                    "monthlyListenerCount": { "runs": [{ "text": "1,2 Tr người nghe hằng tháng" }] },
+                    "subscriptionButton": {
+                        "subscribeButtonRenderer": {
+                            "subscriberCountText": { "runs": [] },
+                            "shortSubscriberCountText": { "runs": [{ "text": "450 N" }] },
+                            "subscribed": true,
+                            "channelId": "UC_TEST_ARTIST"
+                        }
+                    },
+                    "startRadioButton": {
+                        "buttonRenderer": {
+                            "navigationEndpoint": {
+                                "watchEndpoint": {
+                                    "playlistId": "RDEM_TEST_MIX"
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicShelfRenderer": {
+                                                "title": { "runs": [{ "text": "Bài hát hàng đầu" }] },
+                                                "bottomEndpoint": {
+                                                    "browseEndpoint": {
+                                                        "browseId": "VLOLAK5uy_TOP_SONGS"
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "flexColumns": [{
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [{ "text": "Hit One" }] }
+                                                            }
+                                                        }],
+                                                        "playlistItemData": { "videoId": "VID_TOP_1" }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Video" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Official MV" }] },
+                                                        "subtitle": { "runs": [{ "text": "Test Artist • 3:45" }] },
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "VID_MV_1",
+                                                                "watchEndpointMusicSupportedConfigs": {
+                                                                    "watchEndpointMusicConfig": {
+                                                                        "musicVideoType": "MUSIC_VIDEO_TYPE_OMV"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Từ thư viện của bạn" }] },
+                                                        "moreContentButton": {
+                                                            "buttonRenderer": {
+                                                                "navigationEndpoint": {
+                                                                    "browseEndpoint": {
+                                                                        "browseId": "FEmusic_library_privately_owned_artist_detail"
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Saved Track" }] },
+                                                        "navigationEndpoint": {
+                                                            "watchEndpoint": {
+                                                                "videoId": "VID_LIB_1"
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": { "runs": [{ "text": "Albums" }] }
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": { "runs": [{ "text": "Debut LP" }] },
+                                                        "subtitle": { "runs": [{ "text": "2024" }] },
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "MPREb_LP1" }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let detail = parse_artist_detail("UC_TEST_ARTIST", &body).expect("artist detail");
+        assert_eq!(detail.name, "Test Artist");
+        assert_eq!(detail.subscribers.as_deref(), Some("450 N"));
+        assert_eq!(
+            detail.extras.monthly_audience.as_deref(),
+            Some("1,2 Tr người nghe hằng tháng")
+        );
+        assert_eq!(detail.extras.mix.as_deref(), Some("RDEM_TEST_MIX"));
+        assert_eq!(
+            detail.extras.top_playlist.as_deref(),
+            Some("OLAK5uy_TOP_SONGS")
+        );
+        assert_eq!(detail.top_tracks.len(), 1);
+        assert_eq!(detail.top_tracks[0].id.0, "VID_TOP_1");
+        assert_eq!(detail.top_tracks[0].artists, vec!["Test Artist"]);
+        assert_eq!(detail.extras.videos.len(), 1);
+        assert_eq!(detail.extras.videos[0].id.0, "VID_MV_1");
+        assert_eq!(detail.extras.library.len(), 1);
+        assert_eq!(detail.extras.library[0].id.0, "VID_LIB_1");
+        assert_eq!(detail.extras.library[0].artists, vec!["Test Artist"]);
+        assert_eq!(
+            detail.extras.library_list.as_deref(),
+            Some("FEmusic_library_privately_owned_artist_detail")
+        );
+        assert_eq!(detail.albums.len(), 1);
+        assert_eq!(detail.albums[0].id.0, "MPREb_LP1");
+    }
+
+    #[test]
+    fn parse_artist_detail_video_carousel_detected_by_music_video_type() {
+        let body = json!({
+            "header": {
+                "musicImmersiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Visual Act" }] }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicCarouselShelfRenderer": {
+                                            "header": {
+                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Clips" }] }
+                                                }
+                                            },
+                                            "contents": [{
+                                                "musicTwoRowItemRenderer": {
+                                                    "title": { "runs": [{ "text": "Live Clip" }] },
+                                                    "navigationEndpoint": {
+                                                        "watchEndpoint": {
+                                                            "videoId": "VID_CLIP_1",
+                                                            "watchEndpointMusicSupportedConfigs": {
+                                                                "watchEndpointMusicConfig": {
+                                                                    "musicVideoType": "MUSIC_VIDEO_TYPE_UGC"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let detail = parse_artist_detail("UC_VISUAL", &body).expect("artist detail");
+        assert_eq!(detail.extras.videos.len(), 1);
+        assert_eq!(detail.extras.videos[0].id.0, "VID_CLIP_1");
+        assert!(detail.top_tracks.is_empty());
+    }
+
+    #[test]
+    fn legacy_artist_detail_json_deserializes_with_default_new_extras() {
+        let legacy = json!({
+            "id": "UC_OLD",
+            "name": "Legacy Artist",
+            "description": null,
+            "subscribers": "10K subscribers",
+            "thumbnails": [],
+            "top_tracks": [],
+            "albums": [],
+            "extras": {
+                "subscribed": false,
+                "channel_id": "UC_OLD",
+                "singles": [],
+                "similar_artists": [],
+                "playlists": [],
+                "albums_browse": null,
+                "singles_browse": null
+            }
+        });
+
+        let detail: ArtistDetail = serde_json::from_value(legacy).expect("legacy json");
+        assert_eq!(detail.extras.monthly_audience, None);
+        assert_eq!(detail.extras.mix, None);
+        assert_eq!(detail.extras.top_playlist, None);
+        assert!(detail.extras.videos.is_empty());
+        assert!(detail.extras.library.is_empty());
+        assert_eq!(detail.extras.library_list, None);
     }
 }

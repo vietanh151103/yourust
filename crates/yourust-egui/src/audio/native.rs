@@ -234,6 +234,14 @@ impl NativeAudioEngine {
         self.wasapi.set_device(device_id.clone());
         let _ = self.cmd_tx.send(EngineCmd::SetDevice);
     }
+
+    pub fn clear_cache(&self) {
+        self.shared
+            .index_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
 }
 
 impl Drop for NativeAudioEngine {
@@ -492,8 +500,8 @@ fn stream_worker_loop(
                 if is_http_403 && failed_client == "VISIONOS" {
                     client.mark_visionos_audio_throttled();
                 }
-                if is_http_403 && !track.started_audio {
-                    client.mark_auth_stream_rejected();
+                if is_http_403 && failed_client == "WEB_REMIX" {
+                    client.invalidate_js_solver();
                 }
                 if was_local {
                     warn!(
@@ -1233,5 +1241,137 @@ mod tests {
         assert_eq!(idx.duration_ms, Some(2_000));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "live network test using saved YouRust Premium session"]
+    fn live_premium_web_remix_plays_itag_141() {
+        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .is_test(false)
+            .try_init();
+
+        let paths = yourust_platform::AppPaths::from_env().expect("AppPaths::from_env");
+        let store = yourust_platform::SessionStore::new(&paths.data_dir);
+        let (netscape, _) = store
+            .load_netscape_cookies()
+            .expect("load session cookies")
+            .expect("saved YouRust session required");
+        let auth = yourust_source::AuthCookies::from_netscape_text(&netscape)
+            .expect("parse saved auth cookies");
+        let page_id = crate::backend::load_saved_page_id(&crate::data_dir());
+        let cache_dir = paths.cache_dir.join("player-js");
+
+        let client = shared_stream_client();
+        client.set_js_cache_dir(Some(cache_dir.clone()));
+        client.set_high_quality(true);
+        client.set_page_id(page_id.clone());
+        client.set_auth_cookies(Some(auth.clone()));
+
+        let track_id = std::env::var("YOURUST_TEST_TRACK_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "w4nihuYVTW0".to_owned());
+
+        let t0 = Instant::now();
+        let first = client
+            .resolve_audio_fmp4(&track_id)
+            .expect("first resolve_audio_fmp4");
+        let first_ms = t0.elapsed().as_millis();
+        println!(
+            "LIVE_RESOLVE_1: track={track_id} client={} itag={:?} bitrate={}bps sample_rate={}Hz page_id_set={} elapsed_ms={first_ms}",
+            first.client_name,
+            first.itag,
+            first.bitrate,
+            first.sample_rate,
+            page_id.is_some()
+        );
+
+        let ytm = yourust_source::YtmClient::new(paths.cache_dir.join("ytm"));
+        ytm.set_auth_cookies(Some(auth.clone()));
+        if first.itag != Some(141) {
+            if let Ok(channels) = yourust_source::MusicSource::list_account_channels(&ytm) {
+                println!("ACCOUNT_CHANNELS_COUNT: {}", channels.len());
+                for (i, ch) in channels.iter().enumerate() {
+                    let has_pid = ch.page_id.is_some();
+                    println!(
+                        "  ch[{i}]: has_channel={} has_page_id={has_pid}",
+                        ch.has_channel
+                    );
+                    if ch.page_id != page_id {
+                        client.set_page_id(ch.page_id.clone());
+                        client.set_auth_cookies(Some(auth.clone()));
+                        if let Ok(alt) = client.resolve_audio_fmp4(&track_id) {
+                            println!(
+                                "  ch[{i}] resolve: client={} itag={:?} bitrate={}bps",
+                                alt.client_name, alt.itag, alt.bitrate
+                            );
+                        }
+                    }
+                }
+            }
+            client.set_page_id(page_id);
+            client.set_auth_cookies(Some(auth));
+        }
+
+        // Check .qjsbc cache files on disk and measure second resolve.
+        if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+            for e in rd.flatten() {
+                if let Ok(meta) = e.metadata() {
+                    println!(
+                        "JS_CACHE_FILE: {} bytes={}",
+                        e.file_name().to_string_lossy(),
+                        meta.len()
+                    );
+                }
+            }
+        }
+
+        let t1 = Instant::now();
+        let second = client
+            .resolve_audio_fmp4(&track_id)
+            .expect("second cached resolve_audio_fmp4");
+        let second_ms = t1.elapsed().as_millis();
+        println!(
+            "LIVE_RESOLVE_2: client={} itag={:?} bitrate={}bps elapsed_ms={second_ms}",
+            second.client_name, second.itag, second.bitrate
+        );
+
+        // Run muted real NativeAudioEngine playback for ~2.5s to capture real logs.
+        let (ev_tx, ev_rx) = unbounded();
+        let audio = crate::audio::spawn(
+            0.0,
+            true,
+            crate::destination::Destination::default(),
+            ev_tx,
+            || {},
+        );
+        audio.send(crate::audio::AudioCmd::SetHighQuality(true));
+        audio.send(crate::audio::AudioCmd::PlayTrack {
+            generation: 1,
+            video_id: track_id,
+            title: "Live Premium Test".to_owned(),
+            at: Duration::ZERO,
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            if let Ok(crate::audio::AudioEvent::Error(err)) =
+                ev_rx.recv_timeout(Duration::from_millis(200))
+            {
+                panic!("live playback error: {err}");
+            }
+            if audio.status.playing.load(Ordering::Relaxed)
+                && audio.status.position_ms.load(Ordering::Relaxed) >= 1200
+            {
+                break;
+            }
+        }
+        println!(
+            "LIVE_PLAYBACK_STATUS: playing={} pos_ms={} dur_ms={}",
+            audio.status.playing.load(Ordering::Relaxed),
+            audio.status.position_ms.load(Ordering::Relaxed),
+            audio.status.duration_ms.load(Ordering::Relaxed)
+        );
+        audio.send(crate::audio::AudioCmd::Stop);
+        std::thread::sleep(Duration::from_millis(200));
     }
 }

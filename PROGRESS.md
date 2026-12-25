@@ -78,7 +78,11 @@ Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, ch
 | v0.2.9 | Phát hành Cùng nghe qua Internet mặc định và LAN/VPN | Xong | Đã kiểm tra mở phòng, vào bằng mã, đồng bộ và kết thúc trên relay công khai. Đã đối chiếu SHA-256 của bộ cài trên GitHub với bản build cục bộ. |
 | v2.0.9 | Đổi số phiên bản của bản `v0.2.9` để cập nhật tự động từ `2.0.8` | Chuẩn bị phát hành | Bộ cập nhật đã được kiểm tra chọn `2.0.9` cho các bản cài `0.2.7`, `0.2.9` và `2.0.8`. |
 | Discord | Hoàn thiện các tùy chọn trong Cài đặt → Discord | Xong | Huy hiệu biểu tượng ứng dụng, trạng thái ghép hai dòng, chú thích ảnh bìa và nút Cùng nghe đã được nối. Lời mời giữ địa chỉ relay khi chuyển tới YouRust đang mở. Inno Setup đăng ký `yourust://`. Build Windows và Clippy đạt. Có 699 kiểm thử egui và 17 kiểm thử platform đạt, bao gồm 12 kiểm thử Discord và 4 kiểm thử liên kết mời. |
+| EGUI-44 | Sửa lỗi thiếu & sai thông tin trang Nghệ sĩ (`ArtistPage`: `monthly_audience`, `subscribers`, `mix`, `top_playlist`, `videos`, `library`) | Xong | Mở rộng `ArtistDetailExtras` (`#[serde(default)]` giữ tương thích cache cũ), nâng khóa cache nghệ sĩ lên `v2:`, hỗ trợ `musicVisualHeaderRenderer`, đọc `monthlyListenerCount`, fallback `shortSubscriberCountText`/`longSubscriberCountText`, đọc `mix` (`startRadioButton`), `top_playlist` (`musicShelfRenderer`), tách shelf `videos` và `library`/`library_list`; viết lại `parse_approx_count` đa ngôn ngữ & phân biệt dấu `.`/`,`; map đầy đủ `ArtistPage` + cache bài `videos`/`library`; `rustfmt`, `clippy` ngoài `yourust-egui` (`-D warnings`) sạch, `68 passed; 0 failed; 1 ignored` `yourust-source`, `10 passed; 0 failed` `backend::tests`, debug build `target\debug\yourust-egui.exe` xong (`1m 10s`) |
 | v2.0.10 | Build và đóng gói Windows x64 với bản sửa Discord | Xong | Bản release, bộ cài Inno Setup 7.1.1 và ZIP portable đã được tạo tại `dist/2.0.10/`. Đã đối chiếu phiên bản bộ cài, SHA-256 và tệp EXE trong ZIP với bản build. 19 kiểm thử Discord, liên kết mời và cập nhật đạt. |
+| Import Spotify | Hoàn thiện Cài đặt → Kết nối → Import Spotify | Xong | Nối OAuth PKCE, nhập playlist sở hữu và Bài hát đã thích, rà soát bài ghép, lưu tiến độ và kiểm tra đồng bộ theo lịch. Build Windows thành công tại `target/debug/yourust-egui.exe`. |
+| EGUI-43 | Mở khóa stream 256kbps AAC (`itag=141`) cho YouTube Music Premium (`WEB_REMIX` + `page_id` + `rquickjs` `yt-dlp/ejs`) | Xong | Truyền `page_id` (`X-Goog-PageId` + `onBehalfOfUser`), thêm nhánh `WEB_REMIX` + `rquickjs 0.15.0` giải `sig`/`n` kèm cache bytecode `.qjsbc` & tự tắt worker sau `20s` rảnh, sửa `auth_stream_rejected` chỉ fallback theo từng bài; `65/65` test `yourust-source`, `clippy -D warnings` sạch, phát thực tế trên desktop với Brand Account Premium đạt `itag=141` (`257kbps`, `44100Hz`, `client=WEB_REMIX`) |
+| v2.1.0 | Tự động cấu hình `w64devkit\bin` trong script đóng gói, nâng version `2.1.0`, build/kiểm chứng gói Windows x64, commit & push tag `v2.1.0` | Xong | Cập nhật `scripts/build-installer.ps1` và `scripts/package-release.ps1` tự thêm `target\tools\w64devkit\bin` (sau `target\tools`) + `RUSTFLAGS`; đồng bộ version `2.0.10 -> 2.1.0` (`Cargo.toml`, `Cargo.lock`, `installer/yourust.iss`, `CHANGELOG.md`); build release từ shell sạch thành công (`yourust-egui.exe` `23.711.232 B`, ZIP `11.166.354 B`, bộ cài `10.277.506 B`, `ProductVersion=2.1.0`, SHA-256 `52bfa485597dc6ab7220dcf57624d660a327a33b49d2f8b7be73dad5de13aae1`), smoke test cô lập `SMOKE_EXIT=0`, `clippy` sạch (`0` lỗi), `68 passed; 0 failed; 1 ignored` `yourust-source`, `10 passed; 0 failed` `backend::tests` |
 
 Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 
@@ -159,6 +163,9 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - 2026-12-21 — Kiểm thử egui bằng `ld.lld` của dự án. Bài named pipe chạy riêng ngoài sandbox và đạt. Hai bài kiểm thử ngoài phạm vi Discord bị loại khỏi lượt chạy cuối do lỗi `Speed and effects` trong `Playback` và `mini_all_spaces isn't saved as 1 or 0`. Lượt workspace trước đó còn ghi nhận `yt-dlp --version` trả `0xffffffff`. `cargo fmt --all --check` báo lệch định dạng có sẵn trong `crates/yourust-egui/build.rs`, còn các tệp Rust đã sửa qua `rustfmt --check`. Bản debug nằm tại `target/debug/yourust-egui.exe`.
 
 ## Dịch vụ và quyền đã được cấp
+
+- 2026-12-21 — Chủ dự án duyệt đọc các dòng lỗi YouRust trong `yourust.log` và nhật ký Application của Windows để điều tra lỗi khi bấm **Open** trong Import Spotify.
+- 2026-12-25 — YouRust `v2.1.0` — Chủ dự án duyệt cập nhật script đóng gói (`w64devkit\bin`), nâng version `2.1.0`, build kiểm chứng bản Windows x64, commit mã nguồn sạch và push lên `origin/main` cùng tag `v2.1.0`.
 - YouRust `v2.0.10` — Chủ dự án duyệt build bản Windows x64, commit mã nguồn và push lên `origin/main` cùng tag `v2.0.10`.
 - 2026-12-21 — Chủ dự án duyệt bổ sung route `/join` trên Cloudflare Worker `yourust-jam-relay` và gửi rồi xóa một trạng thái thử qua Discord Desktop. Phiên bản Worker `c99bd68f-92e8-4e8c-9c22-f2674891bc2c` đang phục vụ 100% lưu lượng với cùng binding `JAM_ROOM`. Có thể quay về phiên bản `b8629270-4615-4491-9555-d10ef449b313`.
 - YouRust `v0.2.9` — Chủ dự án duyệt commit và push mã nguồn, tài liệu cùng tag. Dùng danh tính GitHub noreply. Bộ cài, dữ liệu máy và tệp cá nhân nằm ngoài commit.
@@ -171,6 +178,29 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - 2026-12-14 (EGUI-21) — Chủ dự án đã đồng ý clone tạm `AndrewQng/DynamicRust` (`GPL-3.0`) vào `target\tmp\DynamicRust` để tham khảo kích thước và hiệu ứng Liquid Glass (đã xóa thư mục tạm sau khi hoàn thành).
 
 ## Số đo
+
+### Import Spotify · Windows x64
+
+- Tạo ứng dụng Web API trong Spotify Developer Dashboard, đăng ký Redirect URI `http://127.0.0.1:8000/spotify/callback` và nhập Client ID vào Cài đặt → Kết nối → Import Spotify. Spotify OAuth PKCE cho phép YouRust chọn cổng loopback còn trống khi mở trình duyệt. Luồng nhập hỗ trợ playlist do tài khoản Spotify sở hữu và Bài hát đã thích.
+- Với ứng dụng Personal, chủ ứng dụng Spotify cần Premium. Tài khoản khác cần được thêm trong User Management. [Các cấp truy cập Spotify Web API](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers)
+- 702 kiểm thử egui và 17 kiểm thử platform đạt. Bộ egui có 10 kiểm thử đánh dấu bỏ qua và loại ba kiểm thử ngoài phạm vi (`sections_are_in_settings`, `every_preference_is_one_the_app_saves`, `named_pipe_forwards_show_and_wakes`). Kiểm thử Spotify dùng dữ liệu mô phỏng. Clippy hoàn tất với cảnh báo và build debug Windows thành công.
+- Các tệp Rust đã sửa qua `rustfmt --check`. `cargo fmt --all --check` còn báo định dạng sẵn có trong `crates/yourust-egui/build.rs`. Chưa kiểm thử OAuth hoặc tạo playlist bằng tài khoản thật.
+- Sửa lỗi cửa sổ treo ở lần vẽ thanh bên đầu tiên. Kiểm tra playlist đồng bộ chạy sau khi đã nhả khóa tác vụ Import Spotify. Kiểm thử hồi quy `idle_transfer_sidebar_returns_on_the_first_frame` đạt. Lượt chạy sau sửa lỗi có 703 kiểm thử egui và 17 kiểm thử platform đạt với cùng ba bài ngoài phạm vi được loại.
+- Tái hiện lỗi bấm **Open** bằng thao tác chuột mô phỏng trên Cài đặt → Kết nối. Khi phần Cài đặt đang mờ dần, ô Client ID trên hai lớp giao diện dùng chung ID và egui báo `changed layer_id during the frame`. Bản sửa cấp ID riêng cho mỗi ô và giữ chung nội dung đang nhập. Mô phỏng lại thao tác bấm **Open** và kiểm thử hồi quy đều qua. Build Windows và Clippy hoàn tất với 704 kiểm thử egui và 17 kiểm thử platform đạt.
+- 2026-12-22 — Phân biệt callback đã nhận mã cấp quyền với kết quả kiểm tra Web API. Với HTTP 403, YouRust hiển thị bước bị từ chối và hướng dẫn theo lý do đã nhận diện. Khi sửa quyền trong Dashboard, có thể kiểm tra lại phiên đã lưu. Bản sửa yêu cầu quyền đọc playlist riêng tư và bài hát đã lưu, không hiển thị nội dung thô từ phản hồi lỗi. 706 kiểm thử egui và 17 kiểm thử platform đạt trong lượt offline với cùng ba bài ngoài phạm vi được loại. [Điều kiện truy cập Spotify Personal](https://developer.spotify.com/personal/documentation/web-api/concepts/user-management)
+- Clippy hoàn tất với cảnh báo. Trình liên kết tạo EXE Windows, nhưng Cargo không thể thay `target/debug/yourust-egui.exe` do bản cũ đang chạy. Bản debug đã xác minh chứa giao diện kiểm tra quyền mới nằm tại `target/debug/yourust-egui-spotify-access.exe`. Cần thoát tiến trình cũ trước khi mở bản này vì ứng dụng dùng một phiên duy nhất.
+
+### v2.1.0 · Gói Windows x64
+
+- `.\scripts\build-installer.ps1` chạy trên phiên PowerShell sạch (không tự đặt `PATH`/`RUSTFLAGS` trước) đã tự thêm `target\tools\w64devkit\bin` ngay sau `target\tools` và biên dịch thành công `rquickjs-sys v0.15.0` + `yourust-egui v2.1.0` (`4m 09s`).
+- `dist\yourust-win-x64`: **`23.878.719 bytes`** (`yourust-egui.exe` `23.711.232 B`, `WebView2Loader.dll` `165.968 B`, `config.example.toml` `588 B`, `README.txt` `593 B`, `SHA256SUMS.txt` `338 B`).
+- `dist\yourust-win-x64.zip`: **`11.166.354 bytes`**.
+- `dist\YouRust-Setup-x64.exe` (Inno Setup 7.1.1, `ProductVersion=2.1.0`): **`10.277.506 bytes`**, SHA-256 `52bfa485597dc6ab7220dcf57624d660a327a33b49d2f8b7be73dad5de13aae1` (khớp `dist\YouRust-Setup-x64.sha256.txt`).
+- Smoke test cô lập (`YTM_DATA_DIR=target\tmp\smoke-210`, bỏ `bin\` khỏi `PATH`, `--exit-after 3`): `SMOKE_EXIT=0`, `yourust.log` ghi `YouRust 2.1.0 starting`.
+- `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: `0` lỗi, `0` cảnh báo (`5.99s`).
+- `cargo test -p yourust-source --offline`: `68 passed; 0 failed; 1 ignored` (`0.27s`).
+- `cargo test -p yourust-egui --offline -- backend::tests`: `10 passed; 0 failed` (`0.00s`).
+- `Cargo.lock`: chỉ gồm `rquickjs` `0.15.0` (+ `rquickjs-core`, `rquickjs-sys`, `relative-path` `2.1.0`) từ `EGUI-43` và 8 crate workspace nâng `2.0.10 -> 2.1.0`.
 
 ### v2.0.10 · Gói Windows x64
 
@@ -438,3 +468,52 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - `git diff Cargo.lock`: chỉ nâng version 8 crate workspace `0.2.6 -> 0.2.7` (`0` crate ngoài mới).
 
 Ảnh kiểm tra: [Danh sách và hàng chờ](docs/screens/egui-library-dark-100.png), [Đang phát](docs/screens/egui-now-playing-dark-100.png), [Cửa sổ tối thiểu ở mức zoom 150%](docs/screens/egui-min-light-150.png).
+
+### EGUI-43 · Mở khóa stream 256kbps AAC (`itag=141`) cho YouTube Music Premium (`WEB_REMIX` + `page_id` + `rquickjs` `yt-dlp/ejs`) — Xong
+- **Quyền đã được cấp (2026-12-25):**
+  - Tải và giải nén thụ động bản portable chính thức `skeeto/w64devkit` `v2.12.1` (`https://github.com/skeeto/w64devkit/releases/download/v2.12.1/w64devkit-x64-2.12.1.7z.exe`, `69.548.888` byte, SHA-256 `4b83a2d99084cd47a63d7845cfcf6cb21423a2b941ef59f7b17d152d82e3333a`) vào `target\tools\w64devkit` bằng `C:\WINDOWS\system32\tar.exe` (không chạy tệp `.exe`, đã xóa file nén sau khi giải nén).
+  - Kiểm tra tải `base.js` công khai từ YouTube để kiểm chứng `yt-dlp/ejs` + `rquickjs` (không đọc profile trình duyệt, không in cookie/token).
+- **Crate mới thêm từ crates.io (phục vụ QuickJS nhúng):**
+  - `rquickjs = "0.15.0"` (repo `https://github.com/DelSkayn/rquickjs`, không bật `bindgen`), kéo theo `rquickjs-core 0.15.0`, `rquickjs-sys 0.15.0`, `relative-path 2.1.0`.
+- **Đã triển khai:**
+  - Trích xuất 2 tệp `SPDX: Unlicense` từ `bin\yt-dlp.exe` vào `crates/yourust-source/assets/ejs/`: `yt.solver.lib.min.js` (`138.721` B, SHA-256 `e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92`) và `yt.solver.core.min.js` (`12.266` B, SHA-256 `0d53402acfb7633a0cef0f7721a4c6afcaf535e69b9929b3735cd91d86b4d304`).
+  - Tạo `crates/yourust-source/src/js_solver.rs` (tuân thủ `clippy::unwrap_used = "deny"`): chạy `yt-dlp/ejs` trên runtime tạm ngắn hạn (`4 MiB` JS stack), polyfill `structuredClone`, compile bytecode module `.qjsbc` (header `YRQJSB01` + `sts` LE) lưu vào `%LOCALAPPDATA%\yourust\cache\player-js\`, worker thread `8 MiB` stack tự tắt sau `20s` rảnh, batch giải `signatureCipher` (`sig`) và `n`.
+  - Cập nhật `crates/yourust-source/src/stream.rs`: thêm `set_page_id`, `page_id`, `set_js_cache_dir`, `invalidate_js_solver`; ưu tiên nhánh `WEB_REMIX` (`https://music.youtube.com/youtubei/v1/player?prettyPrint=false` kèm `Cookie`, `Authorization: SAPISIDHASH`, `Origin: https://music.youtube.com`, `X-Goog-PageId`, `onBehalfOfUser`, `signatureTimestamp`) khi `high_quality == true && đã đăng nhập`; sửa `auth_stream_rejected` chỉ đánh dấu khi thực sự lỗi auth (`HTTP 401`, `loggedOut: true`, `LOGIN_REQUIRED`), còn bài không có `>170kbps` chỉ fallback ẩn danh (`VISIONOS`/`IOS_PRODUCER`) cho riêng bài đó.
+  - Đồng bộ `page_id`, `js_cache_dir`, `auth_cookies` và thêm `AudioCmd::ClearCache` trong `crates/yourust-egui/src/{backend.rs,audio.rs,audio/native.rs}`; gỡ `mark_auth_stream_rejected()` sớm khi gặp `HTTP 403` trong `audio/native.rs` (đổi sang `invalidate_js_solver()` cho `WEB_REMIX`).
+- **Số đo & kiểm tra thật:**
+  - `cargo clippy -p yourust-source --all-targets --offline -- -D warnings`: sạch `0` lỗi, `0` cảnh báo.
+  - `cargo test -p yourust-source --offline`: `65 passed; 0 failed; 1 ignored` (`0.29s`).
+  - `cargo test -p yourust-egui --offline -- audio:: backend::tests`: `56 passed; 0 failed` (`1.74s`).
+  - Kiểm chứng live public YouTube `base.js` (`live_youtube_base_js_preprocesses_caches_qjsbc_and_solves`, không dùng cookie):
+    - `player_id=e03ac44d`, `sts=20802001`, `js_url=/s/player/e03ac44d/player_embed_es6_tcl.vflset/vi_VN/base.js` (`5388 ms`).
+    - Giải lạnh `sig_ok=true`, `n_ok=true` (`13 ms` sau bước tiền xử lý/tải), bytecode `e03ac44d.qjsbc` = **`9.235.647` byte**.
+    - Nạp lại offline từ `.qjsbc` ở instance mới: **`37 ms`**, kết quả `sig`/`n` khớp 100%.
+- **Xác nhận phát nhạc thực tế trên desktop (Brand Account Premium, `yourust.log`):**
+  - `[2026-12-25T09:39:47.857Z INFO yourust_egui::backend] switched YouTube channel (brand_account=true)`
+  - `[2026-12-25T09:39:56.211Z INFO yourust_egui::audio::native] native audio ready: codec=aac bitrate=257kbps sample_rate=44100Hz itag=141 client=WEB_REMIX high_quality=true`
+  - `[2026-12-25T09:39:56.251Z INFO yourust_egui::audio::native] playback started: codec=aac bitrate=257kbps sample_rate=44100Hz itag=141 high_quality=true engine=native-wasapi` *(bắt đầu phát sau `40 ms` kể từ lúc stream sẵn sàng)*
+  - `[2026-12-25T09:39:57.598Z INFO yourust_egui::discord] Discord accepted the Rich Presence activity`
+- **Ghi chú:** Cơ chế lấy `sts` từ `/embed/` (`sts=20802001`) hoạt động trực tiếp với `WEB_REMIX` mà không cần chuyển sang `player_ias.vflset/en_US/base.js`. Không có lỗi `HTTP 403`, `HTTP 429` hay cảnh báo fallback ẩn danh nào trong phiên phát.
+
+### EGUI-44 · Sửa lỗi thiếu & sai thông tin trang Nghệ sĩ (`ArtistPage`) — Xong
+- **Không thêm crate mới** (`Cargo.toml` / `Cargo.lock` không thay đổi).
+- **Đã triển khai:**
+  - `crates/yourust-source/src/model.rs`: gắn `#[serde(default)]` trên `ArtistDetailExtras` và bổ sung `monthly_audience`, `mix`, `top_playlist`, `videos`, `library`, `library_list`.
+  - `crates/yourust-source/src/ytm.rs`:
+    - Nâng khóa cache `get_artist` lên `v2:{scope}:{epoch}:{id}` để không đọc lại cache cũ thiếu dữ liệu.
+    - Thêm hỗ trợ `musicVisualHeaderRenderer` trong `find_header_renderer` và cờ `is_list_shelf` trên `RawShelf`.
+    - Bổ sung `extract_shelf_playlist_id` (lược bỏ tiền tố `VL`, giữ nguyên `FEmusic_...`/`PL...`/`OLAK...`/`RDCLAK...`, bỏ qua `MPAD...`/`UC...`) và `fill_track_artist`.
+    - Trong `parse_artist_detail`: đọc `monthlyListenerCount`, fallback `shortSubscriberCountText` → `longSubscriberCountText`, đọc `mix` từ `startRadioButton`, phân loại shelf bằng Unicode `.to_lowercase()` tách riêng `library` (+ `library_list`), `videos` (theo tiêu đề đa ngôn ngữ hoặc carousel `musicVideoType`), và `top_tracks` (+ `top_playlist`); chỉ fallback quét list toàn cục khi không tìm thấy 3 nhóm trên.
+    - Bổ sung 3 unit test: trích xuất đầy đủ metadata nghệ sĩ, nhận diện carousel video qua `musicVideoType`, và deserialize JSON cache cũ.
+  - `crates/yourust-egui/src/backend.rs`:
+    - Viết lại `parse_approx_count` (loại bidi control, phân biệt dấu `.`/`,`/khoảng trắng theo ngữ cảnh có/không có đơn vị, hỗ trợ đơn vị đa ngôn ngữ `K/M/B`, `N/Tr/T/nghìn/ngàn/triệu/tỷ`, `万/萬/億/亿/만/억/千`, Thai, `Mio/Mrd`, `mil/mil millones`, `млн/млрд/тыс/тис`, v.v.).
+    - Tách `map_artist_detail_pure` map đầy đủ `monthly_audience`, `mix`, `top_playlist`, `videos` (gắn `video = true`, `music_video = true`), `library` (dạng `Card` với `Target::Song`), đồng thời lưu track từ `videos` và `library` vào `track_cache` trong `Req::Artist`.
+    - Bổ sung 2 unit test cho `parse_approx_count` (17 trường hợp) và `map_artist_detail_pure`.
+- **Kiểm tra:**
+  - `rustfmt crates\yourust-source\src\model.rs crates\yourust-source\src\ytm.rs`: thành công.
+  - `rustfmt --edition 2024 crates\yourust-egui\src\backend.rs`: thành công.
+  - `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: `0` lỗi, `0` cảnh báo (`37.27s`).
+  - `cargo test -p yourust-source --offline`: `68 passed; 0 failed; 1 ignored` (`0.27s`).
+  - `cargo test -p yourust-egui --offline -- backend::tests`: `10 passed; 0 failed` (`0.01s`).
+  - `cargo build -p yourust-egui --offline`: thành công (`1m 10s`, chỉ còn cảnh báo cũ của `yourust-egui`).
+- **Lưu ý:** Chưa chạy `git commit`/`git push`; chờ chủ dự án kiểm tra hiển thị trang Nghệ sĩ thực tế trên `target\debug\yourust-egui.exe`.

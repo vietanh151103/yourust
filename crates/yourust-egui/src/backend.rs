@@ -914,7 +914,8 @@ pub enum Resp {
 
 const CHANNEL_PAGE_ID_FILE: &str = "channel_page_id";
 
-fn load_saved_page_id(data_dir: &Path) -> Option<String> {
+// Make `load_saved_page_id` crate-visible so `audio::spawn` can sync `page_id` at startup.
+pub(crate) fn load_saved_page_id(data_dir: &Path) -> Option<String> {
     std::fs::read_to_string(data_dir.join(CHANNEL_PAGE_ID_FILE))
         .ok()
         .map(|s| s.trim().to_string())
@@ -945,6 +946,7 @@ pub struct Backend {
     wake: Arc<dyn Fn() + Send + Sync>,
     data_dir: PathBuf,
     ytm: Arc<YtmClient<WinHttpTransport>>,
+    transfer_account: Arc<Mutex<()>>,
     stream_client: Arc<yourust_source::InnerTubeStreamClient<WinHttpTransport>>,
     lyrics: Arc<LyricsService>,
     sessions: Arc<SessionStore>,
@@ -1021,12 +1023,17 @@ impl Backend {
         let sessions = Arc::new(SessionStore::new(&app_paths.data_dir));
         let ytm_cache = app_paths.cache_dir.join("ytm");
         let ytm = Arc::new(YtmClient::new(ytm_cache));
+        let stream_client = crate::audio::shared_stream_client();
+        stream_client.set_js_cache_dir(Some(app_paths.cache_dir.join("player-js")));
 
+        let saved_page_id = load_saved_page_id(&storage);
         let mut cookie_guard = None;
         if let Ok(Some((netscape, _))) = sessions.load_netscape_cookies() {
             if let Some(auth) = AuthCookies::from_netscape_text(&netscape) {
-                ytm.set_auth_cookies(Some(auth));
-                ytm.set_page_id(load_saved_page_id(&storage));
+                ytm.set_auth_cookies(Some(auth.clone()));
+                ytm.set_page_id(saved_page_id.clone());
+                stream_client.set_page_id(saved_page_id);
+                stream_client.set_auth_cookies(Some(auth));
             }
             if let Ok(guard) = TempCookieFile::create(&app_paths.data_dir, &netscape) {
                 audio.send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
@@ -1050,7 +1057,8 @@ impl Backend {
             wake,
             data_dir: storage,
             ytm,
-            stream_client: crate::audio::shared_stream_client(),
+            transfer_account: Arc::new(Mutex::new(())),
+            stream_client,
             lyrics,
             sessions,
             cookie_guard: Arc::new(Mutex::new(cookie_guard)),
@@ -1066,6 +1074,22 @@ impl Backend {
 
     pub fn api(&self) -> Arc<ytmapi::Api> {
         self.api.clone()
+    }
+
+    pub(crate) fn with_transfer_account<T>(
+        &self,
+        epoch: u64,
+        run: impl FnOnce(&YtmClient<WinHttpTransport>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let _account = self
+            .transfer_account
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        anyhow::ensure!(
+            self.api.epoch() == epoch && self.is_logged_in(),
+            "YouTube Music account changed"
+        );
+        run(&self.ytm)
     }
 
     pub fn http(&self) {}
@@ -2089,6 +2113,18 @@ impl Backend {
                 let a = self.ytm.get_artist(&ArtistId(id))?;
                 let page = self.map_artist_detail(a);
                 self.cache_tracks(&page.top);
+                let extra_tracks: Vec<Track> = page
+                    .videos
+                    .iter()
+                    .chain(page.library.iter())
+                    .filter_map(|c| match &c.target {
+                        Target::Song(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !extra_tracks.is_empty() {
+                    self.cache_tracks(&extra_tracks);
+                }
                 Ok(Some(Resp::Artist(page)))
             }
             Req::Playlist { id, load, .. } => {
@@ -2199,6 +2235,10 @@ impl Backend {
                 }
             }
             Req::SwitchChannel { page_id, epoch } => {
+                let _account = self
+                    .transfer_account
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
                 if !self.is_logged_in() || epoch != self.api.epoch() {
                     return Ok(Some(Resp::SwitchedChannel {
                         page_id,
@@ -2218,6 +2258,8 @@ impl Backend {
                     }));
                 }
                 self.ytm.set_page_id(clean.clone());
+                self.stream_client.set_page_id(clean.clone());
+                self.audio.send(AudioCmd::ClearCache);
                 self.track_cache.lock().unwrap().clear();
                 let new_epoch = self.api.bump_epoch();
                 log::info!(
@@ -2369,6 +2411,10 @@ impl Backend {
                 Ok(Some(Resp::Art { key, art }))
             }
             Req::SetCookie(cookie) => {
+                let _account = self
+                    .transfer_account
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
                 let netscape = if cookie.contains('\t') {
                     cookie
                 } else {
@@ -2383,8 +2429,11 @@ impl Backend {
                     .save_netscape_cookies(&netscape)
                     .map_err(|e| SourceError::Parse(e.to_string()))?;
                 self.ytm.set_page_id(None);
+                self.stream_client.set_page_id(None);
                 let _ = save_page_id(&self.data_dir, None);
-                self.ytm.set_auth_cookies(Some(auth));
+                self.ytm.set_auth_cookies(Some(auth.clone()));
+                self.stream_client.set_auth_cookies(Some(auth));
+                self.audio.send(AudioCmd::ClearCache);
                 let paths = AppPaths::from_env().ok();
                 if let Some(p) = paths
                     && let Ok(guard) = TempCookieFile::create(&p.data_dir, &netscape)
@@ -2397,11 +2446,18 @@ impl Backend {
                 Ok(Some(Resp::LoggedIn(true)))
             }
             Req::Logout => {
+                let _account = self
+                    .transfer_account
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
                 let _ = self.sessions.clear_session();
                 self.ytm.set_page_id(None);
+                self.stream_client.set_page_id(None);
                 let _ = save_page_id(&self.data_dir, None);
                 self.ytm.set_auth_cookies(None);
+                self.stream_client.set_auth_cookies(None);
                 self.audio.send(AudioCmd::SetCookieFile(None));
+                self.audio.send(AudioCmd::ClearCache);
                 *self.cookie_guard.lock().unwrap() = None;
                 self.api.bump_epoch();
                 Ok(Some(Resp::LoggedIn(false)))
@@ -2900,65 +2956,7 @@ impl Backend {
     }
 
     fn map_artist_detail(&self, a: ArtistDetail) -> ArtistPage {
-        let subscribers = a.subscribers.as_deref().and_then(parse_approx_count);
-        let top: Vec<Track> = a.top_tracks.iter().map(map_track).collect();
-        let mut releases = Vec::new();
-        let album_cards: Vec<Card> = a.albums.iter().map(map_album_card).collect();
-        let extras = *a.extras;
-        if !album_cards.is_empty() {
-            let load = match extras.albums_browse {
-                Some(b) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
-                    browse_id: b.browse_id,
-                    params: b.params,
-                    continuation: None,
-                    single: false,
-                }),
-                None => ArtistReleaseLoad::Exhausted,
-            };
-            releases.push(ArtistReleaseShelf {
-                title: crate::tr!("nav-albums").to_owned(),
-                cards: album_cards,
-                load,
-            });
-        }
-        let single_cards: Vec<Card> = extras.singles.iter().map(map_album_card).collect();
-        if !single_cards.is_empty() {
-            let load = match extras.singles_browse {
-                Some(b) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
-                    browse_id: b.browse_id,
-                    params: b.params,
-                    continuation: None,
-                    single: true,
-                }),
-                None => ArtistReleaseLoad::Exhausted,
-            };
-            releases.push(ArtistReleaseShelf {
-                title: "Singles & EPs".to_owned(),
-                cards: single_cards,
-                load,
-            });
-        }
-        let playlists: Vec<Card> = extras.playlists.iter().map(map_playlist_card).collect();
-        let similar: Vec<Card> = extras.similar_artists.iter().map(map_artist_card).collect();
-        ArtistPage {
-            id: a.id.0.clone(),
-            name: a.name,
-            banner: a.thumbnails.iter().map(map_thumb).collect(),
-            subscribers,
-            monthly_audience: None,
-            subscribed: extras.subscribed,
-            channel_id: extras.channel_id.or(Some(a.id.0)),
-            mix: None,
-            asked: std::time::Instant::now(),
-            description: a.description,
-            top,
-            top_playlist: None,
-            releases,
-            videos: Vec::new(),
-            library: Vec::new(),
-            playlists,
-            similar,
-        }
+        map_artist_detail_pure(a)
     }
 
     fn resolve_video_stream_req(&self, video_id: String, max_height: u32) -> Resp {
@@ -3120,7 +3118,7 @@ fn map_thumb(t: &Thumbnail) -> Thumb {
     }
 }
 
-fn map_track(t: &TrackSummary) -> Track {
+pub(crate) fn map_track(t: &TrackSummary) -> Track {
     let artists = if t.artist_refs.is_empty() {
         t.artists
             .iter()
@@ -3179,6 +3177,106 @@ fn map_playlist_card(p: &PlaylistSummary) -> Card {
         round: false,
         links: Vec::new(),
         album: None,
+    }
+}
+
+fn map_artist_detail_pure(a: ArtistDetail) -> ArtistPage {
+    let subscribers = a.subscribers.as_deref().and_then(parse_approx_count);
+    let top: Vec<Track> = a.top_tracks.iter().map(map_track).collect();
+    let mut releases = Vec::new();
+    let album_cards: Vec<Card> = a.albums.iter().map(map_album_card).collect();
+    let extras = *a.extras;
+    let monthly_audience = extras
+        .monthly_audience
+        .as_deref()
+        .and_then(parse_approx_count);
+    if !album_cards.is_empty() {
+        let load = match extras.albums_browse {
+            Some(b) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
+                browse_id: b.browse_id,
+                params: b.params,
+                continuation: None,
+                single: false,
+            }),
+            None => ArtistReleaseLoad::Exhausted,
+        };
+        releases.push(ArtistReleaseShelf {
+            title: crate::tr!("nav-albums").to_owned(),
+            cards: album_cards,
+            load,
+        });
+    }
+    let single_cards: Vec<Card> = extras.singles.iter().map(map_album_card).collect();
+    if !single_cards.is_empty() {
+        let load = match extras.singles_browse {
+            Some(b) => ArtistReleaseLoad::Ready(ArtistReleaseSource {
+                browse_id: b.browse_id,
+                params: b.params,
+                continuation: None,
+                single: true,
+            }),
+            None => ArtistReleaseLoad::Exhausted,
+        };
+        releases.push(ArtistReleaseShelf {
+            title: "Singles & EPs".to_owned(),
+            cards: single_cards,
+            load,
+        });
+    }
+    let videos: Vec<Card> = extras
+        .videos
+        .iter()
+        .map(|t| {
+            let mut mt = map_track(t);
+            mt.video = true;
+            mt.music_video = true;
+            Card {
+                title: mt.title.clone(),
+                subtitle: mt.artist_line(),
+                thumbs: mt.thumbs.clone(),
+                target: Target::Song(mt),
+                round: false,
+                links: Vec::new(),
+                album: t.album.as_ref().map(|al| al.title.clone()),
+            }
+        })
+        .collect();
+    let library: Vec<Card> = extras
+        .library
+        .iter()
+        .map(|t| {
+            let mt = map_track(t);
+            Card {
+                title: mt.title.clone(),
+                subtitle: mt.artist_line(),
+                thumbs: mt.thumbs.clone(),
+                target: Target::Song(mt),
+                round: false,
+                links: Vec::new(),
+                album: t.album.as_ref().map(|al| al.title.clone()),
+            }
+        })
+        .collect();
+    let playlists: Vec<Card> = extras.playlists.iter().map(map_playlist_card).collect();
+    let similar: Vec<Card> = extras.similar_artists.iter().map(map_artist_card).collect();
+    ArtistPage {
+        id: a.id.0.clone(),
+        name: a.name,
+        banner: a.thumbnails.iter().map(map_thumb).collect(),
+        subscribers,
+        monthly_audience,
+        subscribed: extras.subscribed,
+        channel_id: extras.channel_id.or(Some(a.id.0)),
+        mix: extras.mix,
+        asked: std::time::Instant::now(),
+        description: a.description,
+        top,
+        top_playlist: extras.top_playlist,
+        releases,
+        videos,
+        library,
+        playlists,
+        similar,
     }
 }
 
@@ -3432,21 +3530,122 @@ fn insert_instrumental_breaks(lines: Vec<Line>) -> Vec<Line> {
     out
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn parse_approx_count(s: &str) -> Option<u64> {
-    let trimmed = s.split_whitespace().next().unwrap_or(s).trim();
-    if let Some(m) = trimmed
-        .strip_suffix('M')
-        .or_else(|| trimmed.strip_suffix('m'))
-    {
-        m.parse::<f64>().ok().map(|v| (v * 1_000_000.0) as u64)
-    } else if let Some(k) = trimmed
-        .strip_suffix('K')
-        .or_else(|| trimmed.strip_suffix('k'))
-    {
-        k.parse::<f64>().ok().map(|v| (v * 1_000.0) as u64)
-    } else {
-        trimmed.replace(',', "").parse::<u64>().ok()
+    let cleaned: String = s.chars().filter(|&c| !is_bidi_control(c)).collect();
+    let start = cleaned.find(|c: char| c.is_ascii_digit())?;
+    let tail = &cleaned[start..];
+
+    let mut last_digit_end = 0;
+    let mut byte_idx = 0;
+    while byte_idx < tail.len() {
+        let ch = tail[byte_idx..].chars().next()?;
+        let next_idx = byte_idx + ch.len_utf8();
+        if ch.is_ascii_digit() {
+            last_digit_end = next_idx;
+            byte_idx = next_idx;
+        } else if matches!(ch, '.' | ',' | '\'') {
+            byte_idx = next_idx;
+        } else if ch.is_whitespace() {
+            let after_ws = tail[next_idx..].trim_start();
+            if after_ws.starts_with(|c: char| c.is_ascii_digit()) {
+                byte_idx = next_idx;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
     }
+    if last_digit_end == 0 {
+        return None;
+    }
+
+    let num_raw = &tail[..last_digit_end];
+    let rest = tail[last_digit_end..].trim().to_lowercase();
+
+    let mult_opt = if rest.starts_with('億') || rest.starts_with('亿') || rest.starts_with('억')
+    {
+        Some(1e8)
+    } else if rest.starts_with('万') || rest.starts_with('萬') || rest.starts_with('만') {
+        Some(1e4)
+    } else if rest.starts_with('千') || rest.starts_with('천') {
+        Some(1e3)
+    } else if rest.starts_with("ล้าน") {
+        Some(1e6)
+    } else if rest.starts_with("แสน") {
+        Some(1e5)
+    } else if rest.starts_with("หมื่น") {
+        Some(1e4)
+    } else if rest.starts_with("พัน") {
+        Some(1e3)
+    } else if rest.starts_with("mil millones") || rest.starts_with("mil m") {
+        Some(1e9)
+    } else {
+        let word: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
+        match word.as_str() {
+            "b" | "bn" | "t" | "tỷ" | "tỉ" | "md" | "mrd" | "bi" | "млрд" => Some(1e9),
+            "m" | "mn" | "mio" | "mill" | "tr" | "triệu" | "mi" | "jt" | "juta" | "млн" => {
+                Some(1e6)
+            }
+            "k" | "n" | "nghìn" | "ngàn" | "mil" | "rb" | "ribu" | "тыс" | "тис" | "bin" => {
+                Some(1e3)
+            }
+            _ => None,
+        }
+    };
+
+    let has_unit = mult_opt.is_some();
+    let mult = mult_opt.unwrap_or(1.0);
+
+    let compact: String = num_raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\'')
+        .collect();
+    let dots = compact.chars().filter(|&c| c == '.').count();
+    let commas = compact.chars().filter(|&c| c == ',').count();
+
+    let normalized = if dots > 0 && commas > 0 {
+        let last_dot = compact.rfind('.');
+        let last_comma = compact.rfind(',');
+        let dec = if last_dot > last_comma { '.' } else { ',' };
+        let thou = if dec == '.' { ',' } else { '.' };
+        compact
+            .chars()
+            .filter(|&c| c != thou)
+            .map(|c| if c == dec { '.' } else { c })
+            .collect::<String>()
+    } else if dots > 1 || commas > 1 {
+        compact.chars().filter(|c| c.is_ascii_digit()).collect()
+    } else if dots == 1 || commas == 1 {
+        let sep = if dots == 1 { '.' } else { ',' };
+        let (int_part, frac_part) = compact.split_once(sep)?;
+        let is_thousands =
+            !has_unit && frac_part.len() == 3 && !int_part.is_empty() && !int_part.starts_with('0');
+        if is_thousands {
+            format!("{int_part}{frac_part}")
+        } else {
+            format!("{int_part}.{frac_part}")
+        }
+    } else {
+        compact
+    };
+
+    let val = normalized.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let result = (val * mult).round();
+    if !result.is_finite() || result < 0.0 || result > u64::MAX as f64 {
+        return None;
+    }
+    Some(result as u64)
 }
 
 #[cfg(test)]
@@ -3631,5 +3830,99 @@ mod tests {
             super::extract_stream_itag("https://example.com/no-itag"),
             None
         );
+    }
+
+    #[test]
+    fn parse_approx_count_handles_multilingual_units_and_separators() {
+        use super::parse_approx_count;
+        assert_eq!(parse_approx_count("1,2 Tr người đăng ký"), Some(1_200_000));
+        assert_eq!(parse_approx_count("450 N người đăng ký"), Some(450_000));
+        assert_eq!(parse_approx_count("1,5 T"), Some(1_500_000_000));
+        assert_eq!(parse_approx_count("12.345 người đăng ký"), Some(12_345));
+        assert_eq!(parse_approx_count("12\u{00A0}345 abonnés"), Some(12_345));
+        assert_eq!(parse_approx_count("1,2 Mio. Abonnenten"), Some(1_200_000));
+        assert_eq!(parse_approx_count("1.2B subscribers"), Some(1_200_000_000));
+        assert_eq!(parse_approx_count("1,2M abonnés"), Some(1_200_000));
+        assert_eq!(parse_approx_count("500K views"), Some(500_000));
+        assert_eq!(parse_approx_count("1,234.56K"), Some(1_234_560));
+        assert_eq!(parse_approx_count("120万 位订阅者"), Some(1_200_000));
+        assert_eq!(parse_approx_count("구독자 1.2만명"), Some(12_000));
+        assert_eq!(parse_approx_count("1.5億"), Some(150_000_000));
+        assert_eq!(parse_approx_count("1,2 mil millones"), Some(1_200_000_000));
+        assert_eq!(
+            parse_approx_count("\u{200E}3,4 Tr\u{200F}"),
+            Some(3_400_000)
+        );
+        assert_eq!(parse_approx_count("0.5K"), Some(500));
+        assert_eq!(parse_approx_count("no digits here"), None);
+    }
+
+    #[test]
+    fn map_artist_detail_populates_audience_mix_top_playlist_videos_and_library() {
+        use yourust_source::{ArtistDetail, ArtistDetailExtras, ArtistId, TrackId, TrackSummary};
+        let detail = ArtistDetail {
+            id: ArtistId("UC_ART".to_owned()),
+            name: "Artist A".to_owned(),
+            description: Some("Bio".to_owned()),
+            subscribers: Some("1,2 Tr người đăng ký".to_owned()),
+            thumbnails: Vec::new(),
+            top_tracks: vec![TrackSummary {
+                id: TrackId("TOP1".to_owned()),
+                title: "Top Song".to_owned(),
+                artists: vec!["Artist A".to_owned()],
+                artist_refs: Vec::new(),
+                album: None,
+                duration_secs: Some(200),
+                thumbnails: Vec::new(),
+            }],
+            albums: Vec::new(),
+            extras: Box::new(ArtistDetailExtras {
+                subscribed: true,
+                channel_id: Some("UC_ART".to_owned()),
+                monthly_audience: Some("5,4 Tr người nghe hằng tháng".to_owned()),
+                mix: Some("RDEM_ART".to_owned()),
+                top_playlist: Some("OLAK5uy_ART".to_owned()),
+                videos: vec![TrackSummary {
+                    id: TrackId("VID1".to_owned()),
+                    title: "MV One".to_owned(),
+                    artists: vec!["Artist A".to_owned()],
+                    artist_refs: Vec::new(),
+                    album: None,
+                    duration_secs: Some(210),
+                    thumbnails: Vec::new(),
+                }],
+                library: vec![TrackSummary {
+                    id: TrackId("LIB1".to_owned()),
+                    title: "Saved One".to_owned(),
+                    artists: vec!["Artist A".to_owned()],
+                    artist_refs: Vec::new(),
+                    album: None,
+                    duration_secs: Some(190),
+                    thumbnails: Vec::new(),
+                }],
+                library_list: Some("FEmusic_library_privately_owned_artist_detail".to_owned()),
+                ..Default::default()
+            }),
+        };
+
+        let page = super::map_artist_detail_pure(detail);
+        assert_eq!(page.subscribers, Some(1_200_000));
+        assert_eq!(page.monthly_audience, Some(5_400_000));
+        assert_eq!(page.mix.as_deref(), Some("RDEM_ART"));
+        assert_eq!(page.top_playlist.as_deref(), Some("OLAK5uy_ART"));
+        assert_eq!(page.videos.len(), 1);
+        match &page.videos[0].target {
+            crate::model::Target::Song(t) => {
+                assert_eq!(t.id, "VID1");
+                assert!(t.video);
+                assert!(t.music_video);
+            }
+            other => panic!("expected song target, got {other:?}"),
+        }
+        assert_eq!(page.library.len(), 1);
+        match &page.library[0].target {
+            crate::model::Target::Song(t) => assert_eq!(t.id, "LIB1"),
+            other => panic!("expected song target, got {other:?}"),
+        }
     }
 }

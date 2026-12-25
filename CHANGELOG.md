@@ -2,6 +2,19 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [2.1.0] - 2026-12-25
+
+### Added
+- **YouTube Music Premium 256kbps AAC (`itag=141`) (`EGUI-43`):** Authenticated `WEB_REMIX` stream resolution with Brand Account `X-Goog-PageId` sync, embedded QuickJS (`rquickjs` + `yt-dlp/ejs`) `signatureCipher` / `n`-parameter solver with `.qjsbc` disk cache and 20s idle worker auto-exit, and per-track anonymous fallback without locking out authenticated playback.
+- **Import Spotify (`Settings → Connections → Import Spotify`):** Spotify OAuth PKCE sign-in, owned playlist & Liked Songs import, track match review, resumable progress, scheduled sync, and improved HTTP 403 access diagnostics.
+
+### Fixed & Improved
+- **Artist Page Metadata & Multilingual Counts (`EGUI-44`):** Parsed `monthlyListenerCount`, subscriber count fallbacks (`shortSubscriberCountText` / `longSubscriberCountText`), Start Radio (`mix`), Top Songs `See all` (`top_playlist`), Videos shelf, and From Your Library shelf; rewrote `parse_approx_count` to handle `.`/`,` decimal vs thousands separators and multilingual suffixes (`N`/`Tr`/`T`, CJK, European units).
+- **Windows Release Scripts:** Automatically prepend `target\tools\w64devkit\bin` (after `target\tools`) and configure `RUSTFLAGS` in `scripts/build-installer.ps1` and `scripts/package-release.ps1` for `rquickjs-sys` builds.
+
+### Windows x64
+- Download the [installer](https://github.com/vietanh151103/yourust/releases/download/v2.1.0/YouRust-Setup-x64.exe) and its [SHA-256 checksum](https://github.com/vietanh151103/yourust/releases/download/v2.1.0/YouRust-Setup-x64.sha256.txt).
+
 ## [2.0.10] - 2026-12-21
 
 ### Fixed

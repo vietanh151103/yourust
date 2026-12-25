@@ -9,8 +9,30 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 
+function Initialize-GnuBuildEnv {
+    param([string]$WorkspaceRoot)
+
+    $tc = Join-Path $env:USERPROFILE ".rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin"
+    $tools = Join-Path $WorkspaceRoot "target\tools"
+    $w64 = Join-Path $tools "w64devkit\bin"
+    $ld = Join-Path $tools "ld.exe"
+    $dlltool = Join-Path $tools "llvm-dlltool.exe"
+    if ((Test-Path $tc) -and (Test-Path $ld) -and (Test-Path $dlltool)) {
+        $desired = @((Join-Path $WorkspaceRoot "bin"), $tools)
+        if (Test-Path $w64) {
+            $desired += $w64
+        }
+        $desired += $tc
+        $existing = @($env:PATH -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $filtered = @($existing | Where-Object { $desired -notcontains $_ })
+        $env:PATH = (@($desired + $filtered) -join ';')
+        $env:RUSTFLAGS = "-C linker=$ld -C dlltool=$dlltool -C link-self-contained=yes"
+    }
+}
+
 try {
     if (-not $SkipBuild) {
+        Initialize-GnuBuildEnv -WorkspaceRoot $Root
         $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
         $CargoExe = if ($CargoCmd) { $CargoCmd.Source } else { Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe" }
         if (-not (Test-Path $CargoExe)) {

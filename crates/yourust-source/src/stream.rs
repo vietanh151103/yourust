@@ -2,11 +2,13 @@
 
 use crate::auth::AuthCookies;
 use crate::http::HttpTransport;
+use crate::js_solver::{self, JsSolver, PlayerJsMeta, SolveRequest};
 use crate::rate_limit::RateLimiter;
 use crate::SourceError;
 use log::debug;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -14,6 +16,12 @@ use std::time::{Duration, Instant};
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const YT_ORIGIN: &str = "https://www.youtube.com";
+const YTM_PLAYER_URL: &str = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
+const YTM_ORIGIN: &str = "https://music.youtube.com";
+const WEB_REMIX_CLIENT_NAME: &str = "WEB_REMIX";
+const WEB_REMIX_CLIENT_ID: &str = "67";
+const WEB_REMIX_CLIENT_VERSION: &str = "1.20261201.01.00";
+const WEB_REMIX_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const DEFAULT_STREAM_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(300);
 const FMP4_CACHE_MAX_ENTRIES: usize = 32;
@@ -197,6 +205,7 @@ impl InnerTubeClientProfile {
 
 type CachedFmp4List = (Instant, Vec<(u32, VideoFmp4Stream)>);
 type CachedAudioFmp4List = (Instant, Vec<(bool, AudioFmp4Stream)>);
+type DecipheredWebRemixAudio = (Vec<(bool, AudioFmp4Stream)>, Vec<FormatCandidate>);
 
 /// Direct InnerTube `/youtubei/v1/player` client using a pluggable [`HttpTransport`].
 pub struct InnerTubeStreamClient<T: HttpTransport> {
@@ -208,6 +217,8 @@ pub struct InnerTubeStreamClient<T: HttpTransport> {
     audio_fmp4_cache: Mutex<HashMap<String, CachedAudioFmp4List>>,
     high_quality: AtomicBool,
     auth: RwLock<Option<AuthCookies>>,
+    page_id: RwLock<Option<String>>,
+    js_solver: JsSolver,
     auth_stream_rejected: AtomicBool,
     visionos_audio_throttled: AtomicBool,
 }
@@ -242,9 +253,45 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             audio_fmp4_cache: Mutex::new(HashMap::new()),
             high_quality: AtomicBool::new(true),
             auth: RwLock::new(None),
+            page_id: RwLock::new(None),
+            js_solver: JsSolver::default(),
             auth_stream_rejected: AtomicBool::new(false),
             visionos_audio_throttled: AtomicBool::new(false),
         }
+    }
+
+    /// Configures the disk directory used to cache compiled QuickJS player bytecode.
+    pub fn set_js_cache_dir(&self, cache_dir: Option<PathBuf>) {
+        self.js_solver.set_cache_dir(cache_dir);
+    }
+
+    /// Invalidates cached player JS discovery metadata (e.g. after a `WEB_REMIX` HTTP 403).
+    pub fn invalidate_js_solver(&self) {
+        self.js_solver.invalidate();
+    }
+
+    /// Updates or clears the delegated Brand Account `pageId` (`X-Goog-PageId` / `onBehalfOfUser`).
+    pub fn set_page_id(&self, page_id: Option<String>) {
+        let clean = page_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut guard = self.page_id.write().unwrap_or_else(|p| p.into_inner());
+        if *guard != clean {
+            *guard = clean;
+            self.auth_stream_rejected.store(false, Ordering::Relaxed);
+            self.audio_fmp4_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
+    }
+
+    /// Returns the active delegated Brand Account `pageId`, if any.
+    pub fn page_id(&self) -> Option<String> {
+        self.page_id
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Configures whether audio resolution prefers 256 kbps Premium streams over ~128 kbps standard streams.
@@ -529,28 +576,47 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         } else {
             &[]
         };
+
+        let mut web_remix_fallback: Option<AudioFmp4Stream> = None;
+        if let Some(ref auth) = active_auth {
+            match self.resolve_audio_fmp4_web_remix(trimmed, high_quality, auth) {
+                Ok(stream) if stream.bitrate > STANDARD_AUDIO_MAX_BPS => {
+                    return Ok(stream);
+                }
+                Ok(stream) => {
+                    debug!(
+                        "WEB_REMIX audio for {trimmed} stayed standard ({} bps); trying anonymous profile for this track without locking auth",
+                        stream.bitrate
+                    );
+                    web_remix_fallback = Some(stream);
+                }
+                Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    debug!(
+                        "WEB_REMIX fMP4 audio resolution missed {trimmed} ({err}); falling back anonymously for this track"
+                    );
+                }
+            }
+        }
+
         match self.resolve_audio_fmp4_with_profiles(
             trimmed,
             high_quality,
-            active_auth.as_ref(),
+            None,
             &CLIENT_PROFILES,
             base_skip,
         ) {
             Ok(stream) => Ok(stream),
             Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => Err(err),
-            Err(err) if active_auth.is_some() => {
-                debug!(
-                    "authenticated fMP4 audio resolution missed {trimmed} ({err}); retrying anonymously"
-                );
-                self.resolve_audio_fmp4_with_profiles(
-                    trimmed,
-                    high_quality,
-                    None,
-                    &CLIENT_PROFILES,
-                    base_skip,
-                )
+            Err(err) => {
+                if let Some(fallback) = web_remix_fallback {
+                    Ok(fallback)
+                } else {
+                    Err(err)
+                }
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -584,13 +650,433 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(trimmed);
-        self.resolve_audio_fmp4_with_profiles(
+
+        let high_quality = self.high_quality();
+        let mut web_remix_fallback: Option<AudioFmp4Stream> = None;
+        if high_quality
+            && !skip_clients.contains(&WEB_REMIX_CLIENT_NAME)
+            && !self.auth_stream_rejected.load(Ordering::Relaxed)
+        {
+            if let Some(auth) = self.auth_snapshot() {
+                match self.resolve_audio_fmp4_web_remix(trimmed, high_quality, &auth) {
+                    Ok(stream) if stream.bitrate > STANDARD_AUDIO_MAX_BPS => return Ok(stream),
+                    Ok(stream) => web_remix_fallback = Some(stream),
+                    Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        debug!(
+                            "WEB_REMIX excluded-retry missed {trimmed} ({err}); using anonymous profiles"
+                        );
+                    }
+                }
+            }
+        }
+
+        match self.resolve_audio_fmp4_with_profiles(
             trimmed,
-            self.high_quality(),
+            high_quality,
             None,
             &CLIENT_PROFILES,
             skip_clients,
-        )
+        ) {
+            Ok(stream) => Ok(stream),
+            Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => Err(err),
+            Err(err) => web_remix_fallback.ok_or(err),
+        }
+    }
+
+    fn post_web_remix_player(
+        &self,
+        trimmed: &str,
+        auth: &AuthCookies,
+    ) -> Result<(Value, Option<PlayerJsMeta>), SourceError> {
+        let player_meta = match self.js_solver.resolve_player_meta(&self.transport) {
+            Ok(meta) => Some(meta),
+            Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
+                self.mark_rate_limited();
+                return Err(err);
+            }
+            Err(err) => {
+                debug!("player JS meta discovery skipped for {trimmed}: {err}");
+                None
+            }
+        };
+
+        let page_id = self.page_id();
+        let mut context = json!({
+            "client": {
+                "clientName": WEB_REMIX_CLIENT_NAME,
+                "clientVersion": WEB_REMIX_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+            }
+        });
+        if let (Some(pid), Some(ctx_obj)) = (page_id.as_deref(), context.as_object_mut()) {
+            ctx_obj.insert("user".to_string(), json!({ "onBehalfOfUser": pid }));
+        }
+        let mut content_ctx = json!({ "html5Preference": "HTML5_PREF_WANTS" });
+        if let (Some(sts), Some(obj)) = (
+            player_meta.as_ref().and_then(|m| m.sts),
+            content_ctx.as_object_mut(),
+        ) {
+            obj.insert("signatureTimestamp".to_string(), json!(sts));
+        }
+        let payload_body = serde_json::to_string(&json!({
+            "context": context,
+            "videoId": trimmed,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "playbackContext": {
+                "contentPlaybackContext": content_ctx
+            }
+        }))?;
+
+        let sapi_header = auth.current_sapisidhash(YTM_ORIGIN);
+        let referer = format!("{YTM_ORIGIN}/");
+        let mut headers = vec![
+            ("User-Agent", WEB_REMIX_USER_AGENT),
+            ("X-YouTube-Client-Name", WEB_REMIX_CLIENT_ID),
+            ("X-YouTube-Client-Version", WEB_REMIX_CLIENT_VERSION),
+            ("Origin", YTM_ORIGIN),
+            ("Referer", referer.as_str()),
+            ("X-Origin", YTM_ORIGIN),
+            ("Cookie", auth.cookie_header()),
+            ("X-Goog-AuthUser", "0"),
+        ];
+        if let Some(ref sapi) = sapi_header {
+            headers.push(("Authorization", sapi.as_str()));
+        }
+        if let Some(ref pid) = page_id {
+            headers.push(("X-Goog-PageId", pid.as_str()));
+        }
+
+        self.limiter.acquire();
+        let resp = self
+            .transport
+            .post_json(YTM_PLAYER_URL, &headers, &payload_body)?;
+
+        if resp.status == 401 {
+            debug!("WEB_REMIX returned HTTP 401; marking auth stream rejected");
+            self.mark_auth_stream_rejected();
+            return Err(SourceError::AuthRequired);
+        }
+        if let Err(err) = check_player_http_safety(resp.status, &resp.body) {
+            if matches!(
+                err,
+                SourceError::RateLimited | SourceError::BlockedByChallenge(_)
+            ) {
+                self.mark_rate_limited();
+            }
+            return Err(err);
+        }
+
+        let root: Value = serde_json::from_str(&resp.body)?;
+        if is_logged_out_response(&root) {
+            debug!("WEB_REMIX reported loggedOut=true; marking auth stream rejected");
+            self.mark_auth_stream_rejected();
+            return Err(SourceError::AuthRequired);
+        }
+        if let Err(err) = check_playability(&root) {
+            if matches!(err, SourceError::BlockedByChallenge(_)) {
+                self.mark_rate_limited();
+                return Err(err);
+            }
+            if is_login_required_playability(&root) {
+                debug!(
+                    "WEB_REMIX returned LOGIN_REQUIRED with cookies; marking auth stream rejected"
+                );
+                self.mark_auth_stream_rejected();
+                return Err(SourceError::AuthRequired);
+            }
+            return Err(err);
+        }
+
+        Ok((root, player_meta))
+    }
+
+    fn resolve_audio_fmp4_web_remix(
+        &self,
+        trimmed: &str,
+        high_quality: bool,
+        auth: &AuthCookies,
+    ) -> Result<AudioFmp4Stream, SourceError> {
+        let (root, player_meta) = self.post_web_remix_player(trimmed, auth)?;
+        let (fmp4_streams, _) =
+            self.extract_deciphered_web_remix_audio(&root, player_meta.as_ref())?;
+        let Some(stream) = select_best_audio_fmp4(&fmp4_streams, high_quality) else {
+            return Err(SourceError::Parse(
+                "WEB_REMIX returned no fMP4 AAC audio stream".to_string(),
+            ));
+        };
+        if stream.bitrate > STANDARD_AUDIO_MAX_BPS {
+            self.store_audio_fmp4_cache(trimmed, fmp4_streams);
+        }
+        Ok(stream)
+    }
+
+    fn resolve_direct_audio_web_remix(
+        &self,
+        trimmed: &str,
+        high_quality: bool,
+        auth: &AuthCookies,
+    ) -> Result<DirectStream, SourceError> {
+        let (root, player_meta) = self.post_web_remix_player(trimmed, auth)?;
+        let (fmp4_streams, direct_candidates) =
+            self.extract_deciphered_web_remix_audio(&root, player_meta.as_ref())?;
+        if !fmp4_streams.is_empty() {
+            let has_hq = fmp4_streams
+                .iter()
+                .any(|(_, s)| s.bitrate > STANDARD_AUDIO_MAX_BPS);
+            if has_hq {
+                self.store_audio_fmp4_cache(trimmed, fmp4_streams);
+            }
+        }
+        let best = select_best_audio(&direct_candidates, high_quality).ok_or_else(|| {
+            SourceError::Parse("WEB_REMIX returned no direct audio stream".to_string())
+        })?;
+        let expires_in_secs = root
+            .get("streamingData")
+            .and_then(|s| parse_u64_field(s.get("expiresInSeconds")));
+        let duration_secs = root
+            .get("videoDetails")
+            .and_then(|v| v.get("lengthSeconds"))
+            .and_then(parse_f64_field)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .or_else(|| {
+                direct_candidates
+                    .iter()
+                    .find_map(|f| f.approx_duration_ms)
+                    .map(|ms| ms as f64 / 1000.0)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+            });
+        Ok(DirectStream {
+            video_id: trimmed.to_string(),
+            stream_url: best.url.clone(),
+            audio_url: None,
+            user_agent: WEB_REMIX_USER_AGENT.to_string(),
+            duration_secs,
+            expires_in_secs,
+            client_name: WEB_REMIX_CLIENT_NAME,
+            is_hls: false,
+            itag: best.itag,
+            bitrate: Some(best.bitrate),
+        })
+    }
+
+    fn store_audio_fmp4_cache(&self, video_id: &str, streams: Vec<(bool, AudioFmp4Stream)>) {
+        if streams.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .audio_fmp4_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (exp, _)| *exp > now);
+        if guard.len() >= FMP4_CACHE_MAX_ENTRIES && !guard.contains_key(video_id) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (exp, _))| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(video_id.to_string(), (now + FMP4_CACHE_TTL, streams));
+    }
+
+    fn extract_deciphered_web_remix_audio(
+        &self,
+        root: &Value,
+        player_meta: Option<&PlayerJsMeta>,
+    ) -> Result<DecipheredWebRemixAudio, SourceError> {
+        let Some(formats) = root
+            .get("streamingData")
+            .and_then(|s| s.get("adaptiveFormats"))
+            .and_then(Value::as_array)
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+
+        let details_duration_ms = root
+            .get("videoDetails")
+            .and_then(|d| parse_u64_field(d.get("lengthSeconds")))
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1000));
+
+        struct PendingFormat<'a> {
+            obj: &'a serde_json::Map<String, Value>,
+            mime_type: String,
+            plain_url: Option<String>,
+            cipher: Option<js_solver::CipherParts>,
+            n_challenge: Option<String>,
+        }
+
+        let mut pending: Vec<PendingFormat<'_>> = Vec::new();
+        let mut solve_req = SolveRequest::default();
+
+        for entry in formats {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            if obj
+                .get("drmFamilies")
+                .and_then(Value::as_array)
+                .is_some_and(|drm| !drm.is_empty())
+            {
+                continue;
+            }
+            let mime_type = obj
+                .get("mimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !mime_type.starts_with("audio/") {
+                continue;
+            }
+
+            let plain_url = obj
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|u| is_http_url(u))
+                .map(str::to_string);
+
+            let cipher = if plain_url.is_none() {
+                obj.get("signatureCipher")
+                    .or_else(|| obj.get("cipher"))
+                    .and_then(Value::as_str)
+                    .and_then(js_solver::parse_signature_cipher)
+            } else {
+                None
+            };
+
+            let base_url = plain_url
+                .as_deref()
+                .or_else(|| cipher.as_ref().map(|c| c.url.as_str()));
+            let Some(base_url) = base_url else {
+                continue;
+            };
+            let n_challenge =
+                js_solver::extract_query_param(base_url, "n").filter(|n| !n.is_empty());
+
+            if let Some(ref c) = cipher {
+                if !solve_req.sig.contains(&c.s) {
+                    solve_req.sig.push(c.s.clone());
+                }
+            }
+            if let Some(ref n) = n_challenge {
+                if !solve_req.n.contains(n) {
+                    solve_req.n.push(n.clone());
+                }
+            }
+
+            pending.push(PendingFormat {
+                obj,
+                mime_type,
+                plain_url,
+                cipher,
+                n_challenge,
+            });
+        }
+
+        let solved = if !solve_req.sig.is_empty() || !solve_req.n.is_empty() {
+            let owned_meta;
+            let meta = match player_meta {
+                Some(m) => m,
+                None => {
+                    owned_meta = self.js_solver.resolve_player_meta(&self.transport)?;
+                    &owned_meta
+                }
+            };
+            self.js_solver.solve(&self.transport, meta, solve_req)?
+        } else {
+            js_solver::SolveResponse::default()
+        };
+
+        let mut fmp4_out = Vec::new();
+        let mut direct_out = Vec::new();
+
+        for item in pending {
+            let mut resolved_url = match (item.plain_url, item.cipher) {
+                (Some(url), _) => url,
+                (None, Some(parts)) => {
+                    let Some(sig) = solved.sig.get(&parts.s) else {
+                        continue;
+                    };
+                    js_solver::set_query_param(&parts.url, &parts.sp, sig)
+                }
+                (None, None) => continue,
+            };
+            if let Some(ref n) = item.n_challenge {
+                if let Some(solved_n) = solved.n.get(n) {
+                    resolved_url = js_solver::set_query_param(&resolved_url, "n", solved_n);
+                } else {
+                    continue;
+                }
+            }
+
+            let obj = item.obj;
+            let itag = parse_u64_field(obj.get("itag")).and_then(|n| u32::try_from(n).ok());
+            let bitrate = parse_u64_field(obj.get("averageBitrate"))
+                .or_else(|| parse_u64_field(obj.get("bitrate")))
+                .unwrap_or(0);
+            let approx_duration_ms = parse_u64_field(obj.get("approxDurationMs"))
+                .filter(|&d| d > 0)
+                .or(details_duration_ms);
+            let is_default_audio = obj
+                .get("audioTrack")
+                .and_then(|t| t.get("audioIsDefault"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            if item.mime_type.starts_with("audio/mp4") && item.mime_type.contains("mp4a") {
+                if let (Some((_, init_end)), Some(index)) = (
+                    parse_byte_range(obj.get("initRange")),
+                    parse_byte_range(obj.get("indexRange")),
+                ) {
+                    if init_end > 0 && index.1 > index.0 {
+                        let sample_rate = parse_u64_field(obj.get("audioSampleRate"))
+                            .and_then(|n| u32::try_from(n).ok())
+                            .filter(|&r| r > 0)
+                            .unwrap_or(44_100);
+                        let channels = parse_u64_field(obj.get("audioChannels"))
+                            .and_then(|n| u16::try_from(n).ok())
+                            .filter(|&c| c > 0)
+                            .unwrap_or(2);
+                        fmp4_out.push((
+                            is_default_audio,
+                            AudioFmp4Stream {
+                                url: resolved_url.clone(),
+                                sample_rate,
+                                channels,
+                                bitrate,
+                                duration_ms: approx_duration_ms,
+                                init_end,
+                                index,
+                                user_agent: WEB_REMIX_USER_AGENT.to_string(),
+                                client_name: WEB_REMIX_CLIENT_NAME,
+                                itag,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            direct_out.push(FormatCandidate {
+                itag,
+                url: resolved_url,
+                mime_type: item.mime_type,
+                bitrate,
+                height: 0,
+                fps: None,
+                approx_duration_ms,
+                is_default_audio,
+            });
+        }
+
+        Ok((fmp4_out, direct_out))
     }
 
     fn resolve_audio_fmp4_with_profiles(
@@ -688,16 +1174,6 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
                 profile.user_agent,
             );
             if let Some(stream) = select_best_audio_fmp4(&extracted, high_quality) {
-                if auth.is_some() && stream.bitrate <= STANDARD_AUDIO_MAX_BPS {
-                    debug!(
-                        "authenticated {} audio for {trimmed} stayed standard ({} bps); falling back to clean anonymous resolution",
-                        profile.client_name, stream.bitrate
-                    );
-                    self.mark_auth_stream_rejected();
-                    return Err(SourceError::Parse(
-                        "cookie auth did not unlock high quality audio".to_string(),
-                    ));
-                }
                 let _ = self.cache_fmp4_streams(
                     trimmed,
                     &root,
@@ -983,30 +1459,41 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         .then(|| self.auth_snapshot())
         .flatten();
 
+        let mut web_remix_fallback: Option<DirectStream> = None;
+        if let Some(ref auth) = active_auth {
+            match self.resolve_direct_audio_web_remix(trimmed, high_quality, auth) {
+                Ok(stream) if stream.bitrate.unwrap_or(0) > STANDARD_AUDIO_MAX_BPS => {
+                    return Ok(stream);
+                }
+                Ok(stream) => {
+                    debug!(
+                        "WEB_REMIX direct audio for {trimmed} stayed standard ({:?} bps); trying anonymous profile for this track without locking auth",
+                        stream.bitrate
+                    );
+                    web_remix_fallback = Some(stream);
+                }
+                Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    debug!(
+                        "WEB_REMIX direct audio resolution missed {trimmed} ({err}); falling back anonymously for this track"
+                    );
+                }
+            }
+        }
+
         match self.resolve_with_profiles(
             trimmed,
             kind,
             high_quality,
             max_height,
-            active_auth.as_ref(),
+            None,
             &CLIENT_PROFILES,
         ) {
             Ok(stream) => Ok(stream),
             Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => Err(err),
-            Err(err) if active_auth.is_some() => {
-                debug!(
-                    "authenticated InnerTube resolution missed {trimmed} ({err}); retrying anonymously"
-                );
-                self.resolve_with_profiles(
-                    trimmed,
-                    kind,
-                    high_quality,
-                    max_height,
-                    None,
-                    &CLIENT_PROFILES,
-                )
-            }
-            Err(err) => Err(err),
+            Err(err) => web_remix_fallback.ok_or(err),
         }
     }
 
@@ -1127,19 +1614,6 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
                 max_video_height,
             ) {
                 Ok(stream) => {
-                    if auth.is_some()
-                        && kind == StreamMediaKind::Audio
-                        && stream.bitrate.unwrap_or(0) <= STANDARD_AUDIO_MAX_BPS
-                    {
-                        debug!(
-                            "authenticated {} direct audio for {trimmed} stayed standard ({:?} bps); falling back cleanly to anonymous",
-                            profile.client_name, stream.bitrate
-                        );
-                        self.mark_auth_stream_rejected();
-                        return Err(SourceError::Parse(
-                            "cookie auth did not unlock high quality audio".to_string(),
-                        ));
-                    }
                     let is_hls = stream.is_hls;
                     match self.finalize_stream(trimmed, profile, kind, max_video_height, stream) {
                         Ok(finalized) => return Ok(finalized),
@@ -1417,6 +1891,18 @@ fn check_player_http_safety(status: u16, body: &str) -> Result<(), SourceError> 
     Err(SourceError::Http(format!(
         "InnerTube /player returned HTTP {status}"
     )))
+}
+
+fn is_logged_out_response(root: &Value) -> bool {
+    root.pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn is_login_required_playability(root: &Value) -> bool {
+    root.pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("LOGIN_REQUIRED"))
 }
 
 fn check_playability(root: &Value) -> Result<(), SourceError> {
@@ -2047,8 +2533,12 @@ mod tests {
         responses: Mutex<VecDeque<Result<HttpResponse, SourceError>>>,
         bytes_responses: Mutex<VecDeque<Result<HttpBytesResponse, SourceError>>>,
         captured_ua: Mutex<Vec<Option<String>>>,
+        captured_url: Mutex<Vec<String>>,
+        captured_origin: Mutex<Vec<Option<String>>>,
         captured_cookie: Mutex<Vec<Option<String>>>,
         captured_auth: Mutex<Vec<Option<String>>>,
+        captured_page_id: Mutex<Vec<Option<String>>>,
+        captured_body: Mutex<Vec<String>>,
     }
 
     impl QueueMockTransport {
@@ -2057,8 +2547,12 @@ mod tests {
                 responses: Mutex::new(VecDeque::from(responses)),
                 bytes_responses: Mutex::new(VecDeque::new()),
                 captured_ua: Mutex::new(Vec::new()),
+                captured_url: Mutex::new(Vec::new()),
+                captured_origin: Mutex::new(Vec::new()),
                 captured_cookie: Mutex::new(Vec::new()),
                 captured_auth: Mutex::new(Vec::new()),
+                captured_page_id: Mutex::new(Vec::new()),
+                captured_body: Mutex::new(Vec::new()),
             }
         }
 
@@ -2070,8 +2564,12 @@ mod tests {
                 responses: Mutex::new(VecDeque::from(responses)),
                 bytes_responses: Mutex::new(VecDeque::from(bytes_responses)),
                 captured_ua: Mutex::new(Vec::new()),
+                captured_url: Mutex::new(Vec::new()),
+                captured_origin: Mutex::new(Vec::new()),
                 captured_cookie: Mutex::new(Vec::new()),
                 captured_auth: Mutex::new(Vec::new()),
+                captured_page_id: Mutex::new(Vec::new()),
+                captured_body: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2079,9 +2577,9 @@ mod tests {
     impl HttpTransport for QueueMockTransport {
         fn post_json(
             &self,
-            _url: &str,
+            url: &str,
             headers: &[(&str, &str)],
-            _body: &str,
+            body: &str,
         ) -> Result<HttpResponse, SourceError> {
             let find_header = |name: &str| {
                 headers
@@ -2093,6 +2591,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(find_header("user-agent"));
+            self.captured_url
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(url.to_string());
+            self.captured_origin
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(find_header("origin"));
             self.captured_cookie
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2101,6 +2607,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .push(find_header("authorization"));
+            self.captured_page_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(find_header("x-goog-pageid"));
+            self.captured_body
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(body.to_string());
             self.responses
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -2747,11 +3261,11 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/epbp/1/playl
         let transport = QueueMockTransport::new(vec![
             Ok(HttpResponse {
                 status: 200,
-                body: visitor_resp.to_string(),
+                body: player_resp.to_string(),
             }),
             Ok(HttpResponse {
                 status: 200,
-                body: player_resp.to_string(),
+                body: visitor_resp.to_string(),
             }),
             Ok(HttpResponse {
                 status: 200,
@@ -2785,14 +3299,28 @@ https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/epbp/1/playl
             .captured_auth
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let sent_urls = client
+            .transport
+            .captured_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let sent_origins = client
+            .transport
+            .captured_origin
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         assert_eq!(sent_cookies.len(), 3);
-        assert!(sent_cookies[0].is_none());
-        assert!(sent_cookies[1]
+        // [0] = WEB_REMIX Premium request with Cookie + SAPISIDHASH.
+        assert_eq!(sent_urls[0], YTM_PLAYER_URL);
+        assert_eq!(sent_origins[0].as_deref(), Some(YTM_ORIGIN));
+        assert!(sent_cookies[0]
             .as_deref()
             .is_some_and(|c| c.contains("SAPISID=secret-sapisid")));
-        assert!(sent_auth[1]
+        assert!(sent_auth[0]
             .as_deref()
             .is_some_and(|a| a.starts_with("SAPISIDHASH ")));
+        // [1] = visitor_id, [2] = anonymous VISIONOS when high_quality = false.
+        assert!(sent_cookies[1].is_none());
         assert!(sent_cookies[2].is_none());
         assert!(sent_auth[2].is_none());
     }
@@ -3255,9 +3783,174 @@ https://rr1.googlevideo.com/videoplayback?epbp=1&id=bad
     }
 
     #[test]
-    fn non_premium_auth_falls_back_to_anonymous_and_skips_cookies_next_time() {
+    fn select_best_audio_fmp4_handles_high_quality_default_track_and_standard_cap() {
+        let mk = |itag: u32, bitrate: u64| AudioFmp4Stream {
+            url: format!("https://rr1.googlevideo.com/videoplayback?itag={itag}"),
+            sample_rate: 44_100,
+            channels: 2,
+            bitrate,
+            duration_ms: Some(200_000),
+            init_end: 720,
+            index: (721, 1480),
+            user_agent: "ua".to_string(),
+            client_name: "WEB_REMIX",
+            itag: Some(itag),
+        };
+        let streams = vec![
+            (true, mk(140, 129_800)),
+            (true, mk(141, 256_400)),
+            (false, mk(141, 260_000)),
+        ];
+        let hq = select_best_audio_fmp4(&streams, true).expect("hq fmp4");
+        assert_eq!(hq.itag, Some(141));
+        assert_eq!(hq.bitrate, 256_400);
+
+        let std_s = select_best_audio_fmp4(&streams, false).expect("std fmp4");
+        assert_eq!(std_s.itag, Some(140));
+        assert_eq!(std_s.bitrate, 129_800);
+
+        let only_hq = vec![(true, mk(141, 256_400))];
+        let fb = select_best_audio_fmp4(&only_hq, false).expect("fallback to lowest");
+        assert_eq!(fb.itag, Some(141));
+    }
+
+    #[test]
+    fn web_remix_sends_page_id_and_per_track_fallback_does_not_lock_auth() {
         let visitor_resp = json!({
             "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let std_only_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129800,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    }
+                ]
+            }
+        });
+        let premium_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "200" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129800,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=140"
+                    },
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256400,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=141"
+                    }
+                ]
+            }
+        });
+        let netscape = "\
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsecret-sapisid
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tsecret-sid
+";
+        let cookies = AuthCookies::from_netscape_text(netscape).expect("valid cookies");
+        let transport = QueueMockTransport::new(vec![
+            // Track 1: WEB_REMIX returns only 129k
+            Ok(HttpResponse {
+                status: 200,
+                body: std_only_resp.to_string(),
+            }),
+            // Track 1: anonymous fallback fetches visitor_id + VISIONOS
+            Ok(HttpResponse {
+                status: 200,
+                body: visitor_resp.to_string(),
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: std_only_resp.to_string(),
+            }),
+            // Track 2: WEB_REMIX MUST still be called (not locked!) and returns itag=141
+            Ok(HttpResponse {
+                status: 200,
+                body: premium_resp.to_string(),
+            }),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        client.set_auth_cookies(Some(cookies));
+        client.set_page_id(Some("brand-page-123".to_string()));
+
+        let s1 = client
+            .resolve_audio_fmp4("NO_HQ_TRACK")
+            .expect("track 1 falls back anonymously");
+        assert_eq!(s1.client_name, "VISIONOS");
+        assert_eq!(s1.itag, Some(140));
+        assert!(!client.auth_stream_rejected.load(Ordering::Relaxed));
+
+        let s2 = client
+            .resolve_audio_fmp4("PREM_TRACK")
+            .expect("track 2 still gets WEB_REMIX 256k");
+        assert_eq!(s2.client_name, "WEB_REMIX");
+        assert_eq!(s2.itag, Some(141));
+        assert_eq!(s2.bitrate, 256_400);
+
+        let urls = client
+            .transport
+            .captured_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let page_ids = client
+            .transport
+            .captured_page_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cookies_sent = client
+            .transport
+            .captured_cookie
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bodies = client
+            .transport
+            .captured_body
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        assert_eq!(urls.len(), 4);
+        assert_eq!(urls[0], YTM_PLAYER_URL);
+        assert_eq!(page_ids[0].as_deref(), Some("brand-page-123"));
+        assert!(bodies[0].contains("\"onBehalfOfUser\":\"brand-page-123\""));
+        assert_eq!(cookies_sent[2], None); // VISIONOS stays anonymous
+        assert_eq!(page_ids[2], None);
+        assert_eq!(urls[3], YTM_PLAYER_URL);
+        assert_eq!(page_ids[3].as_deref(), Some("brand-page-123"));
+        assert!(cookies_sent[3].is_some());
+    }
+
+    #[test]
+    fn genuine_auth_rejection_sets_flag_and_skips_web_remix_until_reset() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let logged_out_resp = json!({
+            "responseContext": {
+                "mainAppWebResponseContext": { "loggedOut": true }
+            },
+            "playabilityStatus": { "status": "OK" }
         });
         let free_player_resp = json!({
             "playabilityStatus": { "status": "OK" },
@@ -3283,21 +3976,21 @@ https://rr1.googlevideo.com/videoplayback?epbp=1&id=bad
 ";
         let cookies = AuthCookies::from_netscape_text(netscape).expect("valid cookies");
         let transport = QueueMockTransport::new(vec![
+            // Track 1: WEB_REMIX reports loggedOut=true -> genuine auth rejection
+            Ok(HttpResponse {
+                status: 200,
+                body: logged_out_resp.to_string(),
+            }),
+            // Track 1: anonymous fallback
             Ok(HttpResponse {
                 status: 200,
                 body: visitor_resp.to_string(),
             }),
-            // Attempt 1 (authenticated, detects <=170k non-Premium and rejects cookies)
             Ok(HttpResponse {
                 status: 200,
                 body: free_player_resp.to_string(),
             }),
-            // Attempt 2 (anonymous retry for TRACK1)
-            Ok(HttpResponse {
-                status: 200,
-                body: free_player_resp.to_string(),
-            }),
-            // Attempt 3 (TRACK2 skips cookies immediately -> 1 request)
+            // Track 2: skips WEB_REMIX immediately
             Ok(HttpResponse {
                 status: 200,
                 body: free_player_resp.to_string(),
@@ -3310,6 +4003,7 @@ https://rr1.googlevideo.com/videoplayback?epbp=1&id=bad
             .resolve_audio_fmp4("TRACK1")
             .expect("should fall back to anonymous 128k stream");
         assert_eq!(s1.itag, Some(140));
+        assert!(client.auth_stream_rejected.load(Ordering::Relaxed));
 
         let s2 = client
             .resolve_audio_fmp4("TRACK2")
@@ -3327,13 +4021,93 @@ https://rr1.googlevideo.com/videoplayback?epbp=1&id=bad
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         assert_eq!(sent_cookies.len(), 4);
-        assert_eq!(sent_cookies[0], None); // visitor_id request
-        assert!(sent_cookies[1].is_some()); // authenticated probe for TRACK1
-        assert!(sent_auth[1].is_some());
-        // Anonymous retry for TRACK1 + subsequent TRACK2 send zero cookies / SAPISIDHASH.
-        assert_eq!(sent_cookies[2], None);
-        assert_eq!(sent_auth[2], None);
-        assert_eq!(sent_cookies[3], None);
+        assert!(sent_cookies[0].is_some()); // WEB_REMIX probe for TRACK1
+        assert!(sent_auth[0].is_some());
+        assert_eq!(sent_cookies[1], None); // visitor_id
+        assert_eq!(sent_cookies[2], None); // anonymous retry for TRACK1
+        assert_eq!(sent_cookies[3], None); // anonymous TRACK2
         assert_eq!(sent_auth[3], None);
+
+        // Switching page_id resets auth_stream_rejected.
+        client.set_page_id(Some("new-brand-page".to_string()));
+        assert!(!client.auth_stream_rejected.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn web_remix_deciphers_signature_cipher_and_n_via_quickjs() {
+        let dir = std::env::current_dir()
+            .expect("cwd")
+            .join("target")
+            .join(format!("test-tmp-stream-qjs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let embed_html = r#"<script>var cfg={"jsUrl":"\/s\/player\/mock1234\/player_ias.vflset\/en_US\/base.js","STS":20512};</script>"#;
+        let web_remix_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "210" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 256400,
+                        "audioSampleRate": "44100",
+                        "audioChannels": 2,
+                        "initRange": { "start": "0", "end": "720" },
+                        "indexRange": { "start": "721", "end": "1480" },
+                        "signatureCipher": "s=abc123&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D141%26n%3DOLDN"
+                    }
+                ]
+            }
+        });
+        let netscape = "\
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tsecret-sapisid
+.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\tsecret-sid
+";
+        let cookies = AuthCookies::from_netscape_text(netscape).expect("valid cookies");
+        let transport = QueueMockTransport::with_bytes(
+            vec![Ok(HttpResponse {
+                status: 200,
+                body: web_remix_resp.to_string(),
+            })],
+            vec![Ok(HttpBytesResponse {
+                status: 200,
+                bytes: embed_html.as_bytes().to_vec(),
+            })],
+        );
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        client.set_js_cache_dir(Some(dir.clone()));
+        client
+            .js_solver
+            .precompile_module_for_test(
+                "mock1234",
+                20512,
+                r#"
+                _result.sig = (s) => s.split("").reverse().join("");
+                _result.n = (n) => "UNSCRAMBLED_" + n;
+                "#,
+            )
+            .expect("precompile mock quickjs bytecode");
+        client.set_auth_cookies(Some(cookies));
+
+        let stream = client
+            .resolve_audio_fmp4("CIPHER256")
+            .expect("resolve deciphered itag=141");
+        assert_eq!(stream.client_name, "WEB_REMIX");
+        assert_eq!(stream.itag, Some(141));
+        assert_eq!(stream.bitrate, 256_400);
+        assert!(stream.url.contains("sig=321cba"));
+        assert!(stream.url.contains("n=UNSCRAMBLED_OLDN"));
+        assert!(!stream.url.contains("n=OLDN"));
+
+        let bodies = client
+            .transport
+            .captured_body
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("\"signatureTimestamp\":20512"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

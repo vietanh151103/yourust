@@ -14,7 +14,7 @@ exclude = ["t0-poc"]
 default-members = ["crates/yourust-app"]
 
 [workspace.package]
-version = "2.0.10"
+version = "2.1.0"
 edition = "2021"
 publish = false
 
@@ -26,6 +26,7 @@ libmpv2 = "7.0.1"
 log = { version = "0.4", features = ["std"] }
 miniz_oxide = "0.9.1"
 pinyin = "0.11"
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 roxmltree = "0.21.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

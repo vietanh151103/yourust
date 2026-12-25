@@ -131,10 +131,17 @@ pub struct ArtistReleasesPage {
 
 /// Extended artist shelves & subscription metadata (boxed to keep `ArtistDetail` compact).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ArtistDetailExtras {
     pub subscribed: bool,
     pub channel_id: Option<String>,
+    pub monthly_audience: Option<String>,
+    pub mix: Option<String>,
+    pub top_playlist: Option<String>,
     pub singles: Vec<AlbumSummary>,
+    pub videos: Vec<TrackSummary>,
+    pub library: Vec<TrackSummary>,
+    pub library_list: Option<String>,
     pub similar_artists: Vec<ArtistSummary>,
     pub playlists: Vec<PlaylistSummary>,
     pub albums_browse: Option<ArtistReleaseBrowse>,

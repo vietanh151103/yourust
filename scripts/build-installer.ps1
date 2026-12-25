@@ -59,16 +59,33 @@ function Get-WorkspaceVersion {
     return "0.1.0"
 }
 
+function Initialize-GnuBuildEnv {
+    param([string]$WorkspaceRoot)
+
+    $tc = Join-Path $env:USERPROFILE ".rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin"
+    $tools = Join-Path $WorkspaceRoot "target\tools"
+    $w64 = Join-Path $tools "w64devkit\bin"
+    $ld = Join-Path $tools "ld.exe"
+    $dlltool = Join-Path $tools "llvm-dlltool.exe"
+    if ((Test-Path $tc) -and (Test-Path $ld) -and (Test-Path $dlltool)) {
+        $desired = @((Join-Path $WorkspaceRoot "bin"), $tools)
+        if (Test-Path $w64) {
+            $desired += $w64
+        }
+        $desired += $tc
+        $existing = @($env:PATH -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $filtered = @($existing | Where-Object { $desired -notcontains $_ })
+        $env:PATH = (@($desired + $filtered) -join ';')
+        $env:RUSTFLAGS = "-C linker=$ld -C dlltool=$dlltool -C link-self-contained=yes"
+    }
+}
+
 try {
     $DistAbs = if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $Root $DistDir }
     $OutAbs = if ([System.IO.Path]::IsPathRooted($OutExe)) { $OutExe } else { Join-Path $Root $OutExe }
 
     if ((-not $SkipAppBuild) -or (-not (Test-Path (Join-Path $DistAbs "yourust-egui.exe")))) {
-        $tc = Join-Path $env:USERPROFILE ".rustup\toolchains\stable-x86_64-pc-windows-gnu\lib\rustlib\x86_64-pc-windows-gnu\bin"
-        if ((Test-Path $tc) -and (Test-Path (Join-Path $Root "target\tools\ld.exe"))) {
-            $env:PATH = "$Root\bin;$Root\target\tools;$tc;$env:PATH"
-            $env:RUSTFLAGS = "-C linker=$Root\target\tools\ld.exe -C dlltool=$Root\target\tools\llvm-dlltool.exe -C link-self-contained=yes"
-        }
+        Initialize-GnuBuildEnv -WorkspaceRoot $Root
         & (Join-Path $PSScriptRoot "package-release.ps1") -OutDir $DistDir
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
@@ -158,6 +175,7 @@ $UninstallNote
         }
     }
     else {
+        Initialize-GnuBuildEnv -WorkspaceRoot $Root
         $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
         $CargoExe = if ($CargoCmd) { $CargoCmd.Source } else { Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe" }
         if (-not (Test-Path $CargoExe)) {

@@ -42,6 +42,7 @@ pub enum AudioCmd {
     Prefetch(Vec<String>),
     SetCookieFile(Option<PathBuf>),
     SetHighQuality(bool),
+    ClearCache,
     ClearNext,
     Pause,
     Resume,
@@ -539,6 +540,11 @@ pub fn spawn(
                 _ => None,
             };
             let paths = yourust_platform::AppPaths::from_env().ok();
+            if let Some(ref p) = paths {
+                shared_stream_client().set_js_cache_dir(Some(p.cache_dir.join("player-js")));
+            }
+            shared_stream_client()
+                .set_page_id(crate::backend::load_saved_page_id(&crate::data_dir()));
             let temp_cookie_guard = paths.and_then(|p| {
                 let store = yourust_platform::SessionStore::new(&p.data_dir);
                 if let Ok(Some((netscape, _))) = store.load_netscape_cookies() {
@@ -621,9 +627,24 @@ pub fn spawn(
                         }
                         AudioCmd::SetCookieFile(path) => {
                             sync_stream_client_cookies(path.as_deref());
+                            #[cfg(windows)]
+                            if let Some(ref engine) = native {
+                                engine.clear_cache();
+                            }
                         }
                         AudioCmd::SetHighQuality(on) => {
                             shared_stream_client().set_high_quality(on);
+                            #[cfg(windows)]
+                            if let Some(ref engine) = native {
+                                engine.clear_cache();
+                            }
+                        }
+                        AudioCmd::ClearCache =>
+                        {
+                            #[cfg(windows)]
+                            if let Some(ref engine) = native {
+                                engine.clear_cache();
+                            }
                         }
                         AudioCmd::Pause => {
                             st.playing.store(false, Ordering::Relaxed);
