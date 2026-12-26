@@ -597,6 +597,7 @@ impl App {
                 video_id,
                 backend,
                 lyrics,
+                pick,
             } => {
                 if self
                     .lyric_source_loading
@@ -605,10 +606,50 @@ impl App {
                 {
                     self.lyric_source_loading = None;
                 }
+                if self
+                    .lyric_source_probing
+                    .as_ref()
+                    .is_some_and(|(id, b)| id == &video_id && b == &backend)
+                {
+                    self.lyric_source_probing = None;
+                }
                 if self.playing_id() == Some(video_id.as_str())
                     || self.current_id() == Some(video_id.as_str())
                 {
                     match lyrics {
+                        Some(new_lyrics) if !pick => {
+                            // Background probe: keep what is shown unless this is the first lyrics.
+                            let picked = new_lyrics.provider;
+                            if self.lyrics.as_ref().is_none_or(|(id, _)| id != &video_id) {
+                                self.lyrics =
+                                    Some((video_id.clone(), crate::lyrics::LyricsSet::default()));
+                            }
+                            let before = self
+                                .lyrics
+                                .as_ref()
+                                .and_then(|(_, set)| self.lyric_prefs.choose(&video_id, set));
+                            if let Some((_, set)) = &mut self.lyrics {
+                                if let Some(existing) =
+                                    set.sources.iter_mut().find(|l| l.provider == picked)
+                                {
+                                    *existing = new_lyrics;
+                                } else {
+                                    set.sources.push(new_lyrics);
+                                }
+                            }
+                            let after = self
+                                .lyrics
+                                .as_ref()
+                                .and_then(|(_, set)| self.lyric_prefs.choose(&video_id, set));
+                            if before != after {
+                                self.lyric_view.reset();
+                                self.extras_asked = None;
+                                self.request_lyric_extras();
+                            }
+                        }
+                        None if !pick => {
+                            self.lyric_sources_empty.insert((video_id, backend));
+                        }
                         Some(new_lyrics) => {
                             let picked = new_lyrics.provider;
                             if self.lyrics.as_ref().is_none_or(|(id, _)| id != &video_id) {

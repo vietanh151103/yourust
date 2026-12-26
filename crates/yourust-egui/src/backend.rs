@@ -115,6 +115,8 @@ pub enum Req {
     LyricsFromSource {
         track: Track,
         backend: String,
+        /// `true`: switch to the fetched lyrics. `false`: only probe whether the source has any.
+        pick: bool,
     },
     Segments {
         video_id: String,
@@ -758,6 +760,7 @@ pub enum Resp {
         video_id: String,
         backend: String,
         lyrics: Option<Lyrics>,
+        pick: bool,
     },
     UnisonCredit {
         video_id: String,
@@ -2527,7 +2530,11 @@ impl Backend {
                     lyrics: LyricsSet { sources },
                 }))
             }
-            Req::LyricsFromSource { track, backend } => {
+            Req::LyricsFromSource {
+                track,
+                backend,
+                pick,
+            } => {
                 let query = TrackQuery {
                     track_id: Some(track.id.clone()),
                     title: track.title.clone(),
@@ -2547,6 +2554,7 @@ impl Backend {
                     video_id: track.id,
                     backend,
                     lyrics,
+                    pick,
                 }))
             }
             Req::Art { key, url } => {

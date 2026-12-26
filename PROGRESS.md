@@ -606,3 +606,6 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 
 ### Follow-up: removed lyrics_source_pill
 - Removed the floating lyrics source pill from Now Playing; source switching stays in the options menu. Release portable build packaged OK (dist/yourust-win-x64).
+
+### Follow-up: lyrics source rows show real availability
+- Opening the Now Playing lyrics source list now probes sources not yet loaded (one at a time, once per song, via Req::LyricsFromSource { pick: false }). Rows show a dash when a source has no lyrics, an ellipsis while checking, and found sources join the loaded list without switching what is shown. cargo test -p yourust-egui -- lyric_prefs i18n::tests backend::tests: 31 passed.

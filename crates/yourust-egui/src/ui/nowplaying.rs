@@ -4592,6 +4592,7 @@ fn apply_source_menu_action(
                 app.backend.request(crate::backend::Req::LyricsFromSource {
                     track,
                     backend: backend.to_owned(),
+                    pick: true,
                 });
             }
         }
@@ -4644,20 +4645,11 @@ fn lyrics_source_menu_contents(
             menu_caption(ui, crate::tr!("player-lyrics-other-sources"));
         }
         for choice in others {
-            let is_loading = app
-                .lyric_source_loading
-                .as_ref()
-                .is_some_and(|(vid, b)| vid == id && b == choice.backend);
             let is_empty = app
                 .lyric_sources_empty
                 .contains(&(id.to_owned(), choice.backend.to_owned()));
-            let status_text = if is_loading {
-                "…"
-            } else if is_empty {
-                "—"
-            } else {
-                sync_label(choice.default_sync)
-            };
+            // `—` once known to have nothing; `…` while it is still being checked.
+            let status_text = if is_empty { "—" } else { "…" };
             if source_choice_row(
                 ui,
                 choice.label,
@@ -4761,6 +4753,44 @@ fn menu_action_row(ui: &mut Ui, glyph: char, label: &str) -> bool {
     resp.clicked()
 }
 
+/// While the source list is open, ask the sources that are not loaded yet (one at a time)
+/// whether they have lyrics for this song, so each row shows `—` instead of a guess.
+fn probe_next_source(app: &mut App, id: &str, loaded: &[crate::lyrics::Provider]) {
+    let busy = |slot: &Option<(String, String)>| slot.as_ref().is_some_and(|(vid, _)| vid == id);
+    if busy(&app.lyric_source_loading) || busy(&app.lyric_source_probing) {
+        return;
+    }
+    let loaded_backends: std::collections::HashSet<&'static str> = loaded
+        .iter()
+        .filter_map(|&p| super::lyric_prefs::Prefs::backend_for_provider(p))
+        .collect();
+    let next = app
+        .lyric_prefs
+        .selectable_backends()
+        .into_iter()
+        .map(|c| c.backend)
+        .find(|b| {
+            !loaded_backends.contains(b)
+                && !app
+                    .lyric_sources_empty
+                    .contains(&(id.to_owned(), (*b).to_owned()))
+        });
+    let (Some(backend), Some(track)) =
+        (next, app.playing_track().or_else(|| app.current()).cloned())
+    else {
+        return;
+    };
+    if track.id != id {
+        return;
+    }
+    app.lyric_source_probing = Some((id.to_owned(), backend.to_owned()));
+    app.backend.request(crate::backend::Req::LyricsFromSource {
+        track,
+        backend: backend.to_owned(),
+        pick: false,
+    });
+}
+
 fn lyric_options(app: &mut App, ui: &mut Ui) {
     let Some(id) = app
         .lyrics
@@ -4787,25 +4817,26 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
                 name = app.lyric_prefs.backend_label(b)
             )
         });
-    let value_label = if let Some(ref lbl) = loading_label {
-        lbl.as_str()
+    let value_label: String = if let Some(lbl) = loading_label {
+        lbl.to_string()
     } else if let Some(p) = shown {
-        app.lyric_prefs.provider_label(p)
+        app.lyric_prefs.provider_label(p).to_owned()
     } else {
-        crate::tr!("player-no-lyrics")
+        crate::tr!("player-no-lyrics").to_string()
     };
     let dot = shown.map(|p| sync_color(p.sync()));
     let mut action = SourceMenuAction::None;
     submenu_row(
         ui,
         crate::tr!("player-lyrics-source"),
-        value_label,
+        &value_label,
         dot,
         None,
         true,
         |ui| {
             widgets::menu_body(ui, 300.0);
             action = lyrics_source_menu_contents(app, ui, &id, &loaded, shown);
+            probe_next_source(app, &id, &loaded);
         },
     );
     let name = crate::i18n::lyrics_name(&app.lyric_prefs.target);

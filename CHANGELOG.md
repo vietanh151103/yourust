@@ -7,6 +7,7 @@ All notable changes to **YouRust** are documented in this file.
 ### Added
 - **Japanese Romaji transliteration:** Kanji + Kana to Hepburn Romaji via lindera (IPADIC downloaded lazily on first use) and wana_kana, including word-level mapping for synced lyrics.
 - **Custom LRC lyrics provider:** user-defined source (name, URL template with {title}/{artist}/{duration}, optional headers) returning .lrc, TTML, plain text or JSON; toggle and reorder in Settings, and switch source per song from the Now Playing options menu.
+- **Lyrics source list shows real availability:** opening the source list in Now Playing now checks sources that are not loaded yet; sources without lyrics show a dash instead of a misleading sync label.
 
 ## [2.2.0] - 2026-12-26
 

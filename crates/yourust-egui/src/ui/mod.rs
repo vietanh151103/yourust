@@ -1040,6 +1040,8 @@ pub struct App {
     lyric_prefs: lyric_prefs::Prefs,
     lyric_source_loading: Option<(String, String)>,
     lyric_sources_empty: HashSet<(String, String)>,
+    /// The (song, backend) being probed in the background so the menu can show which sources have lyrics.
+    lyric_source_probing: Option<(String, String)>,
     lyric_view: karaoke::View,
     lyric_clock: lyric_prefs::Clock,
     /// Rotation of a "record" cover (radians); advances only while playing.
@@ -1693,6 +1695,7 @@ impl App {
             },
             lyric_source_loading: None,
             lyric_sources_empty: HashSet::new(),
+            lyric_source_probing: None,
             lyric_view: Default::default(),
             lyric_clock: Default::default(),
             record_angle: 0.0,
