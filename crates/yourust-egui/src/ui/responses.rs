@@ -558,6 +558,14 @@ impl App {
                 });
             }
             Resp::Lyrics { video_id, lyrics } => {
+                self.lyric_sources_empty.retain(|(id, _)| id == &video_id);
+                if self
+                    .lyric_source_loading
+                    .as_ref()
+                    .is_some_and(|(id, _)| id != &video_id)
+                {
+                    self.lyric_source_loading = None;
+                }
                 if self.playing_id() == Some(video_id.as_str()) {
                     let available = self.lyric_prefs.available(&lyrics);
                     let shown = self.lyric_prefs.choose(&video_id, &lyrics);
@@ -583,6 +591,57 @@ impl App {
                         missing.join(", ")
                     );
                     self.lyrics = Some((video_id, lyrics));
+                }
+            }
+            Resp::LyricsSource {
+                video_id,
+                backend,
+                lyrics,
+            } => {
+                if self
+                    .lyric_source_loading
+                    .as_ref()
+                    .is_some_and(|(id, b)| id == &video_id && b == &backend)
+                {
+                    self.lyric_source_loading = None;
+                }
+                if self.playing_id() == Some(video_id.as_str())
+                    || self.current_id() == Some(video_id.as_str())
+                {
+                    match lyrics {
+                        Some(new_lyrics) => {
+                            let picked = new_lyrics.provider;
+                            if self.lyrics.as_ref().is_none_or(|(id, _)| id != &video_id) {
+                                self.lyrics =
+                                    Some((video_id.clone(), crate::lyrics::LyricsSet::default()));
+                            }
+                            if let Some((_, set)) = &mut self.lyrics {
+                                if let Some(existing) =
+                                    set.sources.iter_mut().find(|l| l.provider == picked)
+                                {
+                                    *existing = new_lyrics;
+                                } else {
+                                    set.sources.push(new_lyrics);
+                                }
+                                self.lyric_prefs.pick(&video_id, set, picked);
+                                self.backend.set_lyric_pins(self.lyric_prefs.pins.clone());
+                            }
+                            crate::downloads::lyrics_picked(&video_id);
+                            self.np_tab = super::NpTab::Lyrics;
+                            self.lyric_view.reset();
+                            self.extras_asked = None;
+                            self.request_lyric_extras();
+                            log::info!(
+                                "lyrics: switched to {} (fetched on demand)",
+                                self.lyric_prefs.provider_label(picked)
+                            );
+                        }
+                        None => {
+                            let label = self.lyric_prefs.backend_label(&backend).to_owned();
+                            self.lyric_sources_empty.insert((video_id, backend));
+                            self.toast(crate::tr!("player-lyrics-source-empty", name = label));
+                        }
+                    }
                 }
             }
             Resp::UnisonCredit { video_id, credits } => {

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use yourust_lyrics::{LyricEffectPreset, LyricLayers};
+use yourust_lyrics::{CustomLrcConfig, LyricEffectPreset, LyricLayers};
 
 /// Surface rendering style: frosted glass (`Glass`, default) or minimal flat surfaces (`Flat`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -352,6 +352,7 @@ pub struct LyricsConfig {
     pub layers: LyricLayers,
     pub enable_unofficial_providers: bool,
     pub size_step: i8,
+    pub custom: CustomLrcConfig,
 }
 
 /// Desktop integration settings.

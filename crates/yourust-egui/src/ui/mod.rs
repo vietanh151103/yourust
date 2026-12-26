@@ -20,7 +20,7 @@ mod integrations;
 mod jam;
 mod karaoke;
 mod lists;
-mod lyric_prefs;
+pub(crate) mod lyric_prefs;
 mod mini;
 mod notes;
 mod nowplaying;
@@ -1038,6 +1038,8 @@ pub struct App {
     /// The last frame's lyrics asked for the next at the screen's rate: `frame_pace` doesn't hold it.
     full_rate_frame: bool,
     lyric_prefs: lyric_prefs::Prefs,
+    lyric_source_loading: Option<(String, String)>,
+    lyric_sources_empty: HashSet<(String, String)>,
     lyric_view: karaoke::View,
     lyric_clock: lyric_prefs::Clock,
     /// Rotation of a "record" cover (radians); advances only while playing.
@@ -1689,6 +1691,8 @@ impl App {
                 p.share();
                 p
             },
+            lyric_source_loading: None,
+            lyric_sources_empty: HashSet::new(),
             lyric_view: Default::default(),
             lyric_clock: Default::default(),
             record_angle: 0.0,
@@ -1718,6 +1722,11 @@ impl App {
         };
         app.queue.hide_explicit = hide_explicit;
         app.find.hide_explicit = hide_explicit;
+        app.backend.set_lyric_preferences(
+            app.lyric_prefs.order.clone(),
+            app.lyric_prefs.custom.clone(),
+        );
+        app.backend.set_lyric_pins(app.lyric_prefs.pins.clone());
         app.find.sorts = get("list_sorts")
             .and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default();

@@ -560,7 +560,7 @@ fn body(app: &mut App, ui: &mut Ui, now: f64) {
         .playing_track()
         .cloned()
         .unwrap_or_else(|| track.clone());
-    let lyrics_menu = app.np_tab == NpTab::Lyrics && !no_lyrics;
+    let lyrics_menu = !video_mode && (app.np_tab == NpTab::Lyrics || no_lyrics);
     // With the app's own title bar these go in the notches. While now playing closes the
     // notch is the page's again (the account button): they don't come back to the header
     // meanwhile.
@@ -4553,35 +4553,259 @@ fn sleep_row(app: &mut App, ui: &mut Ui) {
     }
 }
 
+enum SourceMenuAction {
+    None,
+    PickLoaded(crate::lyrics::Provider),
+    FetchBackend(&'static str),
+    OpenSettings,
+}
+
+fn apply_source_menu_action(
+    app: &mut App,
+    ctx: &egui::Context,
+    id: &str,
+    action: SourceMenuAction,
+) {
+    match action {
+        SourceMenuAction::None => {}
+        SourceMenuAction::PickLoaded(p) => {
+            if let Some((cur_id, set)) = app.lyrics.as_ref()
+                && cur_id == id
+            {
+                let available = app.lyric_prefs.loaded_sources(id, set);
+                let n = available.len();
+                let pos = available.iter().position(|x| *x == p).map_or(0, |i| i + 1);
+                app.lyric_prefs.pick(id, set, p);
+                app.backend.set_lyric_pins(app.lyric_prefs.pins.clone());
+                crate::downloads::lyrics_picked(id);
+                log::info!("lyrics: showing {} ({pos}/{n}) by choice", p.key());
+            }
+            app.lyric_view.reset();
+            app.extras_asked = None;
+            app.request_lyric_extras();
+        }
+        SourceMenuAction::FetchBackend(backend) => {
+            if let Some(track) = app.playing_track().or_else(|| app.current()).cloned() {
+                app.lyric_source_loading = Some((track.id.clone(), backend.to_owned()));
+                app.lyric_sources_empty
+                    .remove(&(track.id.clone(), backend.to_owned()));
+                app.backend.request(crate::backend::Req::LyricsFromSource {
+                    track,
+                    backend: backend.to_owned(),
+                });
+            }
+        }
+        SourceMenuAction::OpenSettings => {
+            if app.fullscreen {
+                app.set_fullscreen(ctx, false);
+            }
+            app.go(super::Page::Settings);
+            app.settings_tab = super::pages::SettingsTab::Lyrics;
+            app.settings_page = true;
+            app.settings_query = crate::tr!("settings-lyrics-sources").to_owned();
+        }
+    }
+}
+
+fn lyrics_source_menu_contents(
+    app: &App,
+    ui: &mut Ui,
+    id: &str,
+    loaded: &[crate::lyrics::Provider],
+    shown: Option<crate::lyrics::Provider>,
+) -> SourceMenuAction {
+    let mut action = SourceMenuAction::None;
+    for &p in loaded {
+        if source_row(
+            ui,
+            app.lyric_prefs.provider_label(p),
+            p.sync(),
+            Some(p) == shown,
+        ) {
+            action = SourceMenuAction::PickLoaded(p);
+            ui.close();
+        }
+    }
+
+    let loaded_backends: std::collections::HashSet<&'static str> = loaded
+        .iter()
+        .filter_map(|&p| super::lyric_prefs::Prefs::backend_for_provider(p))
+        .collect();
+    let others: Vec<_> = app
+        .lyric_prefs
+        .selectable_backends()
+        .into_iter()
+        .filter(|c| !loaded_backends.contains(c.backend))
+        .collect();
+
+    if !others.is_empty() {
+        if !loaded.is_empty() {
+            menu_divider(ui);
+            menu_caption(ui, crate::tr!("player-lyrics-other-sources"));
+        }
+        for choice in others {
+            let is_loading = app
+                .lyric_source_loading
+                .as_ref()
+                .is_some_and(|(vid, b)| vid == id && b == choice.backend);
+            let is_empty = app
+                .lyric_sources_empty
+                .contains(&(id.to_owned(), choice.backend.to_owned()));
+            let status_text = if is_loading {
+                "…"
+            } else if is_empty {
+                "—"
+            } else {
+                sync_label(choice.default_sync)
+            };
+            if source_choice_row(
+                ui,
+                choice.label,
+                choice.default_sync,
+                status_text,
+                !is_empty,
+            ) {
+                action = SourceMenuAction::FetchBackend(choice.backend);
+                ui.close();
+            }
+        }
+    }
+
+    menu_divider(ui);
+    if menu_action_row(
+        ui,
+        icon::SETTINGS,
+        crate::tr!("player-lyrics-manage-sources"),
+    ) {
+        action = SourceMenuAction::OpenSettings;
+        ui.close();
+    }
+    action
+}
+
+fn source_choice_row(
+    ui: &mut Ui,
+    name: &str,
+    sync: SyncKind,
+    right_label: &str,
+    dim_normal: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    let resp = named(resp, &crate::tr!("player-lyrics-source-name", name = name))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if h > 0.0 {
+        ui.painter()
+            .rect_filled(rect, theme::menu_item_radius(), theme::glass(0.08 * h));
+    }
+    let dot_alpha = if dim_normal { 0.55 } else { 0.25 };
+    ui.painter().circle_filled(
+        pos2(rect.left() + 16.0, rect.center().y),
+        3.0,
+        theme::with_alpha(sync_color(sync), dot_alpha),
+    );
+    let kind = widgets::galley(
+        ui,
+        right_label,
+        theme::regular(12.0),
+        theme::text_faint(),
+        100.0,
+    );
+    let kind_x = rect.right() - 16.0 - kind.size().x;
+    ui.painter().galley(
+        pos2(kind_x, rect.center().y - kind.size().y / 2.0),
+        kind,
+        theme::text_faint(),
+    );
+    let x = rect.left() + 30.0;
+    let text_color = if dim_normal {
+        theme::text()
+    } else {
+        theme::text_dim()
+    };
+    text_at(
+        ui,
+        pos2(x, rect.center().y - 9.0),
+        name,
+        theme::regular(13.5),
+        text_color,
+        kind_x - x - 8.0,
+    );
+    resp.clicked()
+}
+
+fn menu_action_row(ui: &mut Ui, glyph: char, label: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+    let resp = named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    if h > 0.0 {
+        ui.painter()
+            .rect_filled(rect, theme::menu_item_radius(), theme::glass(0.08 * h));
+    }
+    widgets::icon_at(
+        ui,
+        pos2(rect.left() + 18.0, rect.center().y),
+        glyph,
+        14.0,
+        theme::text_dim(),
+    );
+    let x = rect.left() + 36.0;
+    text_at(
+        ui,
+        pos2(x, rect.center().y - 9.0),
+        label,
+        theme::regular(13.5),
+        theme::text(),
+        rect.right() - x - 12.0,
+    );
+    resp.clicked()
+}
+
 fn lyric_options(app: &mut App, ui: &mut Ui) {
-    let Some((id, set)) = app.lyrics.as_ref() else {
+    let Some(id) = app
+        .lyrics
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .or_else(|| app.playing_id().map(str::to_owned))
+    else {
         return;
     };
-    let id = id.clone();
-    let available = app.lyric_prefs.available(set);
-    let Some(shown) = app.lyric_prefs.choose(&id, set) else {
-        return;
+    let (loaded, shown) = match app.lyrics.as_ref() {
+        Some((lid, set)) if lid == &id => (
+            app.lyric_prefs.loaded_sources(&id, set),
+            app.lyric_prefs.choose(&id, set),
+        ),
+        _ => (Vec::new(), None),
     };
-    let n = available.len();
-    let mut pick = None;
-    // One row, the source shown on it; the others open beside the menu.
-    // With only one, the row says so in its tip, so the label stays short.
-    let tip = (n == 1).then(|| crate::tr!("player-only-lyrics-source"));
+    let loading_label = app
+        .lyric_source_loading
+        .as_ref()
+        .filter(|(vid, _)| vid == &id)
+        .map(|(_, b)| {
+            crate::tr!(
+                "player-lyrics-loading-source",
+                name = app.lyric_prefs.backend_label(b)
+            )
+        });
+    let value_label = if let Some(ref lbl) = loading_label {
+        lbl.as_str()
+    } else if let Some(p) = shown {
+        app.lyric_prefs.provider_label(p)
+    } else {
+        crate::tr!("player-no-lyrics")
+    };
+    let dot = shown.map(|p| sync_color(p.sync()));
+    let mut action = SourceMenuAction::None;
     submenu_row(
         ui,
         crate::tr!("player-lyrics-source"),
-        shown.name(),
-        Some(sync_color(shown.sync())),
-        tip,
-        n > 1,
+        value_label,
+        dot,
+        None,
+        true,
         |ui| {
             widgets::menu_body(ui, 300.0);
-            for p in &available {
-                if source_row(ui, p.name(), p.sync(), *p == shown) {
-                    pick = Some(*p);
-                    ui.close();
-                }
-            }
+            action = lyrics_source_menu_contents(app, ui, &id, &loaded, shown);
         },
     );
     let name = crate::i18n::lyrics_name(&app.lyric_prefs.target);
@@ -4589,56 +4813,49 @@ fn lyric_options(app: &mut App, ui: &mut Ui) {
     switch_row(ui, &tip, &mut app.show_trans);
     switch_row(ui, crate::tr!("settings-romanization"), &mut app.show_roman);
     // This song's timing for the shown source: ‹ +0.0s ›
-    let off = app.lyric_prefs.song_offset(&id, shown);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-    ui.painter().text(
-        pos2(row.left() + 12.0, row.center().y),
-        egui::Align2::LEFT_CENTER,
-        crate::tr!("player-timing"),
-        theme::regular(14.0),
-        theme::text(),
-    );
-    let mut sub = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(row.shrink2(vec2(8.0, 0.0)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    sub.spacing_mut().item_spacing.x = 2.0;
-    if mini_icon(
-        &mut sub,
-        icon::CHEVRON_RIGHT,
-        crate::tr!("player-lyrics-later"),
-        true,
-    )
-    .clicked()
-    {
-        app.lyric_prefs.set_song_offset(&id, shown, off + 0.1);
-    }
-    let label = format!("{off:+.1}s").replace("+0.0", "0.0");
-    if mini_text(&mut sub, &label, false, crate::tr!("player-timing-reset")).double_clicked() {
-        app.lyric_prefs.set_song_offset(&id, shown, 0.0);
-    }
-    if mini_icon(
-        &mut sub,
-        icon::CHEVRON_LEFT,
-        crate::tr!("player-lyrics-earlier"),
-        true,
-    )
-    .clicked()
-    {
-        app.lyric_prefs.set_song_offset(&id, shown, off - 0.1);
-    }
-    if let Some(p) = pick.filter(|p| *p != shown) {
-        app.lyric_prefs.pick(&id, set, p);
-        crate::downloads::lyrics_picked(&id);
-        log::info!(
-            "lyrics: showing {} ({}/{}) by choice",
-            p.key(),
-            available.iter().position(|x| *x == p).map_or(0, |i| i + 1),
-            n
+    if let Some(s) = shown {
+        let off = app.lyric_prefs.song_offset(&id, s);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+        ui.painter().text(
+            pos2(row.left() + 12.0, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            crate::tr!("player-timing"),
+            theme::regular(14.0),
+            theme::text(),
         );
-        app.lyric_view.reset();
+        let mut sub = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row.shrink2(vec2(8.0, 0.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        sub.spacing_mut().item_spacing.x = 2.0;
+        if mini_icon(
+            &mut sub,
+            icon::CHEVRON_RIGHT,
+            crate::tr!("player-lyrics-later"),
+            true,
+        )
+        .clicked()
+        {
+            app.lyric_prefs.set_song_offset(&id, s, off + 0.1);
+        }
+        let label = format!("{off:+.1}s").replace("+0.0", "0.0");
+        if mini_text(&mut sub, &label, false, crate::tr!("player-timing-reset")).double_clicked() {
+            app.lyric_prefs.set_song_offset(&id, s, 0.0);
+        }
+        if mini_icon(
+            &mut sub,
+            icon::CHEVRON_LEFT,
+            crate::tr!("player-lyrics-earlier"),
+            true,
+        )
+        .clicked()
+        {
+            app.lyric_prefs.set_song_offset(&id, s, off - 0.1);
+        }
     }
+    let ctx = ui.ctx().clone();
+    apply_source_menu_action(app, &ctx, &id, action);
 }
 
 /// A row naming something and what it's at (`value`, after `dot` when there is one); when

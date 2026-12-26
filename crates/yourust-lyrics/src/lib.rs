@@ -34,7 +34,10 @@ pub use model::{
     LyricEffectPreset, LyricFormat, LyricLayers, LyricLine, LyricWord, LyricsDocument, LyricsError,
     LyricsProvider, TrackQuery,
 };
-pub use providers::{KugouProvider, NeteaseProvider, PlainLyricsProvider, QqMusicProvider};
+pub use providers::{
+    CustomLrcConfig, CustomLrcProvider, KugouProvider, NeteaseProvider, PlainLyricsProvider,
+    QqMusicProvider,
+};
 pub use qrc::parse_qrc;
 pub use service::{populate_transliterations, LyricsService};
 pub use ttml::parse_ttml;

@@ -52,6 +52,7 @@ pub enum Provider {
     LrclibSynced,
     LegatoSynced,
     NeteaseSynced,
+    Custom,
     OriginalRetimed,
     UnisonPlain,
     LrclibPlain,
@@ -73,7 +74,7 @@ pub enum SyncKind {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 17] = [
+    pub const ALL: [Provider; 18] = [
         Provider::BLyricsRich,
         Provider::UnisonRich,
         Provider::BinimumRich,
@@ -86,6 +87,7 @@ impl Provider {
         Provider::LrclibSynced,
         Provider::LegatoSynced,
         Provider::NeteaseSynced,
+        Provider::Custom,
         Provider::OriginalRetimed,
         Provider::UnisonPlain,
         Provider::LrclibPlain,
@@ -108,6 +110,7 @@ impl Provider {
             Provider::LrclibSynced => "lrclib-synced",
             Provider::LegatoSynced => "legato-synced",
             Provider::NeteaseSynced => "netease-synced",
+            Provider::Custom => "custom-lrc",
             Provider::OriginalRetimed => "original-retimed",
             Provider::UnisonPlain => "unison-plain",
             Provider::LrclibPlain => "lrclib-plain",
@@ -151,6 +154,7 @@ impl Provider {
             Provider::NeteaseWord | Provider::NeteaseSynced | Provider::NeteasePlain => {
                 "NetEase Cloud Music"
             }
+            Provider::Custom => "Custom",
             Provider::OriginalRetimed => crate::tr!("player-lyrics-original-retimed"),
             Provider::YoutubePlain => "YouTube Music",
             Provider::MusixmatchSaved => "Musixmatch",
@@ -187,6 +191,7 @@ impl Provider {
             | Provider::LrclibSynced
             | Provider::LegatoSynced
             | Provider::NeteaseSynced
+            | Provider::Custom
             | Provider::OriginalRetimed
             | Provider::MusixmatchSaved => SyncKind::Line,
             Provider::UnisonPlain
@@ -378,19 +383,20 @@ pub fn available(order: &[(Provider, bool)], set: &LyricsSet) -> Vec<Provider> {
         .collect()
 }
 
-/// The source a song's lyrics come from: its pick when that has lyrics, else the first
-/// in the listener's order that does (`orderByPin`, then fall through on failure).
+/// The source a song's lyrics come from: its pick when that has lyrics (even if globally
+/// switched off for auto-fetching), else the first in the listener's order that does.
 pub fn choose(
     order: &[(Provider, bool)],
     pins: &HashMap<String, Provider>,
     video_id: &str,
     set: &LyricsSet,
 ) -> Option<Provider> {
-    let available = available(order, set);
-    pins.get(video_id)
-        .filter(|p| available.contains(p))
-        .copied()
-        .or_else(|| available.first().copied())
+    if let Some(&pinned) = pins.get(video_id)
+        && set.get(pinned).is_some_and(usable)
+    {
+        return Some(pinned);
+    }
+    available(order, set).into_iter().next()
 }
 
 /// Lyrics as LRC, a `[mm:ss.xx]` line each, for players that read timed lyrics from a

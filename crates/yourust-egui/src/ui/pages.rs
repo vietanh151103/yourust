@@ -5133,78 +5133,44 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             });
         }
     });
-    settings_section(
-        ui,
-        tr!("settings-lyrics-sources"),
-        None,
-        Some(unavailable_note()),
-        |ui| {
-            // Source order: the first enabled source with lyrics for a song is shown; the
-            // lyrics toolbar can pick another for that song.
-            let names = app
-                .lyric_prefs
-                .order
-                .iter()
-                .map(|(p, _)| p.name())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !filter_show(
-                ui,
-                &format!("{} {names}", tr!("settings-lyrics-sources-note")),
-            ) {
-                return;
+    settings_section(ui, tr!("settings-lyrics-sources"), None, None, |ui| {
+        // Source order: the first enabled source with lyrics for a song is shown; the
+        // lyrics toolbar can pick another for that song.
+        let names = app
+            .lyric_prefs
+            .order
+            .iter()
+            .map(|(p, _)| app.lyric_prefs.provider_label(*p))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let searchable = format!(
+            "{} {} {} {names}",
+            tr!("settings-lyrics-sources-note"),
+            tr!("settings-custom-lyrics-title"),
+            tr!("settings-custom-lyrics-desc"),
+        );
+        if !filter_show(ui, &searchable) {
+            return;
+        }
+        ui.add_space(12.0);
+        widgets::note(
+            ui,
+            tr!("settings-lyrics-sources-note"),
+            theme::regular(12.5),
+            theme::text_dim(),
+        );
+        ui.add_space(8.0);
+        if app.lyric_prefs.sources_ui(ui) {
+            app.backend.set_lyric_preferences(
+                app.lyric_prefs.order.clone(),
+                app.lyric_prefs.custom.clone(),
+            );
+            if let Some(track) = app.current().cloned() {
+                app.backend.request(crate::backend::Req::Lyrics(track));
             }
-            unavailable_setting(ui, |ui| {
-                ui.add_space(12.0);
-                widgets::note(
-                    ui,
-                    tr!("settings-lyrics-sources-note"),
-                    theme::regular(12.5),
-                    theme::text_dim(),
-                );
-                ui.add_space(8.0);
-                let n = app.lyric_prefs.order.len();
-                for (i, entry) in app.lyric_prefs.order.iter().enumerate() {
-                    let (p, on) = *entry;
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-                    let mut row = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect)
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                    );
-                    let mut enabled = on;
-                    let _ = toggle(&mut row, &mut enabled, p.name());
-                    row.add_space(10.0);
-                    let kind = match p.sync() {
-                        crate::lyrics::SyncKind::Syllable => "syllable",
-                        crate::lyrics::SyncKind::Word => "word",
-                        crate::lyrics::SyncKind::Line => "line",
-                        crate::lyrics::SyncKind::Unsynced => "plain",
-                    };
-                    row.label(
-                        egui::RichText::new(p.name())
-                            .font(theme::semibold(13.5))
-                            .color(if on { theme::text() } else { theme::text_dim() }),
-                    );
-                    row.label(
-                        egui::RichText::new(kind)
-                            .font(theme::regular(12.0))
-                            .color(theme::text_dim()),
-                    );
-                    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let _ = ui.add_enabled(
-                            i + 1 < n,
-                            egui::Button::new("↓").min_size(vec2(28.0, 24.0)),
-                        );
-                        let _ = ui
-                            .add_enabled(i > 0, egui::Button::new("↑").min_size(vec2(28.0, 24.0)));
-                    });
-                }
-                ui.add_space(6.0);
-            });
-        },
-    );
+        }
+        ui.add_space(6.0);
+    });
 }
 
 /// A setting that's a multiple of the theme's own value: + and − by `step` within

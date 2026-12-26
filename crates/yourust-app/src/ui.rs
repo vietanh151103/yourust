@@ -644,6 +644,7 @@ impl YouRustApp {
             unofficial_lyrics_enabled,
             Some(Box::new(ytm_plain)),
         ));
+        lyrics_service.set_custom_provider_config(init.app_config.lyrics.custom.clone());
         let session_store = Arc::new(SessionStore::new(&init.data_dir));
         let (auth_status, (loaded_auth, temp_cookie, initial_cookie_path)) =
             if cfg!(test) || init.demo_lyrics {

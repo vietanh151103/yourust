@@ -112,6 +112,10 @@ pub enum Req {
         lists: Vec<(String, Vec<String>)>,
     },
     Lyrics(Track),
+    LyricsFromSource {
+        track: Track,
+        backend: String,
+    },
     Segments {
         video_id: String,
     },
@@ -293,7 +297,7 @@ impl Req {
             Req::Upload(_) => crate::tr!("nav-upload-music"),
             Req::Download { .. } | Req::DownloadMany { .. } => crate::tr!("settings-download"),
             Req::Delete { .. } | Req::KeptListed { .. } => crate::tr!("widget-delete-download"),
-            Req::Lyrics(_) => crate::tr!("settings-lyrics"),
+            Req::Lyrics(_) | Req::LyricsFromSource { .. } => crate::tr!("settings-lyrics"),
             Req::Segments { .. } => "SponsorBlock",
             Req::ArtistPicture { .. } => crate::tr!("discord-artist-photo"),
             Req::LyricsExtras { .. } => crate::tr!("settings-translation"),
@@ -353,6 +357,7 @@ impl Req {
                 | Req::GaplessStarted { .. }
                 | Req::HomeMore(_)
                 | Req::Lyrics(_)
+                | Req::LyricsFromSource { .. }
                 | Req::Segments { .. }
                 | Req::ArtistPicture { .. }
                 | Req::MusicVideo(_)
@@ -749,6 +754,11 @@ pub enum Resp {
         video_id: String,
         lyrics: LyricsSet,
     },
+    LyricsSource {
+        video_id: String,
+        backend: String,
+        lyrics: Option<Lyrics>,
+    },
     UnisonCredit {
         video_id: String,
         credits: Vec<(Provider, lyrics::UnisonCredit)>,
@@ -950,6 +960,8 @@ pub struct Backend {
     like_lock: Arc<tokio::sync::Mutex<()>>,
     stream_client: Arc<yourust_source::InnerTubeStreamClient<WinHttpTransport>>,
     lyrics: Arc<LyricsService>,
+    lyric_order: Arc<Mutex<Vec<(Provider, bool)>>>,
+    lyric_pins: Arc<Mutex<HashMap<String, Provider>>>,
     sessions: Arc<SessionStore>,
     cookie_guard: Arc<Mutex<Option<TempCookieFile>>>,
     track_cache: Arc<Mutex<HashMap<String, Track>>>,
@@ -1043,6 +1055,7 @@ impl Backend {
         }
 
         let lyrics_cache = app_paths.cache_dir.join("lyrics");
+        yourust_translit::set_dictionary_dir(Some(app_paths.cache_dir.join("lindera-ipadic")));
         let plain: Box<dyn LyricsProvider> = Box::new(PlainSourceBridge(ytm.clone()));
         let lyrics = Arc::new(LyricsService::with_default_providers_and_plain(
             lyrics_cache,
@@ -1065,6 +1078,8 @@ impl Backend {
             like_lock: Arc::new(tokio::sync::Mutex::new(())),
             stream_client,
             lyrics,
+            lyric_order: Arc::new(Mutex::new(Vec::new())),
+            lyric_pins: Arc::new(Mutex::new(HashMap::new())),
             sessions,
             cookie_guard: Arc::new(Mutex::new(cookie_guard)),
             track_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1079,6 +1094,23 @@ impl Backend {
 
     pub fn api(&self) -> Arc<ytmapi::Api> {
         self.api.clone()
+    }
+
+    pub fn set_lyric_preferences(
+        &self,
+        order: Vec<(Provider, bool)>,
+        custom: yourust_lyrics::CustomLrcConfig,
+    ) {
+        if let Ok(mut guard) = self.lyric_order.lock() {
+            *guard = order;
+        }
+        self.lyrics.set_custom_provider_config(custom);
+    }
+
+    pub fn set_lyric_pins(&self, pins: HashMap<String, Provider>) {
+        if let Ok(mut guard) = self.lyric_pins.lock() {
+            *guard = pins;
+        }
     }
 
     pub(crate) fn with_transfer_account<T>(
@@ -2455,9 +2487,35 @@ impl Backend {
                     album: track.album.as_ref().map(|a| a.name.clone()),
                     duration_secs: track.duration,
                 };
-                let mut sources = Vec::new();
-                if let Ok(Some(doc)) = self.lyrics.fetch(&query) {
-                    sources.push(map_lyrics_doc(doc));
+                let order = self
+                    .lyric_order
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let pinned_backend = self
+                    .lyric_pins
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&track.id).copied())
+                    .and_then(crate::ui::lyric_prefs::Prefs::backend_for_provider);
+                let mut sources: Vec<Lyrics> = Vec::new();
+                if order.is_empty() {
+                    if let Ok(Some(doc)) = self.lyrics.fetch(&query) {
+                        sources.push(map_lyrics_doc(doc));
+                    }
+                } else {
+                    let steps = crate::ui::lyric_prefs::Prefs::backend_steps_for(&order);
+                    if let Ok(docs) = self
+                        .lyrics
+                        .fetch_set_ordered(&query, &steps, pinned_backend)
+                    {
+                        for doc in docs {
+                            let mapped = map_lyrics_doc(doc);
+                            if !sources.iter().any(|s| s.provider == mapped.provider) {
+                                sources.push(mapped);
+                            }
+                        }
+                    }
                 }
                 if sources.is_empty()
                     && let Some(doc) = crate::downloads::read_sidecar_lyrics(&track.id)
@@ -2467,6 +2525,28 @@ impl Backend {
                 Ok(Some(Resp::Lyrics {
                     video_id: track.id,
                     lyrics: LyricsSet { sources },
+                }))
+            }
+            Req::LyricsFromSource { track, backend } => {
+                let query = TrackQuery {
+                    track_id: Some(track.id.clone()),
+                    title: track.title.clone(),
+                    artist: track.artist_line(),
+                    album: track.album.as_ref().map(|a| a.name.clone()),
+                    duration_secs: track.duration,
+                };
+                let lyrics = match self.lyrics.fetch_from_provider_cached(&query, &backend) {
+                    Ok(Some(doc)) => Some(map_lyrics_doc(doc)),
+                    Ok(None) => None,
+                    Err(err) => {
+                        log::warn!("on-demand lyrics source `{backend}` failed: {err}");
+                        None
+                    }
+                };
+                Ok(Some(Resp::LyricsSource {
+                    video_id: track.id,
+                    backend,
+                    lyrics,
                 }))
             }
             Req::Art { key, url } => {
@@ -3481,6 +3561,7 @@ fn map_lyrics_doc(doc: LyricsDocument) -> Lyrics {
         (p, LyricFormat::WordSynced) if p.contains("netease") => Provider::NeteaseWord,
         (p, LyricFormat::LineSynced) if p.contains("netease") => Provider::NeteaseSynced,
         (p, _) if p.contains("netease") => Provider::NeteasePlain,
+        (p, _) if p == "custom" || p.starts_with("custom:") => Provider::Custom,
         _ => Provider::YoutubePlain,
     };
     let sync = match doc.format {

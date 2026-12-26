@@ -174,15 +174,26 @@ pub fn fetch_extras_with<T: HttpTransport>(
         return extras;
     }
 
-    let is_cantonese = lang.is_some_and(yourust_translit::is_cantonese_tag)
-        || yourust_translit::looks_like_cantonese_lyrics(&non_empty_refs);
+    let is_japanese = lang.is_some_and(yourust_translit::is_japanese_tag)
+        || yourust_translit::looks_like_japanese_lyrics(&non_empty_refs);
+    let is_cantonese = !is_japanese
+        && (lang.is_some_and(yourust_translit::is_cantonese_tag)
+            || yourust_translit::looks_like_cantonese_lyrics(&non_empty_refs));
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rom) = yourust_translit::transliterate_line(trimmed, is_cantonese) {
+        let rom = if is_japanese
+            && yourust_translit::detect_script(trimmed) == yourust_translit::ScriptKind::Chinese
+        {
+            let converted = yourust_translit::transliterate_japanese_line(trimmed);
+            (!converted.is_empty() && converted != trimmed).then_some(converted)
+        } else {
+            yourust_translit::transliterate_line(trimmed, is_cantonese)
+        };
+        if let Some(rom) = rom {
             extras.roman[idx] = Some(rom);
         }
     }

@@ -90,6 +90,25 @@ pub fn is_cantonese_tag(tag: &str) -> bool {
         || tag.contains("廣東話")
 }
 
+/// Checks whether a provider language tag indicates Japanese (`ja`, `ja-JP`, `jpn`, `日本語`, etc.).
+pub fn is_japanese_tag(tag: &str) -> bool {
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "ja"
+        || lower.starts_with("ja-")
+        || lower.starts_with("ja_")
+        || lower == "jpn"
+        || lower.contains("japanese")
+        || tag.contains("日本語")
+}
+
+/// Returns `true` when any line in `lines` contains Hiragana or Katakana.
+pub fn looks_like_japanese_lyrics(lines: &[&str]) -> bool {
+    lines.iter().any(|line| line.chars().any(is_kana))
+}
+
 /// Heuristic detector for Cantonese lyrics when no provider language tag is present.
 pub fn looks_like_cantonese_lyrics(lines: &[&str]) -> bool {
     const CANTONESE_MARKERS: [char; 14] = [

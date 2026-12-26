@@ -9,4 +9,11 @@ workspace = true
 
 [dependencies]
 any_ascii.workspace = true
+lindera.workspace = true
+log.workspace = true
+miniz_oxide.workspace = true
 pinyin.workspace = true
+wana_kana.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

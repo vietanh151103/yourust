@@ -560,3 +560,49 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `.\scripts\package-release.ps1` (`4m 23s`): `dist\yourust-win-x64\yourust-egui.exe` = **`23.956.992 bytes`**.
   - `.\scripts\build-installer.ps1 -SkipAppBuild -Mode Inno` (`Inno Setup 7.1.1`, `5.000s`): `dist\YouRust-Setup-x64.exe` = **`10.347.479 bytes`**, `ProductVersion=2.2.0`, SHA-256 = `f74f5254b942b5afff3fc317260ae775fff388849caba4dae961d7ed3a51f91f`.
   - Smoke test cô lập (`--exit-after 3`, `YTM_BACKGROUND=1`, thư mục dữ liệu tạm): **`SMOKE_EXIT=0`**.
+
+
+### Phiên âm Romaji tiếng Nhật (`yourust-translit`) & Custom Lyrics Provider (`yourust-lyrics` + `yourust-egui`) — Xong
+- **Crate mới thêm từ crates.io (đã khóa trong `Cargo.lock`, tổng 35 package gồm transitive):**
+  - `lindera = "7.4.2"` (khóa thực tế **`7.4.3`**, repo `https://github.com/lindera/lindera`, `default-features = false, features = ["mmap"]`): tách từ hình thái học tiếng Nhật với từ điển IPADIC dạng `mmap` (không nhúng cứng `embed-ipadic` để giữ binary nhẹ).
+  - `wana_kana = "5.0.1"` (repo `https://github.com/PSeitz/wana_kana_rust`, `default-features = false`): chuyển Kana sang Hepburn Romaji.
+- **Đã triển khai:**
+  - `crates/yourust-translit/src/japanese.rs`: chuyển **Kanji + Kana → Hepburn Romaji** (`lindera` IPADIC + `wana_kana`), quy tắc trợ từ (`は -> wa`, `へ -> e`), nối âm/đuôi động từ & `っ`/`ッ` (`走って -> hashitte`), map theo từng khối chữ (`map_japanese_words`), giải nén ZIP an toàn (Store/Deflate + kiểm tra CRC-32 + chặn path traversal), và tải lười từ điển lần đầu từ `https://github.com/lindera/lindera/releases/download/v7.4.3/lindera-ipadic-7.4.3.zip` (tắt mặc định trong `#[cfg(test)]`).
+  - Nối `ScriptKind::Japanese`, `is_japanese_tag`, `looks_like_japanese_lyrics` trong `crates/yourust-translit/src/{script.rs,lib.rs}`, xử lý dòng toàn Kanji thuộc bài tiếng Nhật trong `crates/yourust-lyrics/src/service.rs` & `crates/yourust-egui/src/translate.rs`, và cấu hình thư mục cache `lindera-ipadic` trong `crates/yourust-egui/src/backend.rs`.
+  - `crates/yourust-lyrics/src/providers/custom.rs`: `CustomLrcConfig` + `CustomLrcProvider` hỗ trợ `name`, `url_template` (`{title}`, `{artist}`, `{duration}`, `{album}`, `{track_id}`/`{video_id}`), optional `headers` (`Key: Value` hoặc JSON), trả về `.lrc`/Enhanced LRC/TTML/plain text/JSON chuẩn hóa (gồm cả `data`, `tlyric`, `romalrc`, `lines`), dừng ngay khi HTTP `429`, và sửa nhận diện `.lrc` bắt đầu bằng `[` không bị hiểu nhầm là JSON array.
+  - Đăng ký `CustomLrcProvider` vào `LyricsService` (`set_custom_provider_config`, `custom_provider_config`, `fetch_ordered` có memoize gọi mỗi provider tối đa 1 lần), nối `LyricsConfig.custom` trong `crates/yourust-app/src/{config.rs,ui.rs}` và `config.example.toml`.
+  - Thêm `Provider::Custom` (`custom-lrc`, `SyncKind::Line`, đặt giữa `NeteaseSynced` và `OriginalRetimed`) trong `crates/yourust-egui/src/lyrics.rs`; mở khóa `settings-lyrics-sources` trong `crates/yourust-egui/src/ui/pages.rs`; thêm `Prefs::sources_ui` (bật/tắt, đổi ưu tiên `↑`/`↓` có `ui.push_id`, form `Name`/`URL template`/`Headers`, fallback đọc `[lyrics.custom]` từ `config.toml`) trong `crates/yourust-egui/src/ui/lyric_prefs.rs`; cập nhật `ui/nowplaying.rs`, `ui/mod.rs`, `backend.rs`, `locales/{en-US,vi-VN}/settings.ftl`.
+- **Kiểm tra (offline, GNU linker theo `scripts/package-release.ps1`):**
+  - `cargo fmt --all`: thành công.
+  - `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: `0` lỗi, `0` cảnh báo (`2.62s`, sau khi tách 2 type alias trong `japanese.rs` và `providers/custom.rs`).
+  - `cargo test -p yourust-translit --offline`: `10 passed; 0 failed` (`0.02s`, gồm build mini IPADIC offline + tách từ/Romaji/trợ từ/map từng từ + giải nén ZIP lồng nhau).
+  - `cargo test -p yourust-lyrics --offline`: `41 passed; 0 failed` (`0.02s`, gồm `CustomLrcProvider` & `fetch_ordered` memoize/override).
+  - `cargo test -p yourust-app --offline -- config::tests`: `7 passed; 0 failed` (`0.01s`).
+  - `cargo test -p yourust-egui --offline -- lyric_prefs translate i18n::tests palette::tests settings_file::tests backend::tests`: `44 passed; 2 failed; 1 ignored` (`0.06s`): `backend::tests` (10/10), `translate::tests` (4/4), `ui::lyric_prefs::tests` (13/13), `i18n::tests` (7/7, 1 ignored). Hai lỗi còn lại là baseline cũ ngoài phạm vi task (`ui::palette::tests::sections_are_in_settings` báo thiếu `"Speed and effects"` trong `"Playback"`, `ui::settings_file::tests::every_preference_is_one_the_app_saves` báo `mini_all_spaces`).
+  - `cargo build -p yourust-egui --offline`: thành công (`1m 23s`, chỉ còn cảnh báo cũ của `yourust-egui`).
+  - Smoke test cô lập (`YTM_DATA_DIR=target\tmp\smoke-romaji-custom`, `YTM_BACKGROUND=1`, `--exit-after 3`): **`SMOKE_EXIT=0`**.
+- **Quyết định / Lưu ý:**
+  - Không thêm `"lyric_custom_provider"` vào `settings_file::KEYS` để tránh vô tình xuất `headers` chứa token xác thực ra file export.
+  - Từ điển IPADIC không được nhúng vào binary; lần đầu gặp Kanji trong app thật sẽ tải vào `<cache_dir>/lindera-ipadic` (đã tắt tự tải trong unit test để đảm bảo 100% offline).
+
+
+### Chọn & đổi nguồn lyrics trực tiếp trong màn hình Đang phát (`yourust-lyrics` + `yourust-egui`) — Xong
+- **Không thêm crate mới** (`Cargo.toml` / `Cargo.lock` không thay đổi).
+- **Cache theo từng nguồn & tải theo yêu cầu (`crates/yourust-lyrics`):**
+  - `src/cache.rs`: lưu thêm tệp cache theo từng provider `{key}_{provider}.json` (`put_lyrics`, `put_lyrics_for_provider`, `get_lyrics_for_provider`, `get_all_cached_lyrics`, `purge_provider_entries`, `safe_provider_tag`) mà không ghi đè nguồn chính `{key}.json`.
+  - `src/service.rs`: xóa cache cũ của `"custom"` khi đổi `url_template` trong `set_custom_provider_config`; bổ sung `fetch_from_provider_cached` và `fetch_set_ordered` (trả toàn bộ nguồn đã cache, ưu tiên nguồn ghim `pinned_backend`, chỉ gọi fallback khi chưa có nguồn đạt chuẩn); thêm 2 unit test trong `cache.rs` & `service.rs`.
+- **Ghim theo bài (hỗ trợ cả nguồn đang tắt toàn cục) & kết nối `yourust-egui`:**
+  - `crates/yourust-egui/src/lyrics.rs`: cập nhật `choose` ưu tiên `pins[video_id]` ngay cả khi nguồn đó đang tắt toàn cục cho tự động tải (giữ nguyên hành vi không bắn request ồ ạt khi đổi bài).
+  - `crates/yourust-egui/src/ui/lyric_prefs.rs`: thêm `SourceChoice`, `backend_label`, `backend_for_provider`, `loaded_sources`, `selectable_backends` (+ unit test).
+  - `crates/yourust-egui/src/backend.rs`, `src/ui/mod.rs`, `src/ui/responses.rs`: thêm `lyric_pins`, `set_lyric_pins`, `Req::LyricsFromSource` / `Resp::LyricsSource`, trạng thái `lyric_source_loading` / `lyric_sources_empty` và tự mở tab Lời bài hát khi người dùng chọn tải được nguồn mới.
+  - `crates/yourust-egui/src/ui/nowplaying.rs` + `locales/{en-US,vi-VN}/player.ftl`: thêm nút **pill chọn nguồn nổi kính mờ** ở góc dưới phải vùng lời (`lyrics_source_pill`) và nâng cấp mục **Nguồn lời bài hát** trong menu `⋯` (`options_menu`, vẫn hiện kể cả khi `no_lyrics`), cho phép đổi ngay giữa nguồn đã tải, bấm 1 chạm tải thử bất kỳ nguồn nào khác (`Better Lyrics`, `Unison`, `BiniLyrics`, `QQ Music`, `LRCLib`, `KuGou`, `NetEase`, `Custom`, `YouTube Music`), bật/tắt dịch & phiên âm, chỉnh lệch thời gian `‹ 0.0s ›`, và lối tắt **Quản lý nguồn lời bài hát…** mở thẳng `Cài đặt → Lời bài hát`.
+- **Kiểm tra (offline, GNU linker theo `scripts/package-release.ps1`):**
+  - `cargo fmt --all`: thành công.
+  - `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: `0` lỗi, `0` cảnh báo (`7.19s`).
+  - `cargo test -p yourust-lyrics --offline`: `43 passed; 0 failed` (`0.03s`).
+  - `cargo test -p yourust-egui --offline -- lyric_prefs i18n::tests backend::tests nowplaying`: `36 passed; 0 failed; 1 ignored` (`0.06s`).
+  - `cargo build -p yourust-egui --offline`: thành công (`1m 13s`, chỉ còn cảnh báo cũ của `yourust-egui`).
+  - Smoke test cô lập (`YTM_DATA_DIR=target\tmp\smoke-np-lyrics-source`, `YTM_BACKGROUND=1`, `--exit-after 3`): **`SMOKE_EXIT=0`**.
+
+### Follow-up: removed lyrics_source_pill
+- Removed the floating lyrics source pill from Now Playing; source switching stays in the options menu. Release portable build packaged OK (dist/yourust-win-x64).

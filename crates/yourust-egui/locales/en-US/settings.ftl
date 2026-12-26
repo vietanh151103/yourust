@@ -259,6 +259,12 @@ settings-earlier = Earlier
 settings-netease-source-desc = Finds the song on NetEase Cloud Music by its title, artist and length. Strong on Chinese songs, and often has a Chinese translation and romanization.
 settings-lyrics-sources = Lyrics sources
 settings-lyrics-sources-note = Tried in this order. Switch one off to skip it; the toolbar under the lyrics picks a different one for a single song.
+settings-custom-lyrics-title = Custom lyrics source
+settings-custom-lyrics-desc = Use your own HTTP endpoint returning .lrc or normalized JSON. Placeholders: {"{title}"}, {"{artist}"}, {"{duration}"}.
+settings-custom-lyrics-name = Name
+settings-custom-lyrics-url = URL template
+settings-custom-lyrics-headers = Headers (optional, one "Key: Value" per line or JSON)
+settings-custom-lyrics-unconfigured = (not configured)
 settings-lower = Lower
 settings-higher = Higher
 
