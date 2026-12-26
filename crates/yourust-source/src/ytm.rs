@@ -193,6 +193,216 @@ impl<T: HttpTransport> YtmClient<T> {
         guard.is_some()
     }
 
+    /// Returns a non-reversible `(account_fingerprint, page_id)` identity tuple when signed in.
+    pub fn account_scope(&self) -> Option<(String, String)> {
+        let auth = self.auth_snapshot()?;
+        let fp = auth.account_fingerprint()?;
+        Some((fp, self.page_id().unwrap_or_default()))
+    }
+
+    fn post_innertube_anonymous(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
+        let (_, gl) = self.locale();
+        let headers = [
+            ("Origin", ORIGIN),
+            ("Referer", "https://music.youtube.com/"),
+            ("X-Origin", ORIGIN),
+            ("X-YouTube-Client-Name", "67"),
+            ("X-YouTube-Client-Version", CLIENT_VERSION),
+            ("Accept-Language", "en-US,en;q=0.9"),
+        ];
+        let mut stripped = payload.clone();
+        if let Some(ctx_obj) = stripped.get_mut("context").and_then(Value::as_object_mut) {
+            ctx_obj.remove("user");
+            if let Some(client_obj) = ctx_obj.get_mut("client").and_then(Value::as_object_mut) {
+                client_obj.insert("hl".to_string(), Value::String("en".to_string()));
+                client_obj.insert("gl".to_string(), Value::String(gl));
+            }
+        }
+        let body = serde_json::to_string(&stripped)?;
+        let resp = self.transport.post_json(url, &headers, &body)?;
+        check_response_safety(resp.status, &resp.body)?;
+        Ok(serde_json::from_str(&resp.body)?)
+    }
+
+    fn anonymous_search_filtered(
+        &self,
+        namespace: &str,
+        query: &str,
+        params: &str,
+        videos: bool,
+    ) -> Result<Vec<TrackSummary>, SourceError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, gl) = self.locale();
+        let cache_key = format!("v1:{gl}:{}", trimmed.to_ascii_lowercase());
+        if let Some(cached) = self
+            .cache
+            .get_json::<Vec<TrackSummary>>(namespace, &cache_key)
+        {
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": {
+                "client": {
+                    "clientName": CLIENT_NAME,
+                    "clientVersion": CLIENT_VERSION,
+                    "hl": "en",
+                    "gl": gl,
+                }
+            },
+            "query": trimmed,
+            "params": params,
+        });
+        let root = self.post_innertube_anonymous(SEARCH_URL, &payload)?;
+        let results = parse_search_results(&root);
+        let tracks = if videos {
+            if results.videos.is_empty() {
+                results.tracks
+            } else {
+                results.videos
+            }
+        } else {
+            results.tracks
+        };
+        if let Err(err) = self
+            .cache
+            .put_json(namespace, &cache_key, SEARCH_CACHE_TTL, &tracks)
+        {
+            warn!("failed to cache anonymous search results: {err}");
+        }
+        Ok(tracks)
+    }
+
+    /// Searches YouTube Music songs anonymously in English, bypassing the shared account limiter.
+    pub fn search_songs_anonymous(&self, query: &str) -> Result<Vec<TrackSummary>, SourceError> {
+        self.anonymous_search_filtered("search_anon_songs", query, SONGS_SEARCH_PARAMS, false)
+    }
+
+    /// Searches YouTube Music videos anonymously in English, bypassing the shared account limiter.
+    pub fn search_videos_anonymous(&self, query: &str) -> Result<Vec<TrackSummary>, SourceError> {
+        self.anonymous_search_filtered("search_anon_videos", query, VIDEO_SEARCH_PARAMS, true)
+    }
+
+    /// Performs a full anonymous search (unfiltered + songs/videos) without sending account cookies.
+    pub fn search_anonymous(&self, query: &str) -> Result<SearchResults, SourceError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "search query cannot be empty".to_string(),
+            ));
+        }
+        let (hl, gl) = self.locale();
+        let cache_key = format!("v5:anon:{hl}:{gl}:{}", trimmed.to_ascii_lowercase());
+        if let Some(mut cached) = self.cache.get_json::<SearchResults>("search", &cache_key) {
+            cached.from_cache = true;
+            return Ok(cached);
+        }
+        let payload = json!({
+            "context": {
+                "client": {
+                    "clientName": CLIENT_NAME,
+                    "clientVersion": CLIENT_VERSION,
+                    "hl": hl,
+                    "gl": gl,
+                }
+            },
+            "query": trimmed,
+        });
+        let root = self.post_innertube_anonymous(SEARCH_URL, &payload)?;
+        let mut results = parse_search_results(&root);
+        if results.tracks.is_empty() || results.tracks.iter().any(|t| t.duration_secs.is_none()) {
+            if let Ok(songs) = self.search_songs_anonymous(trimmed) {
+                if !songs.is_empty() {
+                    results.tracks = songs;
+                }
+            }
+        }
+        if results.videos.is_empty() {
+            if let Ok(videos) = self.search_videos_anonymous(trimmed) {
+                if !videos.is_empty() {
+                    results.videos = videos;
+                }
+            }
+        }
+        if let Err(err) = self
+            .cache
+            .put_json("search", &cache_key, SEARCH_CACHE_TTL, &results)
+        {
+            warn!("failed to cache anonymous search page: {err}");
+        }
+        Ok(results)
+    }
+
+    /// Reads an uncached playlist (or `"LM"` Liked Music) following continuation pages up to `max_tracks`.
+    pub fn get_playlist_full(
+        &self,
+        id: &PlaylistId,
+        max_tracks: usize,
+    ) -> Result<PlaylistDetail, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id cannot be empty".to_string(),
+            ));
+        }
+        let is_liked = trimmed == "LM" || trimmed == "FEmusic_liked_videos";
+        let browse_id = if is_liked {
+            "FEmusic_liked_videos".to_string()
+        } else {
+            normalize_playlist_browse_id(trimmed)
+        };
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": browse_id,
+        });
+        let root = self.post_innertube(BROWSE_URL, &payload)?;
+        let mut detail = parse_playlist_detail(
+            if is_liked { "LM" } else { trimmed },
+            if is_liked { "Liked Songs" } else { "Playlist" },
+            &root,
+        );
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut next_token = extract_playlist_continuation(&root);
+
+        while let Some(token) = next_token.take() {
+            if detail.tracks.len() >= max_tracks || !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            let cont_url = format!(
+                "{BROWSE_URL}&ctoken={}",
+                percent_encode_query_component(&token)
+            );
+            let cont_payload = json!({
+                "context": self.innertube_context(),
+                "continuation": token,
+            });
+            let page = self.post_innertube(&cont_url, &cont_payload)?;
+            let parsed_page = parse_playlist_detail(trimmed, "", &page);
+            if parsed_page.tracks.is_empty() {
+                break;
+            }
+            let remaining = max_tracks.saturating_sub(detail.tracks.len());
+            let take_n = parsed_page.tracks.len().min(remaining);
+            detail
+                .tracks
+                .extend(parsed_page.tracks.into_iter().take(take_n));
+            let mut page_sets = parsed_page.set_video_ids;
+            page_sets.resize(take_n, None);
+            detail
+                .set_video_ids
+                .extend(page_sets.into_iter().take(take_n));
+            next_token = extract_playlist_continuation(&page);
+        }
+
+        if detail.tracks.len() > max_tracks {
+            detail.tracks.truncate(max_tracks);
+            detail.set_video_ids.truncate(max_tracks);
+        }
+        Ok(detail)
+    }
+
     /// Returns the total number of actual network requests sent so far (cache hits excluded).
     pub fn network_requests(&self) -> u64 {
         self.limiter.request_count() + self.search_enrich_limiter.request_count()
@@ -1521,11 +1731,12 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             self.auth_scope(),
             self.auth_epoch.load(Ordering::Relaxed)
         );
-        if let Some(cached) = self
+        if let Some(mut cached) = self
             .cache
             .get_json::<PlaylistDetail>("playlists", &cache_key)
         {
             debug!("playlist cache hit for `{browse_id}`");
+            cached.id = PlaylistId(trimmed.to_string());
             return Ok(cached);
         }
 
@@ -1539,11 +1750,13 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
             self.post_innertube_public(BROWSE_URL, &payload)?
         };
         let detail = parse_playlist_detail(trimmed, "Playlist", &root);
-        if let Err(err) = self
-            .cache
-            .put_json("playlists", &cache_key, LIBRARY_CACHE_TTL, &detail)
-        {
-            warn!("failed to cache playlist metadata: {err}");
+        if !detail.tracks.is_empty() {
+            if let Err(err) =
+                self.cache
+                    .put_json("playlists", &cache_key, LIBRARY_CACHE_TTL, &detail)
+            {
+                warn!("failed to cache playlist metadata: {err}");
+            }
         }
         Ok(detail)
     }
@@ -3897,6 +4110,45 @@ fn json_has_key(val: &Value, key: &str) -> bool {
         Value::Array(arr) => arr.iter().any(|child| json_has_key(child, key)),
         _ => false,
     }
+}
+
+fn extract_playlist_continuation(root: &Value) -> Option<String> {
+    fn scan(val: &Value) -> Option<String> {
+        match val {
+            Value::Object(map) => {
+                if let Some(tok) = map
+                    .get("nextContinuationData")
+                    .and_then(|d| d.get("continuation"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(tok.to_string());
+                }
+                if let Some(tok) = map
+                    .get("continuationItemRenderer")
+                    .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(tok.to_string());
+                }
+                for child in map.values() {
+                    if let Some(tok) = scan(child) {
+                        return Some(tok);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => arr.iter().find_map(scan),
+            _ => None,
+        }
+    }
+
+    extract_section_list_continuation(root)
+        .or_else(|| extract_shelf_continuation_token(root))
+        .or_else(|| scan(root))
 }
 
 fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) -> PlaylistDetail {
@@ -8256,5 +8508,59 @@ mod tests {
         assert!(detail.extras.videos.is_empty());
         assert!(detail.extras.library.is_empty());
         assert_eq!(detail.extras.library_list, None);
+    }
+
+    #[test]
+    fn get_playlist_normalizes_cached_id_between_bare_and_vl_prefix() {
+        let body = json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Transferred Mix" }] }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "VID_PL_1" },
+                                            "flexColumns": [{
+                                                "musicResponsiveListItemFlexColumnRenderer": {
+                                                    "text": { "runs": [{ "text": "Track One" }] }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let cache_dir = temp_cache_dir("ytm-playlist-cache-id");
+        let transport = MockTransport::with_posts(vec![HttpResponse {
+            status: 200,
+            body: body.to_string(),
+        }]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+
+        let bare = client
+            .get_playlist(&PlaylistId("PL123".to_string()))
+            .expect("bare playlist");
+        assert_eq!(bare.id.0, "PL123");
+        assert_eq!(bare.tracks.len(), 1);
+
+        let prefixed = client
+            .get_playlist(&PlaylistId("VLPL123".to_string()))
+            .expect("vl-prefixed playlist from cache");
+        assert_eq!(prefixed.id.0, "VLPL123");
+        assert_eq!(prefixed.tracks.len(), 1);
+        assert_eq!(client.transport.captured.lock().expect("lock").len(), 1);
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

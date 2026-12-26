@@ -14,7 +14,7 @@ transfer-resume = Tiếp tục
 transfer-empty-library = Thư viện Spotify của bạn không có danh sách phát.
 transfer-loading-library = Đang đọc thư viện Spotify của bạn…
 transfer-spotify-sign-in-desc = Kết nối Spotify để chọn Bài hát đã thích hoặc danh sách phát bạn sở hữu.
-transfer-paste-link = Hoặc dán liên kết đến danh sách phát bạn sở hữu
+transfer-paste-link = Hoặc dán liên kết playlist Spotify (công khai hoặc riêng tư)
 transfer-looking-up = Đang tìm kiếm…
 transfer-start = Bắt đầu chuyển
 transfer-sign-in-liked = Đăng nhập vào Spotify để sao chép Bài hát đã thích của bạn.
@@ -64,6 +64,19 @@ sync-auto-off = Tắt
 sync-auto-start = Khi mở ứng dụng
 sync-auto-hours = Mỗi 6 giờ
 transfer-sign-in-spotify = Đăng nhập vào Spotify
+transfer-sp-dc-desc = Dán cookie sp_dc từ open.spotify.com trong trình duyệt của bạn.
+transfer-paste-sp-dc = Dán cookie sp_dc
+transfer-sp-dc-instructions = Mở open.spotify.com trên trình duyệt, mở DevTools (F12). Vào mục Application (hoặc Storage trên Firefox) › Cookies, rồi sao chép giá trị sp_dc.
+transfer-sp-dc-hint = Giá trị cookie sp_dc
+transfer-start-batch = Bắt đầu { $count } lượt chuyển
+transfer-batch-destination = Mỗi playlist được lưu thành một playlist riêng tư tách biệt. Bài hát đã thích trên Spotify được đưa vào Nhạc đã thích của YouTube Music.
+transfer-batch-sequence = Các lượt chuyển chạy tuần tự và tạm dừng khi có bài cần xem lại.
+transfer-batch-pending = { $count ->
+    [one] Còn 1 lượt chuyển đang chờ
+   *[other] Còn { $count } lượt chuyển đang chờ
+    }
+transfer-batch-complete = Hoàn tất chuyển hàng loạt
+transfer-open-playlist-part = Mở phần { $part }
 transfer-dest-liked = Thêm vào Nhạc đã thích của bạn
 transfer-dest-liked-desc = Thích từng bài hát trên YouTube Music, theo thứ tự Spotify. Những bài hát bạn đã thích vẫn giữ nguyên như cũ.
 transfer-dest-new = Tạo danh sách phát mới
@@ -186,3 +199,57 @@ transfer-error-no-songs = Danh sách phát Spotify đó không có bài hát nà
 transfer-error-library-sign-in = Spotify không trả về thư viện của bạn; hãy đăng nhập lại Spotify
 transfer-error-liked-sign-in = Spotify không trả về Bài hát đã thích; hãy đăng nhập lại Spotify
 transfer-error-expired = Phiên đăng nhập Spotify của bạn đã hết hạn. Hãy đăng nhập lại Spotify
+
+## Danh sách phát đồng bộ với Spotify
+sync-title = Danh sách phát đã đồng bộ
+sync-keep = Giữ đồng bộ tự động
+sync-keep-desc = Các bài mới thêm trên Spotify sau này cũng sẽ được thêm vào đây.
+sync-check-now = Kiểm tra ngay
+sync-open-playlist = Mở danh sách phát
+sync-stop = Dừng đồng bộ
+sync-review = Xem lại
+sync-use-sign-in = Dùng tài khoản này
+sync-other-sign-in = Được tạo bằng tài khoản YouTube Music khác
+sync-checking = Đang kiểm tra Spotify…
+sync-up-to-date = Đã cập nhật
+sync-never-checked = chưa kiểm tra lần nào
+sync-checked-now = vừa kiểm tra
+sync-checked-minutes = kiểm tra { $count } phút trước
+sync-checked-hours = { $count ->
+    [one] kiểm tra 1 giờ trước
+   *[other] kiểm tra { $count } giờ trước
+}
+sync-checked-days = { $count ->
+    [one] kiểm tra hôm qua
+   *[other] kiểm tra { $count } ngày trước
+}
+sync-added = { $count ->
+    [one] Đã thêm 1 bài hát
+   *[other] Đã thêm { $count } bài hát
+}
+sync-to-review = { $count ->
+    [one] 1 bài mới cần xem lại
+   *[other] { $count } bài mới cần xem lại
+}
+sync-nothing-to-review = Không có bài hát nào chờ xem lại
+sync-error-other-account = Danh sách phát này được đồng bộ bằng tài khoản YouTube Music khác
+sync-paused-sign-in = Đã tạm dừng · hãy đăng nhập lại Spotify
+sync-unreadable = Không thể đọc: danh sách Spotify đã bị xóa hoặc chuyển riêng tư
+sync-playlist-gone = Danh sách phát YouTube Music đã bị xóa
+sync-needs-you = Cần kiểm tra
+sync-notice = { $count ->
+    [one] Đã thêm 1 bài hát vào { $name }
+   *[other] Đã thêm { $count } bài hát vào { $name }
+}
+sync-remove = Xóa bài đã bị xóa khỏi Spotify
+sync-removed = { $count ->
+    [one] Đã xóa 1 bài hát
+   *[other] Đã xóa { $count } bài hát
+}
+sync-notice-removed = { $count ->
+    [one] Đã xóa 1 bài hát khỏi { $name }
+   *[other] Đã xóa { $count } bài hát khỏi { $name }
+}
+sync-error-empty = Spotify trả về danh sách rỗng nên không xóa bài nào
+sync-error-remove = Không thể xóa bài hát khỏi danh sách phát YouTube Music
+sync-tag = Đồng bộ từ Spotify

@@ -24,6 +24,7 @@ pub use cookies::{
 };
 pub use credentials::{
     protect_bytes, unprotect_bytes, SessionStatus, SessionStore, StorageBackend, CREDENTIAL_TARGET,
+    SPOTIFY_CREDENTIAL_TARGET,
 };
 pub use discord::{DiscordActivity, DiscordRpcClient};
 #[cfg(windows)]
@@ -33,7 +34,7 @@ pub use system::{
     SystemIntegrationStatus,
 };
 #[cfg(windows)]
-pub use webview_login::run_webview2_login;
+pub use webview_login::{run_spotify_webview2_login, run_webview2_login};
 
 /// Display name of the application.
 pub const APP_NAME: &str = "YouRust";

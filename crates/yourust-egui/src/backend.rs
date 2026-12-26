@@ -947,6 +947,7 @@ pub struct Backend {
     data_dir: PathBuf,
     ytm: Arc<YtmClient<WinHttpTransport>>,
     transfer_account: Arc<Mutex<()>>,
+    like_lock: Arc<tokio::sync::Mutex<()>>,
     stream_client: Arc<yourust_source::InnerTubeStreamClient<WinHttpTransport>>,
     lyrics: Arc<LyricsService>,
     sessions: Arc<SessionStore>,
@@ -1008,7 +1009,7 @@ impl Backend {
         std::fs::create_dir_all(&storage)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .max_blocking_threads(20)
+            .max_blocking_threads(32)
             .thread_keep_alive(Duration::from_secs(15))
             .thread_name("yourust-net")
             .enable_all()
@@ -1049,15 +1050,19 @@ impl Backend {
             Some(plain),
         ));
 
+        let api = Arc::new(ytmapi::Api::default());
+        api.set_account_scope(ytm.account_scope());
+
         Ok(Self {
             rt: Arc::new(rt),
-            api: Arc::new(ytmapi::Api::default()),
+            api,
             tx,
             audio,
             wake,
             data_dir: storage,
             ytm,
             transfer_account: Arc::new(Mutex::new(())),
+            like_lock: Arc::new(tokio::sync::Mutex::new(())),
             stream_client,
             lyrics,
             sessions,
@@ -1090,6 +1095,39 @@ impl Backend {
             "YouTube Music account changed"
         );
         run(&self.ytm)
+    }
+
+    pub(crate) fn like_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.like_lock.clone()
+    }
+
+    pub(crate) fn search_songs_signed_out(&self, query: &str) -> Result<Vec<Track>, SourceError> {
+        let tracks = self.ytm.search_songs_anonymous(query)?;
+        Ok(tracks.iter().map(map_track).collect())
+    }
+
+    pub(crate) fn search_videos_signed_out(&self, query: &str) -> Result<Vec<Track>, SourceError> {
+        let tracks = self.ytm.search_videos_anonymous(query)?;
+        Ok(tracks
+            .iter()
+            .map(|t| {
+                let mut mt = map_track(t);
+                mt.video = true;
+                mt.music_video = true;
+                mt
+            })
+            .collect())
+    }
+
+    pub(crate) fn search_songs_signed_in(
+        &self,
+        epoch: u64,
+        query: &str,
+    ) -> anyhow::Result<Vec<Track>> {
+        self.with_transfer_account(epoch, |ytm| {
+            let res = ytm.search(query)?;
+            Ok(res.tracks.iter().map(map_track).collect())
+        })
     }
 
     pub fn http(&self) {}
@@ -1389,9 +1427,26 @@ impl Backend {
             _ => {}
         }
 
+        let collection_load = match &req {
+            Req::Album { id, load } | Req::Playlist { id, load, .. } => Some((id.clone(), *load)),
+            _ => None,
+        };
         let api = self.api.clone();
         self.rt.spawn(async move {
             let res = tokio::task::spawn_blocking(move || this.handle_sync(req)).await;
+            let failed = matches!(res, Ok(Err(_)) | Err(_));
+            if failed
+                && let Some((cid, cload)) = collection_load
+            {
+                let _ = tx.send(Resp::CollectionMore {
+                    id: cid,
+                    load: cload,
+                    tracks: Vec::new(),
+                    set_ids: Vec::new(),
+                    more: false,
+                    failed: true,
+                });
+            }
             let resp = match res {
                 Ok(Ok(Some(r))) => Some(r),
                 Ok(Ok(None)) => None,
@@ -1403,6 +1458,7 @@ impl Backend {
                         Resp::Offline
                     } else if quiet {
                         log::debug!("{what} failed: {e}");
+                        wake();
                         return;
                     } else {
                         Resp::Error(format!("{what}: {e}"))
@@ -1419,6 +1475,8 @@ impl Backend {
             };
             if let Some(r) = resp {
                 let _ = tx.send(r);
+                wake();
+            } else if failed {
                 wake();
             }
         });
@@ -2012,8 +2070,16 @@ impl Backend {
                     shelves,
                 })))
             }
-            Req::Search(query) | Req::SearchSignedOut(query) => {
+            Req::Search(query) => {
                 let r = self.ytm.search(&query)?;
+                Ok(Some(Resp::Search(self.map_search(
+                    query,
+                    ytm::Scope::Everywhere,
+                    r,
+                ))))
+            }
+            Req::SearchSignedOut(query) => {
+                let r = self.ytm.search_anonymous(&query)?;
                 Ok(Some(Resp::Search(self.map_search(
                     query,
                     ytm::Scope::Everywhere,
@@ -2100,8 +2166,9 @@ impl Backend {
                 Ok(Some(Resp::SearchForgotten))
             }
             Req::Album { id, load } => {
-                let a = self.ytm.get_album(&AlbumId(id))?;
-                let c = self.map_album_detail(a);
+                let a = self.ytm.get_album(&AlbumId(id.clone()))?;
+                let mut c = self.map_album_detail(a);
+                c.id = id;
                 self.cache_tracks(&c.tracks);
                 Ok(Some(Resp::Collection {
                     load,
@@ -2131,9 +2198,10 @@ impl Backend {
                 let detail = if id == "LM" || id == ytm::LIBRARY_SONGS {
                     self.ytm.get_liked_songs()?
                 } else {
-                    self.ytm.get_playlist(&PlaylistId(id))?
+                    self.ytm.get_playlist(&PlaylistId(id.clone()))?
                 };
-                let c = map_playlist_detail(detail);
+                let mut c = map_playlist_detail(detail);
+                c.id = id;
                 self.cache_tracks(&c.tracks);
                 Ok(Some(Resp::Collection {
                     load,
@@ -2259,6 +2327,7 @@ impl Backend {
                 }
                 self.ytm.set_page_id(clean.clone());
                 self.stream_client.set_page_id(clean.clone());
+                self.api.set_account_scope(self.ytm.account_scope());
                 self.audio.send(AudioCmd::ClearCache);
                 self.track_cache.lock().unwrap().clear();
                 let new_epoch = self.api.bump_epoch();
@@ -2433,6 +2502,7 @@ impl Backend {
                 let _ = save_page_id(&self.data_dir, None);
                 self.ytm.set_auth_cookies(Some(auth.clone()));
                 self.stream_client.set_auth_cookies(Some(auth));
+                self.api.set_account_scope(self.ytm.account_scope());
                 self.audio.send(AudioCmd::ClearCache);
                 let paths = AppPaths::from_env().ok();
                 if let Some(p) = paths
@@ -2456,6 +2526,7 @@ impl Backend {
                 let _ = save_page_id(&self.data_dir, None);
                 self.ytm.set_auth_cookies(None);
                 self.stream_client.set_auth_cookies(None);
+                self.api.set_account_scope(None);
                 self.audio.send(AudioCmd::SetCookieFile(None));
                 self.audio.send(AudioCmd::ClearCache);
                 *self.cookie_guard.lock().unwrap() = None;

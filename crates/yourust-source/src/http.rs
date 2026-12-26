@@ -16,6 +16,14 @@ pub struct HttpBytesResponse {
     pub bytes: Vec<u8>,
 }
 
+/// Full HTTP response including raw `Set-Cookie` headers returned by [`HttpTransport::send_request`].
+#[derive(Debug, Clone)]
+pub struct HttpFullResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub set_cookies: Vec<String>,
+}
+
 /// Pluggable HTTP transport so YouTube Music parsing and caching can be unit-tested offline.
 pub trait HttpTransport: Send + Sync {
     /// Sends an HTTP POST request with a UTF-8 JSON body.
@@ -32,11 +40,43 @@ pub trait HttpTransport: Send + Sync {
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<HttpBytesResponse, SourceError>;
+
+    /// Sends a generic HTTP request, optionally disabling automatic cookie jars and returning
+    /// any `Set-Cookie` headers received from the server.
+    fn send_request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        _disable_auto_cookies: bool,
+    ) -> Result<HttpFullResponse, SourceError> {
+        if method.eq_ignore_ascii_case("POST") {
+            let text_body = body
+                .map(std::str::from_utf8)
+                .transpose()
+                .map_err(|e| SourceError::Http(format!("request body is not UTF-8: {e}")))?
+                .unwrap_or("");
+            let resp = self.post_json(url, headers, text_body)?;
+            Ok(HttpFullResponse {
+                status: resp.status,
+                bytes: resp.body.into_bytes(),
+                set_cookies: Vec::new(),
+            })
+        } else {
+            let resp = self.get_bytes(url, headers)?;
+            Ok(HttpFullResponse {
+                status: resp.status,
+                bytes: resp.bytes,
+                set_cookies: Vec::new(),
+            })
+        }
+    }
 }
 
 #[cfg(windows)]
 mod winhttp_impl {
-    use super::{HttpBytesResponse, HttpResponse, HttpTransport};
+    use super::{HttpBytesResponse, HttpFullResponse, HttpResponse, HttpTransport};
     use crate::SourceError;
     use std::collections::HashMap;
     use std::ffi::{c_void, OsStr};
@@ -50,10 +90,11 @@ mod winhttp_impl {
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
         WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
-        WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-        WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
-        WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
-        WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER,
+        WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_PROTOCOL_FLAG_HTTP2,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_SET_COOKIE,
         WINHTTP_QUERY_STATUS_CODE,
     };
 
@@ -242,7 +283,8 @@ mod winhttp_impl {
             Self
         }
 
-        fn open_and_send(
+        #[allow(clippy::too_many_arguments)]
+        fn open_and_send_opts(
             &self,
             method: &str,
             url: &str,
@@ -250,6 +292,7 @@ mod winhttp_impl {
             body: Option<&[u8]>,
             read_timeout_ms: i32,
             decompress: bool,
+            disable_auto_cookies: bool,
         ) -> Result<(Option<HandleGuard>, Option<HandleGuard>, HandleGuard, u16), SourceError>
         {
             let parsed = crack_url(url)?;
@@ -304,6 +347,14 @@ mod winhttp_impl {
                         Some(req_raw.cast_const()),
                         WINHTTP_OPTION_DECOMPRESSION,
                         Some(&flags),
+                    );
+                }
+                if disable_auto_cookies {
+                    let disable_flags = WINHTTP_DISABLE_COOKIES.to_ne_bytes();
+                    let _ = WinHttpSetOption(
+                        Some(req_raw.cast_const()),
+                        WINHTTP_OPTION_DISABLE_FEATURE,
+                        Some(&disable_flags),
                     );
                 }
             }
@@ -372,17 +423,28 @@ mod winhttp_impl {
             ))
         }
 
-        fn execute(
+        fn open_and_send(
             &self,
             method: &str,
             url: &str,
             headers: &[(&str, &str)],
             body: Option<&[u8]>,
+            read_timeout_ms: i32,
             decompress: bool,
-        ) -> Result<(u16, Vec<u8>), SourceError> {
-            let (_session, _connect, request, status_code) =
-                self.open_and_send(method, url, headers, body, 15_000, decompress)?;
+        ) -> Result<(Option<HandleGuard>, Option<HandleGuard>, HandleGuard, u16), SourceError>
+        {
+            self.open_and_send_opts(
+                method,
+                url,
+                headers,
+                body,
+                read_timeout_ms,
+                decompress,
+                false,
+            )
+        }
 
+        fn read_response_body(request: &HandleGuard) -> Result<Vec<u8>, SourceError> {
             let mut cl: u32 = 0;
             let mut cl_len: u32 = size_of::<u32>() as u32;
             let prealloc = unsafe {
@@ -427,6 +489,52 @@ mod winhttp_impl {
                 response_bytes.extend_from_slice(&scratch[..read as usize]);
             }
 
+            Ok(response_bytes)
+        }
+
+        fn read_set_cookies(request: &HandleGuard) -> Vec<String> {
+            let mut cookies = Vec::new();
+            let mut index: u32 = 0;
+            let mut buf = vec![0u16; 1024];
+            for _ in 0..64 {
+                let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
+                let res = unsafe {
+                    WinHttpQueryHeaders(
+                        request.0,
+                        WINHTTP_QUERY_SET_COOKIE,
+                        PCWSTR::null(),
+                        Some(buf.as_mut_ptr().cast::<c_void>()),
+                        &mut byte_len,
+                        &mut index,
+                    )
+                };
+                if res.is_err() {
+                    break;
+                }
+                let chars = (byte_len as usize) / size_of::<u16>();
+                if chars == 0 || chars > buf.len() {
+                    break;
+                }
+                let val = String::from_utf16_lossy(&buf[..chars]);
+                let trimmed = val.trim_end_matches('\0').trim();
+                if !trimmed.is_empty() {
+                    cookies.push(trimmed.to_string());
+                }
+            }
+            cookies
+        }
+
+        fn execute(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            decompress: bool,
+        ) -> Result<(u16, Vec<u8>), SourceError> {
+            let (_session, _connect, request, status_code) =
+                self.open_and_send(method, url, headers, body, 15_000, decompress)?;
+            let response_bytes = Self::read_response_body(&request)?;
             Ok((status_code, response_bytes))
         }
 
@@ -596,6 +704,32 @@ mod winhttp_impl {
         ) -> Result<HttpBytesResponse, SourceError> {
             let (status, bytes) = self.execute("GET", url, headers, None, false)?;
             Ok(HttpBytesResponse { status, bytes })
+        }
+
+        fn send_request(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            disable_auto_cookies: bool,
+        ) -> Result<HttpFullResponse, SourceError> {
+            let (_session, _connect, request, status) = self.open_and_send_opts(
+                method,
+                url,
+                headers,
+                body,
+                20_000,
+                true,
+                disable_auto_cookies,
+            )?;
+            let set_cookies = Self::read_set_cookies(&request);
+            let bytes = Self::read_response_body(&request)?;
+            Ok(HttpFullResponse {
+                status,
+                bytes,
+                set_cookies,
+            })
         }
     }
 

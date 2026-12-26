@@ -85,6 +85,17 @@ impl AuthCookies {
         &self.cookie_header
     }
 
+    /// Returns a non-reversible 12-hex-character account fingerprint derived from SAPISID cookies.
+    pub fn account_fingerprint(&self) -> Option<String> {
+        let seed = self
+            .sapisid
+            .as_deref()
+            .or(self.sapisid_3p.as_deref())
+            .or(self.sapisid_1p.as_deref())?;
+        let digest = sha1_hex(seed.as_bytes());
+        digest.get(..12).map(str::to_owned)
+    }
+
     /// Computes `SAPISIDHASH` / `SAPISID1PHASH` / `SAPISID3PHASH` authorization header for `origin`.
     pub fn sapisidhash_header(&self, origin: &str, unix_secs: u64) -> Option<String> {
         let mut parts = Vec::with_capacity(3);

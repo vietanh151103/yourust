@@ -1033,6 +1033,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 
     let transferring = super::transfer::sidebar_visible(
         &app.transfer,
+        &app.backend.api(),
         &app.xfer,
         p != Page::Transfer,
         ui.input(|i| i.time),

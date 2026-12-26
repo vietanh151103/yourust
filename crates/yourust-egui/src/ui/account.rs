@@ -66,13 +66,27 @@ impl App {
         }
     }
 
-    pub(super) fn start_spotify_sign_in(&self, ctx: &egui::Context, client_id_field: egui::Id) {
-        if self.xfer.spotify_client_id.trim().is_empty() {
-            ctx.memory_mut(|memory| memory.request_focus(client_id_field));
-        } else {
-            self.transfer
-                .connect(&self.backend, self.xfer.spotify_client_id.clone());
+    pub(super) fn start_spotify_sign_in(&self, ctx: &egui::Context) {
+        let xfer = self.transfer.clone();
+        if xfer.signing_in.swap(true, Ordering::Relaxed) {
+            return;
         }
+        let (backend, ctx) = (self.backend.clone(), ctx.clone());
+        crate::login::spawn(
+            crate::login::Site::Spotify,
+            xfer.spotify_profile(),
+            move |outcome| {
+                match outcome {
+                    crate::login::Outcome::Cookie(c) => xfer.set_cookie(Some(c), &backend),
+                    crate::login::Outcome::Cancelled => {}
+                    crate::login::Outcome::Failed(e) => {
+                        backend.report_error(crate::tr!("login-spotify-failed", error = e.as_str()))
+                    }
+                }
+                xfer.signing_in.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+            },
+        );
     }
 
     pub(super) fn start_sign_in(&self, ctx: &egui::Context) {
@@ -80,17 +94,21 @@ impl App {
             return;
         }
         let (backend, busy, ctx) = (self.backend.clone(), self.signing_in.clone(), ctx.clone());
-        crate::login::spawn(self.backend.login_profile(), move |outcome| {
-            match outcome {
-                crate::login::Outcome::Cookie(c) => backend.request(Req::SetCookie(c)),
-                crate::login::Outcome::Cancelled => {}
-                crate::login::Outcome::Failed(e) => {
-                    backend.report_error(crate::tr!("login-failed", error = e.as_str()))
+        crate::login::spawn(
+            crate::login::Site::Google,
+            self.backend.login_profile(),
+            move |outcome| {
+                match outcome {
+                    crate::login::Outcome::Cookie(c) => backend.request(Req::SetCookie(c)),
+                    crate::login::Outcome::Cancelled => {}
+                    crate::login::Outcome::Failed(e) => {
+                        backend.report_error(crate::tr!("login-failed", error = e.as_str()))
+                    }
                 }
-            }
-            busy.store(false, Ordering::Relaxed);
-            ctx.request_repaint();
-        });
+                busy.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+            },
+        );
     }
 }
 
@@ -195,9 +213,21 @@ fn unquote(s: &str) -> &str {
         .map_or(s, str::trim)
 }
 
+/// Accepts either a raw `sp_dc` value or a `sp_dc=...` / full `Cookie:` header snippet.
+pub(super) fn normalize_spotify_sp_dc(raw: &str) -> String {
+    let header = normalize_cookie_header(raw);
+    if let Some(val) = header
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("sp_dc="))
+    {
+        return val.trim().to_owned();
+    }
+    header
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_cookie_header;
+    use super::{normalize_cookie_header, normalize_spotify_sp_dc};
 
     #[test]
     fn cookie_header_strips_optional_header_prefix() {
@@ -264,5 +294,15 @@ mod tests {
             "SAPISID=abc; X=\"q\""
         );
         assert_eq!(normalize_cookie_header("X=\"q"), "X=\"q");
+    }
+
+    #[test]
+    fn spotify_sp_dc_accepts_raw_value_or_cookie_header() {
+        assert_eq!(normalize_spotify_sp_dc("  aqc123  "), "aqc123");
+        assert_eq!(normalize_spotify_sp_dc("sp_dc=aqc123"), "aqc123");
+        assert_eq!(
+            normalize_spotify_sp_dc("Cookie: sp_t=foo; sp_dc=aqc123; sp_landing=bar"),
+            "aqc123"
+        );
     }
 }

@@ -34,17 +34,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+const SPOTIFY_LOGIN_URL: &str =
+    "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 const POLL_TIMER_ID: usize = 1;
 const POLL_INTERVAL_MS: u32 = 1500;
+const SPOTIFY_POLL_INTERVAL_MS: u32 = 1000;
 const CONFIRM_POLLS_REQUIRED: u32 = 2;
 const WM_APP_FINISH: u32 = WM_APP + 1;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum LoginTarget {
+    #[default]
+    Google,
+    Spotify,
+}
+
 #[derive(Default)]
 struct LoginWindowState {
+    target: LoginTarget,
     hwnd: HWND,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     latest_cookies: Vec<NetscapeCookie>,
+    spotify_sp_dc: Option<String>,
     signed_in_polls: u32,
     poll_in_flight: bool,
     closing_after_capture: bool,
@@ -75,7 +87,10 @@ fn compute_centered_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
     (x, y, width, height)
 }
 
-fn read_cookie_list(list: &ICoreWebView2CookieList) -> windows::core::Result<Vec<NetscapeCookie>> {
+fn read_cookie_list(
+    list: &ICoreWebView2CookieList,
+    target: LoginTarget,
+) -> windows::core::Result<Vec<NetscapeCookie>> {
     let mut count = 0u32;
     unsafe { list.Count(&mut count)? };
     let mut cookies = Vec::with_capacity(count as usize);
@@ -87,7 +102,11 @@ fn read_cookie_list(list: &ICoreWebView2CookieList) -> windows::core::Result<Vec
         unsafe { cookie.Domain(&mut domain_ptr)? };
         let domain = take_pwstr(domain_ptr);
 
-        if !is_relevant_domain(&domain) {
+        let keep = match target {
+            LoginTarget::Google => is_relevant_domain(&domain),
+            LoginTarget::Spotify => is_spotify_domain(&domain),
+        };
+        if !keep {
             continue;
         }
 
@@ -134,6 +153,24 @@ fn read_cookie_list(list: &ICoreWebView2CookieList) -> windows::core::Result<Vec
     Ok(cookies)
 }
 
+fn is_spotify_domain(domain: &str) -> bool {
+    let clean = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    clean == "spotify.com" || clean.ends_with(".spotify.com")
+}
+
+fn is_signed_in_spotify_url(url: &str) -> bool {
+    url.starts_with("https://open.spotify.com")
+        && !url.contains("accounts.spotify.com")
+        && !url.contains("/login")
+}
+
+fn extract_spotify_sp_dc(cookies: &[NetscapeCookie]) -> Option<String> {
+    cookies
+        .iter()
+        .find(|c| is_spotify_domain(&c.domain) && c.name == "sp_dc" && !c.value.trim().is_empty())
+        .map(|c| c.value.trim().to_owned())
+}
+
 fn is_signed_in_ytm_url(url: &str) -> bool {
     url.starts_with("https://music.youtube.com")
         && !url.contains("accounts.google.com")
@@ -143,7 +180,7 @@ fn is_signed_in_ytm_url(url: &str) -> bool {
 }
 
 fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done: bool) {
-    let (webview, hwnd) = {
+    let (webview, hwnd, target) = {
         let mut st = state_rc.borrow_mut();
         if st.closing_after_capture || (st.poll_in_flight && !close_when_done) {
             return;
@@ -160,7 +197,7 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
         if close_when_done {
             st.closing_after_capture = true;
         }
-        (wv, st.hwnd)
+        (wv, st.hwnd, st.target)
     };
 
     let current_url = unsafe {
@@ -171,7 +208,10 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
             String::new()
         }
     };
-    let on_ytm = is_signed_in_ytm_url(&current_url);
+    let on_target_home = match target {
+        LoginTarget::Google => is_signed_in_ytm_url(&current_url),
+        LoginTarget::Spotify => is_signed_in_spotify_url(&current_url),
+    };
 
     let Ok(webview2) = webview.cast::<ICoreWebView2_2>() else {
         let mut st = state_rc.borrow_mut();
@@ -204,21 +244,45 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
 
             if result.is_ok() {
                 if let Some(cookie_list) = list {
-                    if let Ok(cookies) = read_cookie_list(&cookie_list) {
-                        let logged_in = has_youtube_login_cookies(&cookies);
-                        if !cookies.is_empty() {
-                            st.latest_cookies = cookies;
-                        }
-                        if logged_in && on_ytm {
-                            st.signed_in_polls += 1;
-                            new_title =
-                                Some("YouRust — Đã đăng nhập! Đang lưu phiên và đóng cửa sổ...");
-                            if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
-                                st.closing_after_capture = true;
-                                should_destroy = true;
+                    if let Ok(cookies) = read_cookie_list(&cookie_list, target) {
+                        match target {
+                            LoginTarget::Google => {
+                                let logged_in = has_youtube_login_cookies(&cookies);
+                                if !cookies.is_empty() {
+                                    st.latest_cookies = cookies;
+                                }
+                                if logged_in && on_target_home {
+                                    st.signed_in_polls += 1;
+                                    new_title = Some(
+                                        "YouRust — Đã đăng nhập! Đang lưu phiên và đóng cửa sổ...",
+                                    );
+                                    if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
+                                        st.closing_after_capture = true;
+                                        should_destroy = true;
+                                    }
+                                } else {
+                                    st.signed_in_polls = 0;
+                                }
                             }
-                        } else {
-                            st.signed_in_polls = 0;
+                            LoginTarget::Spotify => {
+                                if let Some(sp_dc) = extract_spotify_sp_dc(&cookies) {
+                                    st.spotify_sp_dc = Some(sp_dc);
+                                    if on_target_home {
+                                        st.signed_in_polls += 1;
+                                        new_title = Some(
+                                            "YouRust — Đã đăng nhập Spotify! Đang đóng cửa sổ...",
+                                        );
+                                        if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
+                                            st.closing_after_capture = true;
+                                            should_destroy = true;
+                                        }
+                                    } else {
+                                        st.signed_in_polls = 0;
+                                    }
+                                } else {
+                                    st.signed_in_polls = 0;
+                                }
+                            }
                         }
                     }
                 }
@@ -341,8 +405,22 @@ fn remove_dir_with_retries(dir: &Path) {
     }
 }
 
-/// Opens a dedicated WebView2 window for sign-in, captures cookies, closes WebView2, and removes temp data.
+/// Opens a dedicated WebView2 window for YouTube Music sign-in, captures cookies, closes WebView2, and removes temp data.
 pub fn run_webview2_login(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
+    let (cookies, _) = run_webview2_session(LoginTarget::Google, user_data_dir)?;
+    Ok(cookies)
+}
+
+/// Opens a dedicated WebView2 window for Spotify sign-in, captures the `sp_dc` cookie, closes WebView2, and removes temp data.
+pub fn run_spotify_webview2_login(user_data_dir: &Path) -> Result<String, AuthError> {
+    let (_, sp_dc) = run_webview2_session(LoginTarget::Spotify, user_data_dir)?;
+    sp_dc.ok_or(AuthError::NotCompleted)
+}
+
+fn run_webview2_session(
+    target: LoginTarget,
+    user_data_dir: &Path,
+) -> Result<(Vec<NetscapeCookie>, Option<String>), AuthError> {
     if user_data_dir.exists() {
         remove_dir_with_retries(user_data_dir);
     }
@@ -355,7 +433,7 @@ pub fn run_webview2_login(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, A
             .map_err(|e| AuthError::WebView(format!("CoInitializeEx failed: {e}")))?;
     }
 
-    let result = run_webview2_login_inner(user_data_dir);
+    let result = run_webview2_login_inner(target, user_data_dir);
 
     unsafe {
         CoUninitialize();
@@ -368,13 +446,30 @@ pub fn run_webview2_login(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, A
     result
 }
 
-fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
+fn run_webview2_login_inner(
+    target: LoginTarget,
+    user_data_dir: &Path,
+) -> Result<(Vec<NetscapeCookie>, Option<String>), AuthError> {
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let (x, y, width, height) = compute_centered_rect(screen_w, screen_h);
 
-    let class_name = to_wide_null("YouRustWebViewLoginWindow");
-    let title = to_wide_null("YouRust — Đăng nhập tài khoản nghe nhạc");
+    let (class_str, title_str, start_url, poll_ms) = match target {
+        LoginTarget::Google => (
+            "YouRustWebViewLoginWindow",
+            "YouRust — Đăng nhập tài khoản nghe nhạc",
+            LOGIN_URL,
+            POLL_INTERVAL_MS,
+        ),
+        LoginTarget::Spotify => (
+            "YouRustSpotifyWebViewLoginWindow",
+            "YouRust — Đăng nhập Spotify",
+            SPOTIFY_LOGIN_URL,
+            SPOTIFY_POLL_INTERVAL_MS,
+        ),
+    };
+    let class_name = to_wide_null(class_str);
+    let title = to_wide_null(title_str);
 
     let hinstance = unsafe {
         GetModuleHandleW(None)
@@ -413,6 +508,7 @@ fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>,
     };
 
     let state_rc = Rc::new(RefCell::new(LoginWindowState {
+        target,
         hwnd,
         ..Default::default()
     }));
@@ -428,7 +524,7 @@ fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>,
         let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, width, height, SWP_SHOWWINDOW);
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
-        SetTimer(hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
+        SetTimer(hwnd, POLL_TIMER_ID, poll_ms, None);
     }
 
     let user_data_hstring = HSTRING::from(user_data_dir.as_os_str());
@@ -475,7 +571,7 @@ fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>,
 
                     match unsafe { controller.CoreWebView2() } {
                         Ok(webview) => {
-                            let nav_url = HSTRING::from(LOGIN_URL);
+                            let nav_url = HSTRING::from(start_url);
                             let _ = unsafe { webview.Navigate(&nav_url) };
                             let mut st = ctrl_state.borrow_mut();
                             st.controller = Some(controller);
@@ -534,15 +630,25 @@ fn run_webview2_login_inner(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>,
         return Err(AuthError::WebView(err.clone()));
     }
 
-    if !has_youtube_login_cookies(&st.latest_cookies) {
-        return Err(AuthError::NotCompleted);
+    match target {
+        LoginTarget::Google => {
+            if !has_youtube_login_cookies(&st.latest_cookies) {
+                return Err(AuthError::NotCompleted);
+            }
+            debug!(
+                "captured {} relevant login cookies",
+                st.latest_cookies.len()
+            );
+            Ok((st.latest_cookies.clone(), None))
+        }
+        LoginTarget::Spotify => {
+            let Some(ref sp_dc) = st.spotify_sp_dc else {
+                return Err(AuthError::NotCompleted);
+            };
+            debug!("captured Spotify session cookie");
+            Ok((Vec::new(), Some(sp_dc.clone())))
+        }
     }
-
-    debug!(
-        "captured {} relevant login cookies",
-        st.latest_cookies.len()
-    );
-    Ok(st.latest_cookies.clone())
 }
 
 #[cfg(test)]
@@ -570,5 +676,47 @@ mod tests {
         ));
         assert!(is_signed_in_ytm_url("https://music.youtube.com/"));
         assert!(is_signed_in_ytm_url("https://music.youtube.com/library"));
+    }
+
+    #[test]
+    fn spotify_login_helpers_validate_domain_url_and_sp_dc() {
+        assert!(is_spotify_domain(".spotify.com"));
+        assert!(is_spotify_domain("open.spotify.com"));
+        assert!(!is_spotify_domain("evilspotify.com"));
+
+        assert!(!is_signed_in_spotify_url(SPOTIFY_LOGIN_URL));
+        assert!(!is_signed_in_spotify_url(
+            "https://accounts.spotify.com/en/status"
+        ));
+        assert!(!is_signed_in_spotify_url("https://open.spotify.com/login"));
+        assert!(is_signed_in_spotify_url("https://open.spotify.com/"));
+        assert!(is_signed_in_spotify_url(
+            "https://open.spotify.com/collection/tracks"
+        ));
+
+        let cookies = vec![
+            NetscapeCookie {
+                domain: ".evil.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "sp_dc".into(),
+                value: "wrong".into(),
+            },
+            NetscapeCookie {
+                domain: ".spotify.com".into(),
+                include_subdomains: true,
+                path: "/".into(),
+                secure: true,
+                expires: 0,
+                name: "sp_dc".into(),
+                value: "valid-cookie".into(),
+            },
+        ];
+        assert_eq!(
+            extract_spotify_sp_dc(&cookies).as_deref(),
+            Some("valid-cookie")
+        );
     }
 }

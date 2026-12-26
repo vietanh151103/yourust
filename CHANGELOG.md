@@ -2,6 +2,17 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [2.2.0] - 2026-12-26
+
+### Added
+- **Spotify Web Player Import & Auto-Sync (`EGUI-45`):** Rebuilt Spotify transfer and automatic sync on the Spotify Web Player protocol without needing a Spotify Developer App or Spotify Premium. Supports TOTP access tokens + client tokens + automatic persisted query hash discovery (`spotify_queries.json`), WebView2 `sp_dc` sign-in stored in Windows Credential Manager (`YouRust:spotify_sp_dc`) with manual paste fallback, playlist (`343`/page) and Liked Songs/library (`50`/page) pagination, 16-worker signed-out search, 8-worker review with videos, private playlist splitting past 5,000 tracks & oldest-first Liked Music import, 5s resumable auto-save, and `Off`/`Start`/`Hours` (6h) URI-based Auto-Sync.
+
+### Fixed
+- **Transferred Playlist Infinite Spinner:** Fixed an issue where opening a newly transferred playlist from the sidebar (or after a transient load failure) spun indefinitely until restarting the app. `YtmClient::get_playlist` now normalizes cached `PlaylistDetail.id` to the requested ID (`PL...` vs `VLPL...`) and skips caching empty playlists still propagating on YouTube Music; `Backend` normalizes `Collection.id` for both `Req::Album` and `Req::Playlist` and sends `Resp::CollectionMore { failed: true }` on collection errors so the spinner clears and Retry appears.
+
+### Windows x64
+- Download the [installer](https://github.com/vietanh151103/yourust/releases/download/v2.2.0/YouRust-Setup-x64.exe) and its [SHA-256 checksum](https://github.com/vietanh151103/yourust/releases/download/v2.2.0/YouRust-Setup-x64.sha256.txt).
+
 ## [2.1.0] - 2026-12-25
 
 ### Added

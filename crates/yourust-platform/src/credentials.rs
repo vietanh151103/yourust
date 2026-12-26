@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 /// Target identifier in Windows Credential Manager.
 pub const CREDENTIAL_TARGET: &str = "YouRust:youtube_music_session";
+/// Target identifier in Windows Credential Manager for Spotify Web Player `sp_dc` cookie.
+pub const SPOTIFY_CREDENTIAL_TARGET: &str = "YouRust:spotify_sp_dc";
+const LEGACY_SPOTIFY_OAUTH_TARGET: &str = "YouRust:spotify_oauth";
 /// Safe threshold below Windows Credential Manager's ~2.5 KB credential blob limit.
 pub const CRED_MAX_SAFE_BYTES: usize = 2048;
 
@@ -49,11 +52,11 @@ impl SessionStore {
         }
     }
 
-    /// Keep Spotify credentials and the encrypted fallback separate from YouTube Music.
+    /// Keep Spotify `sp_dc` cookie and its encrypted fallback separate from YouTube Music.
     pub fn spotify(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into().join("spotify"),
-            target_name: "YouRust:spotify_oauth".to_owned(),
+            target_name: SPOTIFY_CREDENTIAL_TARGET.to_owned(),
         }
     }
 
@@ -144,6 +147,9 @@ impl SessionStore {
     /// Deletes all persisted credentials, DPAPI blobs, temporary cookie files, and WebView2 data.
     pub fn clear_session(&self) -> Result<(), AuthError> {
         cred_delete(&self.target_name)?;
+        if self.target_name == SPOTIFY_CREDENTIAL_TARGET {
+            let _ = cred_delete(LEGACY_SPOTIFY_OAUTH_TARGET);
+        }
         self.clear_local_files()
     }
 

@@ -6339,7 +6339,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-app"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "iced",
  "image 0.24.9",
@@ -6359,7 +6359,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-egui"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -6395,7 +6395,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-lyrics"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "log",
  "miniz_oxide 0.9.1",
@@ -6409,7 +6409,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-platform"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "log",
  "serde_json",
@@ -6421,7 +6421,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-player"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "fastrand",
  "libmpv2",
@@ -6433,7 +6433,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-setup"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "miniz_oxide 0.9.1",
  "windows 0.58.0",
@@ -6442,7 +6442,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-source"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "log",
  "rquickjs",
@@ -6454,7 +6454,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-translit"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "any_ascii",
  "pinyin",

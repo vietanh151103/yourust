@@ -13,7 +13,7 @@ pub use auth::AuthCookies;
 pub use cache::DiskCache;
 #[cfg(windows)]
 pub use http::WinHttpTransport;
-pub use http::{HttpBytesResponse, HttpResponse, HttpTransport};
+pub use http::{HttpBytesResponse, HttpFullResponse, HttpResponse, HttpTransport};
 pub use model::{
     select_thumbnail, AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary,
     ArtistDetail, ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
