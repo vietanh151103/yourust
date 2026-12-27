@@ -966,6 +966,9 @@ pub struct Backend {
     lyric_order: Arc<Mutex<Vec<(Provider, bool)>>>,
     lyric_pins: Arc<Mutex<HashMap<String, Provider>>>,
     sessions: Arc<SessionStore>,
+    cookie_data_dir: PathBuf,
+    cookie_jar: Arc<Mutex<Option<String>>>,
+    refresh_state: Arc<Mutex<Option<Instant>>>,
     cookie_guard: Arc<Mutex<Option<TempCookieFile>>>,
     track_cache: Arc<Mutex<HashMap<String, Track>>>,
     video_stream_cache: Arc<Mutex<HashMap<(String, u32), (innertube::VideoStream, Instant)>>>,
@@ -1044,17 +1047,179 @@ impl Backend {
 
         let saved_page_id = load_saved_page_id(&storage);
         let mut cookie_guard = None;
+        let mut initial_jar = None;
         if let Ok(Some((netscape, _))) = sessions.load_netscape_cookies() {
             if let Some(auth) = AuthCookies::from_netscape_text(&netscape) {
                 ytm.set_auth_cookies(Some(auth.clone()));
                 ytm.set_page_id(saved_page_id.clone());
                 stream_client.set_page_id(saved_page_id);
                 stream_client.set_auth_cookies(Some(auth));
+                initial_jar = Some(netscape.clone());
             }
             if let Ok(guard) = TempCookieFile::create(&app_paths.data_dir, &netscape) {
                 audio.send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
                 cookie_guard = Some(guard);
             }
+        }
+
+        let cookie_data_dir = app_paths.data_dir.clone();
+        let cookie_jar = Arc::new(Mutex::new(initial_jar));
+        let refresh_state: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let cookie_guard = Arc::new(Mutex::new(cookie_guard));
+
+        let api = Arc::new(ytmapi::Api::default());
+        api.set_account_scope(ytm.account_scope());
+
+        // Wire live Set-Cookie rotation persistence across both InnerTube clients.
+        {
+            let jar_c = cookie_jar.clone();
+            let sessions_c = sessions.clone();
+            let ytm_w = Arc::downgrade(&ytm);
+            let stream_w = Arc::downgrade(&stream_client);
+            let rotate_hook: Arc<dyn Fn(&[String]) + Send + Sync> = Arc::new(move |set_cookies| {
+                let updated = {
+                    let mut jar = jar_c.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(cur) = jar.as_deref() else {
+                        return;
+                    };
+                    let Some(next) =
+                        yourust_platform::apply_set_cookies_to_netscape(cur, set_cookies)
+                    else {
+                        return;
+                    };
+                    *jar = Some(next.clone());
+                    next
+                };
+                if let Err(err) = sessions_c.save_netscape_cookies(&updated) {
+                    log::warn!("failed to persist rotated YouTube cookies: {err}");
+                }
+                if let Some(y) = ytm_w.upgrade() {
+                    let _ = y.update_rotated_cookies(set_cookies);
+                }
+                if let Some(s) = stream_w.upgrade() {
+                    let _ = s.update_rotated_cookies(set_cookies);
+                }
+                log::debug!(
+                    "persisted {} rotated YouTube Set-Cookie header(s)",
+                    set_cookies.len()
+                );
+            });
+            ytm.set_cookie_rotate_hook(Some(rotate_hook.clone()));
+            stream_client.set_cookie_rotate_hook(Some(rotate_hook));
+        }
+
+        // Wire transparent session refresh on HTTP 401 / loggedOut=true.
+        {
+            let ytm_w = Arc::downgrade(&ytm);
+            let stream_w = Arc::downgrade(&stream_client);
+            let jar_c = cookie_jar.clone();
+            let refresh_c = refresh_state.clone();
+            let sessions_c = sessions.clone();
+            let guard_c = cookie_guard.clone();
+            let cookie_dir_c = cookie_data_dir.clone();
+            let data_dir_c = storage.clone();
+            let login_profile = storage.join("webview");
+            let api_c = api.clone();
+            let audio_c = audio.clone();
+            let tx_c = tx.clone();
+            let wake_c = wake.clone();
+
+            ytm.set_auth_refresher(Some(Arc::new(move |failed_cookie_header| {
+                let ytm_ref = ytm_w.upgrade()?;
+                let stream_ref = stream_w.upgrade()?;
+                let mut last_failed = refresh_c.lock().unwrap_or_else(|e| e.into_inner());
+                let current = ytm_ref.auth_cookies()?;
+                if current.cookie_header() != failed_cookie_header {
+                    return Some(current);
+                }
+                if last_failed.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+                    return None;
+                }
+
+                // Attempt 1: lightweight HTTP GET to music.youtube.com for rotated cookies.
+                let http_res = WinHttpTransport::new().send_request(
+                    "GET",
+                    "https://music.youtube.com/",
+                    &[
+                        ("Cookie", current.cookie_header()),
+                        ("Origin", "https://music.youtube.com"),
+                        ("Referer", "https://music.youtube.com/"),
+                    ],
+                    None,
+                    true,
+                );
+                if let Ok(resp) = &http_res
+                    && !resp.set_cookies.is_empty()
+                {
+                    let _ = ytm_ref.update_rotated_cookies(&resp.set_cookies);
+                    if matches!(ytm_ref.probe_authenticated_account(), Ok(true)) {
+                        log::info!("YouTube session refreshed via HTTP Set-Cookie rotation");
+                        *last_failed = None;
+                        return ytm_ref.auth_cookies();
+                    }
+                }
+
+                // Attempt 2: silent offscreen WebView2 DBSC refresh using preserved app-private profile.
+                if login_profile.is_dir() {
+                    match yourust_platform::run_webview2_silent_refresh(&login_profile) {
+                        Ok(cookies) => {
+                            let netscape = yourust_platform::format_netscape_cookie_file(&cookies);
+                            if let Some(auth) = AuthCookies::from_netscape_text(&netscape) {
+                                *jar_c.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(netscape.clone());
+                                if let Err(err) = sessions_c.save_netscape_cookies(&netscape) {
+                                    log::warn!("failed to save silently refreshed cookies: {err}");
+                                }
+                                ytm_ref.set_auth_cookies(Some(auth.clone()));
+                                stream_ref.set_auth_cookies(Some(auth.clone()));
+                                audio_c.send(AudioCmd::ClearCache);
+                                if let Ok(guard) = TempCookieFile::create(&cookie_dir_c, &netscape)
+                                {
+                                    audio_c.send(AudioCmd::SetCookieFile(Some(
+                                        guard.path().to_path_buf(),
+                                    )));
+                                    *guard_c.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(guard);
+                                }
+                                if matches!(ytm_ref.probe_authenticated_account(), Ok(true)) {
+                                    log::info!(
+                                        "YouTube session refreshed silently via WebView2 DBSC"
+                                    );
+                                    *last_failed = None;
+                                    return Some(auth);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::info!("silent WebView2 session refresh did not recover: {err}");
+                        }
+                    }
+                }
+
+                // Avoid wiping persisted cookies during pure transient offline errors.
+                if http_res.is_err() && !login_profile.is_dir() {
+                    *last_failed = Some(Instant::now());
+                    return None;
+                }
+
+                log::warn!("YouTube session expired and could not be refreshed; signing out");
+                *last_failed = Some(Instant::now());
+                *jar_c.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let _ = sessions_c.clear_session();
+                let _ = save_page_id(&data_dir_c, None);
+                ytm_ref.set_page_id(None);
+                stream_ref.set_page_id(None);
+                ytm_ref.set_auth_cookies(None);
+                stream_ref.set_auth_cookies(None);
+                api_c.set_account_scope(None);
+                audio_c.send(AudioCmd::SetCookieFile(None));
+                audio_c.send(AudioCmd::ClearCache);
+                *guard_c.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                api_c.bump_epoch();
+                let _ = tx_c.send(Resp::LoggedIn(false));
+                wake_c();
+                None
+            })));
         }
 
         let lyrics_cache = app_paths.cache_dir.join("lyrics");
@@ -1065,9 +1230,6 @@ impl Backend {
             true,
             Some(plain),
         ));
-
-        let api = Arc::new(ytmapi::Api::default());
-        api.set_account_scope(ytm.account_scope());
 
         Ok(Self {
             rt: Arc::new(rt),
@@ -1084,7 +1246,10 @@ impl Backend {
             lyric_order: Arc::new(Mutex::new(Vec::new())),
             lyric_pins: Arc::new(Mutex::new(HashMap::new())),
             sessions,
-            cookie_guard: Arc::new(Mutex::new(cookie_guard)),
+            cookie_data_dir,
+            cookie_jar,
+            refresh_state,
+            cookie_guard,
             track_cache: Arc::new(Mutex::new(HashMap::new())),
             video_stream_cache: Arc::new(Mutex::new(HashMap::new())),
             home_epoch: Arc::new(AtomicU64::new(0)),
@@ -1251,7 +1416,15 @@ impl Backend {
         let _ = self.tx.send(Resp::Downloads(snapshot));
         self.wake();
     }
-    pub fn warm_signed_in(&self) {}
+    pub fn warm_signed_in(&self) {
+        if !self.is_logged_in() {
+            return;
+        }
+        let ytm = self.ytm.clone();
+        self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || ytm.get_account_info()).await;
+        });
+    }
 
     pub fn login_profile(&self) -> PathBuf {
         self.data_dir.join("webview")
@@ -2588,17 +2761,16 @@ impl Backend {
                 self.ytm.set_page_id(None);
                 self.stream_client.set_page_id(None);
                 let _ = save_page_id(&self.data_dir, None);
+                *self.cookie_jar.lock().unwrap_or_else(|e| e.into_inner()) = Some(netscape.clone());
+                *self.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.ytm.set_auth_cookies(Some(auth.clone()));
                 self.stream_client.set_auth_cookies(Some(auth));
                 self.api.set_account_scope(self.ytm.account_scope());
                 self.audio.send(AudioCmd::ClearCache);
-                let paths = AppPaths::from_env().ok();
-                if let Some(p) = paths
-                    && let Ok(guard) = TempCookieFile::create(&p.data_dir, &netscape)
-                {
+                if let Ok(guard) = TempCookieFile::create(&self.cookie_data_dir, &netscape) {
                     self.audio
                         .send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
-                    *self.cookie_guard.lock().unwrap() = Some(guard);
+                    *self.cookie_guard.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
                 }
                 self.api.bump_epoch();
                 Ok(Some(Resp::LoggedIn(true)))
@@ -2609,6 +2781,9 @@ impl Backend {
                     .lock()
                     .unwrap_or_else(|err| err.into_inner());
                 let _ = self.sessions.clear_session();
+                crate::login::forget(&self.login_profile());
+                *self.cookie_jar.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.refresh_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.ytm.set_page_id(None);
                 self.stream_client.set_page_id(None);
                 let _ = save_page_id(&self.data_dir, None);
@@ -2617,7 +2792,7 @@ impl Backend {
                 self.api.set_account_scope(None);
                 self.audio.send(AudioCmd::SetCookieFile(None));
                 self.audio.send(AudioCmd::ClearCache);
-                *self.cookie_guard.lock().unwrap() = None;
+                *self.cookie_guard.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.api.bump_epoch();
                 Ok(Some(Resp::LoggedIn(false)))
             }

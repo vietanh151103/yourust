@@ -10,8 +10,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+type CookieRotateHook = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 const YT_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const YT_VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
@@ -221,6 +223,7 @@ pub struct InnerTubeStreamClient<T: HttpTransport> {
     js_solver: JsSolver,
     auth_stream_rejected: AtomicBool,
     visionos_audio_throttled: AtomicBool,
+    on_cookie_rotate: RwLock<Option<CookieRotateHook>>,
 }
 
 #[cfg(windows)]
@@ -257,7 +260,41 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             js_solver: JsSolver::default(),
             auth_stream_rejected: AtomicBool::new(false),
             visionos_audio_throttled: AtomicBool::new(false),
+            on_cookie_rotate: RwLock::new(None),
         }
+    }
+
+    /// Registers a hook invoked when `WEB_REMIX` player responses rotate `Set-Cookie` headers.
+    pub fn set_cookie_rotate_hook(&self, hook: Option<CookieRotateHook>) {
+        let mut guard = self
+            .on_cookie_rotate
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = hook;
+    }
+
+    /// Merges rotated `Set-Cookie` headers into this client's `AuthCookies` without clearing caches.
+    pub fn update_rotated_cookies(&self, set_cookies: &[String]) -> Option<AuthCookies> {
+        if set_cookies.is_empty() {
+            return None;
+        }
+        let updated = {
+            let mut guard = self.auth.write().unwrap_or_else(|p| p.into_inner());
+            let current = guard.as_ref()?;
+            let next = current.apply_set_cookies(set_cookies)?;
+            *guard = Some(next.clone());
+            next
+        };
+        self.auth_stream_rejected.store(false, Ordering::Relaxed);
+        let hook = self
+            .on_cookie_rotate
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(set_cookies);
+        }
+        Some(updated)
     }
 
     /// Configures the disk directory used to cache compiled QuickJS player bytecode.
@@ -752,16 +789,24 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         }
 
         self.limiter.acquire();
-        let resp = self
-            .transport
-            .post_json(YTM_PLAYER_URL, &headers, &payload_body)?;
+        let resp = self.transport.send_request(
+            "POST",
+            YTM_PLAYER_URL,
+            &headers,
+            Some(payload_body.as_bytes()),
+            true,
+        )?;
+        if !resp.set_cookies.is_empty() {
+            let _ = self.update_rotated_cookies(&resp.set_cookies);
+        }
+        let resp_body = String::from_utf8_lossy(&resp.bytes);
 
         if resp.status == 401 {
             debug!("WEB_REMIX returned HTTP 401; marking auth stream rejected");
             self.mark_auth_stream_rejected();
             return Err(SourceError::AuthRequired);
         }
-        if let Err(err) = check_player_http_safety(resp.status, &resp.body) {
+        if let Err(err) = check_player_http_safety(resp.status, &resp_body) {
             if matches!(
                 err,
                 SourceError::RateLimited | SourceError::BlockedByChallenge(_)
@@ -771,7 +816,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             return Err(err);
         }
 
-        let root: Value = serde_json::from_str(&resp.body)?;
+        let root: Value = serde_json::from_str(&resp_body)?;
         if is_logged_out_response(&root) {
             debug!("WEB_REMIX reported loggedOut=true; marking auth stream rejected");
             self.mark_auth_stream_rejected();

@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Single HTTP cookie represented in Netscape cookie-jar fields.
 #[derive(Clone, PartialEq, Eq)]
@@ -197,6 +198,155 @@ pub fn parse_manual_cookies(raw: &str) -> Result<Vec<NetscapeCookie>, AuthError>
     Ok(cookies)
 }
 
+/// Applies HTTP `Set-Cookie` headers onto an existing Netscape cookie file text.
+///
+/// Returns `Some(updated_netscape)` only when at least one cookie entry changed or was deleted.
+pub fn apply_set_cookies_to_netscape(
+    netscape_text: &str,
+    set_cookies: &[String],
+) -> Option<String> {
+    if set_cookies.is_empty() {
+        return None;
+    }
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut entries: Vec<NetscapeCookie> = Vec::new();
+    for line in netscape_text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 7 {
+            continue;
+        }
+        let domain = parts[0].trim();
+        let name = parts[5].trim();
+        let value = parts[6].trim();
+        if domain.is_empty() || name.is_empty() || value.is_empty() {
+            continue;
+        }
+        entries.push(NetscapeCookie {
+            domain: domain.to_string(),
+            include_subdomains: parts[1].trim().eq_ignore_ascii_case("TRUE"),
+            path: if parts[2].trim().is_empty() {
+                "/".to_string()
+            } else {
+                parts[2].trim().to_string()
+            },
+            secure: parts[3].trim().eq_ignore_ascii_case("TRUE"),
+            expires: parts[4].trim().parse::<i64>().unwrap_or(0),
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+
+    let mut changed = false;
+    for raw in set_cookies {
+        let mut segments = raw.split(';');
+        let Some(first) = segments.next() else {
+            continue;
+        };
+        let Some((raw_name, raw_value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = raw_name.trim();
+        let value = raw_value.trim();
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut domain = ".youtube.com".to_string();
+        let mut path = "/".to_string();
+        let mut secure = name.starts_with("__Secure-") || name.starts_with("__Host-");
+        let mut delete = false;
+        let mut expires = 0i64;
+
+        for attr in segments {
+            let attr = attr.trim();
+            if let Some((k, v)) = attr.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("domain") && !val.is_empty() {
+                    domain = val.to_string();
+                } else if key.eq_ignore_ascii_case("path") && !val.is_empty() {
+                    path = val.to_string();
+                } else if key.eq_ignore_ascii_case("max-age") {
+                    if let Ok(secs) = val.parse::<i64>() {
+                        if secs <= 0 {
+                            delete = true;
+                        } else {
+                            expires = now_unix.saturating_add(secs);
+                        }
+                    }
+                }
+            } else if attr.eq_ignore_ascii_case("secure") {
+                secure = true;
+            }
+        }
+
+        if !is_relevant_domain(&domain) {
+            continue;
+        }
+        let target_norm = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let is_yt_domain = target_norm == "youtube.com" || target_norm.ends_with(".youtube.com");
+
+        if delete || value.is_empty() || value.eq_ignore_ascii_case("deleted") {
+            let before = entries.len();
+            entries.retain(|c| {
+                if c.name != name {
+                    return true;
+                }
+                let cd = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+                if is_yt_domain {
+                    !(cd == "youtube.com" || cd.ends_with(".youtube.com"))
+                } else {
+                    cd != target_norm
+                }
+            });
+            if entries.len() != before {
+                changed = true;
+            }
+            continue;
+        }
+
+        if let Some(existing) = entries.iter_mut().find(|c| {
+            let cd = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            c.name == name && cd == target_norm
+        }) {
+            if existing.value != value
+                || (expires > 0 && existing.expires != expires)
+                || existing.secure != secure
+                || existing.path != path
+            {
+                existing.value = value.to_string();
+                if expires > 0 {
+                    existing.expires = expires;
+                }
+                existing.secure = secure;
+                existing.path = path;
+                changed = true;
+            }
+        } else {
+            entries.push(NetscapeCookie {
+                include_subdomains: domain.starts_with('.'),
+                domain,
+                path,
+                secure,
+                expires,
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+            changed = true;
+        }
+    }
+
+    changed.then(|| format_netscape_cookie_file(&entries))
+}
+
 /// RAII temporary Netscape cookie file inside the app's private data directory.
 ///
 /// Overwrites contents with zeros and removes the file when dropped.
@@ -308,5 +458,37 @@ mod tests {
         }
         assert!(!path_copy.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_set_cookies_to_netscape_updates_youtube_and_preserves_google() {
+        let initial = "\
+# Netscape HTTP Cookie File
+.google.com\tTRUE\t/\tTRUE\t0\tSID\tkeep_google
+.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tkeep_yt
+.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSIDTS\told_ts
+";
+        let updated = apply_set_cookies_to_netscape(
+            initial,
+            &[
+                "__Secure-1PSIDTS=new_ts; Domain=.youtube.com; Path=/; Secure; Max-Age=1200"
+                    .to_string(),
+                "SIDCC=fresh; Domain=.youtube.com; Path=/".to_string(),
+                "IGNORED=1; Domain=.example.com; Path=/".to_string(),
+            ],
+        )
+        .expect("should update netscape jar");
+
+        assert!(updated.contains("keep_google"));
+        assert!(updated.contains("keep_yt"));
+        assert!(updated.contains("__Secure-1PSIDTS\tnew_ts"));
+        assert!(!updated.contains("old_ts"));
+        assert!(updated.contains("SIDCC\tfresh"));
+        assert!(!updated.contains("IGNORED"));
+        assert!(apply_set_cookies_to_netscape(
+            &updated,
+            &["SIDCC=fresh; Domain=.youtube.com; Path=/".to_string()],
+        )
+        .is_none());
     }
 }

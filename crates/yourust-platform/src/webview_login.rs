@@ -10,7 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2CookieList, ICoreWebView2Environment, ICoreWebView2_2,
@@ -30,22 +30,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN,
     SWP_SHOWWINDOW, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE,
-    WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_VISIBLE,
 };
 
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+const YTM_HOME_URL: &str = "https://music.youtube.com/";
 const SPOTIFY_LOGIN_URL: &str =
     "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 const POLL_TIMER_ID: usize = 1;
 const POLL_INTERVAL_MS: u32 = 1500;
 const SPOTIFY_POLL_INTERVAL_MS: u32 = 1000;
+const SILENT_POLL_INTERVAL_MS: u32 = 500;
+const SILENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 const CONFIRM_POLLS_REQUIRED: u32 = 2;
+const SILENT_CONFIRM_POLLS_REQUIRED: u32 = 3;
 const WM_APP_FINISH: u32 = WM_APP + 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum LoginTarget {
     #[default]
     Google,
+    GoogleSilentRefresh,
     Spotify,
 }
 
@@ -60,6 +66,8 @@ struct LoginWindowState {
     signed_in_polls: u32,
     poll_in_flight: bool,
     closing_after_capture: bool,
+    aborted: bool,
+    deadline: Option<Instant>,
     init_error: Option<String>,
 }
 
@@ -103,7 +111,7 @@ fn read_cookie_list(
         let domain = take_pwstr(domain_ptr);
 
         let keep = match target {
-            LoginTarget::Google => is_relevant_domain(&domain),
+            LoginTarget::Google | LoginTarget::GoogleSilentRefresh => is_relevant_domain(&domain),
             LoginTarget::Spotify => is_spotify_domain(&domain),
         };
         if !keep {
@@ -182,6 +190,13 @@ fn is_signed_in_ytm_url(url: &str) -> bool {
 fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done: bool) {
     let (webview, hwnd, target) = {
         let mut st = state_rc.borrow_mut();
+        if st.deadline.is_some_and(|dl| Instant::now() >= dl) {
+            st.closing_after_capture = true;
+            let h = st.hwnd;
+            drop(st);
+            post_finish(h);
+            return;
+        }
         if st.closing_after_capture || (st.poll_in_flight && !close_when_done) {
             return;
         }
@@ -208,8 +223,22 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
             String::new()
         }
     };
+    if target == LoginTarget::GoogleSilentRefresh
+        && current_url.contains("accounts.google.com")
+        && (current_url.contains("ServiceLogin") || current_url.contains("/signin"))
+    {
+        let mut st = state_rc.borrow_mut();
+        st.aborted = true;
+        st.closing_after_capture = true;
+        st.poll_in_flight = false;
+        drop(st);
+        post_finish(hwnd);
+        return;
+    }
     let on_target_home = match target {
-        LoginTarget::Google => is_signed_in_ytm_url(&current_url),
+        LoginTarget::Google | LoginTarget::GoogleSilentRefresh => {
+            is_signed_in_ytm_url(&current_url)
+        }
         LoginTarget::Spotify => is_signed_in_spotify_url(&current_url),
     };
 
@@ -257,6 +286,19 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
                                         "YouRust — Đã đăng nhập! Đang lưu phiên và đóng cửa sổ...",
                                     );
                                     if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
+                                        st.closing_after_capture = true;
+                                        should_destroy = true;
+                                    }
+                                } else {
+                                    st.signed_in_polls = 0;
+                                }
+                            }
+                            LoginTarget::GoogleSilentRefresh => {
+                                let logged_in = has_youtube_login_cookies(&cookies);
+                                if logged_in && on_target_home {
+                                    st.latest_cookies = cookies;
+                                    st.signed_in_polls += 1;
+                                    if st.signed_in_polls >= SILENT_CONFIRM_POLLS_REQUIRED {
                                         st.closing_after_capture = true;
                                         should_destroy = true;
                                     }
@@ -405,9 +447,29 @@ fn remove_dir_with_retries(dir: &Path) {
     }
 }
 
-/// Opens a dedicated WebView2 window for YouTube Music sign-in, captures cookies, closes WebView2, and removes temp data.
+/// Opens a dedicated WebView2 window for YouTube Music sign-in, captures cookies, and closes WebView2.
+///
+/// The isolated app-private `user_data_dir` is preserved until logout so Google DBSC
+/// session-binding keys remain valid for silent token refresh across app restarts.
 pub fn run_webview2_login(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
     let (cookies, _) = run_webview2_session(LoginTarget::Google, user_data_dir)?;
+    Ok(cookies)
+}
+
+/// Runs an offscreen, hidden, non-activating WebView2 session against the preserved app-private
+/// `user_data_dir` so Edge WebView2 DBSC can refresh expired Google/YouTube Music cookies.
+pub fn run_webview2_silent_refresh(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
+    if !user_data_dir.is_dir() {
+        return Err(AuthError::NotCompleted);
+    }
+    let dir = user_data_dir.to_path_buf();
+    let handle = thread::Builder::new()
+        .name("yourust-wv2-refresh".into())
+        .spawn(move || run_webview2_session(LoginTarget::GoogleSilentRefresh, &dir))
+        .map_err(|e| AuthError::WebView(format!("failed to spawn silent refresh thread: {e}")))?;
+    let (cookies, _) = handle
+        .join()
+        .map_err(|_| AuthError::WebView("silent refresh thread panicked".to_string()))??;
     Ok(cookies)
 }
 
@@ -421,12 +483,13 @@ fn run_webview2_session(
     target: LoginTarget,
     user_data_dir: &Path,
 ) -> Result<(Vec<NetscapeCookie>, Option<String>), AuthError> {
-    if user_data_dir.exists() {
+    let ephemeral_profile = target == LoginTarget::Spotify;
+    if ephemeral_profile && user_data_dir.exists() {
         remove_dir_with_retries(user_data_dir);
     }
     fs::create_dir_all(user_data_dir)?;
 
-    debug!("initializing COM STA for WebView2 login window");
+    debug!("initializing COM STA for WebView2 session");
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
@@ -439,9 +502,11 @@ fn run_webview2_session(
         CoUninitialize();
     }
 
-    // Allow msedgewebview2 subprocesses to exit before deleting the temporary profile folder.
-    thread::sleep(Duration::from_millis(600));
-    remove_dir_with_retries(user_data_dir);
+    if ephemeral_profile {
+        // Allow msedgewebview2 subprocesses to exit before deleting the temporary profile folder.
+        thread::sleep(Duration::from_millis(600));
+        remove_dir_with_retries(user_data_dir);
+    }
 
     result
 }
@@ -450,9 +515,14 @@ fn run_webview2_login_inner(
     target: LoginTarget,
     user_data_dir: &Path,
 ) -> Result<(Vec<NetscapeCookie>, Option<String>), AuthError> {
+    let is_silent = target == LoginTarget::GoogleSilentRefresh;
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let (x, y, width, height) = compute_centered_rect(screen_w, screen_h);
+    let (x, y, width, height) = if is_silent {
+        (-32000, -32000, 320, 240)
+    } else {
+        compute_centered_rect(screen_w, screen_h)
+    };
 
     let (class_str, title_str, start_url, poll_ms) = match target {
         LoginTarget::Google => (
@@ -460,6 +530,12 @@ fn run_webview2_login_inner(
             "YouRust — Đăng nhập tài khoản nghe nhạc",
             LOGIN_URL,
             POLL_INTERVAL_MS,
+        ),
+        LoginTarget::GoogleSilentRefresh => (
+            "YouRustWebViewSilentRefreshWindow",
+            "YouRust",
+            YTM_HOME_URL,
+            SILENT_POLL_INTERVAL_MS,
         ),
         LoginTarget::Spotify => (
             "YouRustSpotifyWebViewLoginWindow",
@@ -489,12 +565,18 @@ fn run_webview2_login_inner(
         RegisterClassW(&wc);
     }
 
+    let (ex_style, style) = if is_silent {
+        (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP)
+    } else {
+        (WINDOW_EX_STYLE::default(), WS_OVERLAPPEDWINDOW | WS_VISIBLE)
+    };
+
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            ex_style,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            style,
             x,
             y,
             width,
@@ -510,6 +592,7 @@ fn run_webview2_login_inner(
     let state_rc = Rc::new(RefCell::new(LoginWindowState {
         target,
         hwnd,
+        deadline: is_silent.then(|| Instant::now() + SILENT_REFRESH_TIMEOUT),
         ..Default::default()
     }));
 
@@ -518,12 +601,13 @@ fn run_webview2_login_inner(
     });
 
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
-        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, width, height, SWP_SHOWWINDOW);
-        let _ = UpdateWindow(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        if !is_silent {
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, x, y, width, height, SWP_SHOWWINDOW);
+            let _ = UpdateWindow(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
         SetTimer(hwnd, POLL_TIMER_ID, poll_ms, None);
     }
 
@@ -637,6 +721,16 @@ fn run_webview2_login_inner(
             }
             debug!(
                 "captured {} relevant login cookies",
+                st.latest_cookies.len()
+            );
+            Ok((st.latest_cookies.clone(), None))
+        }
+        LoginTarget::GoogleSilentRefresh => {
+            if st.aborted || !has_youtube_login_cookies(&st.latest_cookies) {
+                return Err(AuthError::NotCompleted);
+            }
+            debug!(
+                "silently refreshed {} relevant login cookies",
                 st.latest_cookies.len()
             );
             Ok((st.latest_cookies.clone(), None))

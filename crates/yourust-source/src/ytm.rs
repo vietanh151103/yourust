@@ -18,8 +18,11 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
+
+type CookieRotateHook = Arc<dyn Fn(&[String]) + Send + Sync>;
+type AuthRefresher = Arc<dyn Fn(&str) -> Option<AuthCookies> + Send + Sync>;
 
 const SEARCH_URL: &str = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 const SUGGEST_URL: &str =
@@ -85,6 +88,8 @@ pub struct YtmClient<T: HttpTransport> {
     auth_epoch: AtomicU64,
     page_id: RwLock<Option<String>>,
     locale: RwLock<(String, String)>,
+    on_cookie_rotate: RwLock<Option<CookieRotateHook>>,
+    auth_refresher: RwLock<Option<AuthRefresher>>,
 }
 
 #[cfg(windows)]
@@ -116,6 +121,85 @@ impl<T: HttpTransport> YtmClient<T> {
             auth_epoch: AtomicU64::new(0),
             page_id: RwLock::new(None),
             locale: RwLock::new(("en".to_string(), "US".to_string())),
+            on_cookie_rotate: RwLock::new(None),
+            auth_refresher: RwLock::new(None),
+        }
+    }
+
+    /// Registers a hook called whenever an authenticated response rotates `Set-Cookie` headers.
+    pub fn set_cookie_rotate_hook(&self, hook: Option<CookieRotateHook>) {
+        let mut guard = match self.on_cookie_rotate.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = hook;
+    }
+
+    /// Registers a hook invoked once when an authenticated request receives HTTP 401 or
+    /// `loggedOut: true`, receiving the failed `Cookie` header snapshot.
+    pub fn set_auth_refresher(&self, refresher: Option<AuthRefresher>) {
+        let mut guard = match self.auth_refresher.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = refresher;
+    }
+
+    /// Returns a snapshot of the current authenticated cookies, if any.
+    pub fn auth_cookies(&self) -> Option<AuthCookies> {
+        self.auth_snapshot()
+    }
+
+    /// Merges rotated `Set-Cookie` headers in place without bumping `auth_epoch`, and notifies
+    /// the registered cookie rotation hook if any cookie changed.
+    pub fn update_rotated_cookies(&self, set_cookies: &[String]) -> Option<AuthCookies> {
+        if set_cookies.is_empty() {
+            return None;
+        }
+        let updated = {
+            let mut guard = match self.auth.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let current = guard.as_ref()?;
+            let next = current.apply_set_cookies(set_cookies)?;
+            *guard = Some(next.clone());
+            next
+        };
+        let hook = match self.on_cookie_rotate.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(cb) = hook {
+            cb(set_cookies);
+        }
+        Some(updated)
+    }
+
+    fn try_refresh_auth(&self, failed_auth: Option<&AuthCookies>) -> Option<AuthCookies> {
+        let failed = failed_auth?;
+        let refresher = match self.auth_refresher.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }?;
+        refresher(failed.cookie_header())
+    }
+
+    /// Checks whether the current cookies actually yield a signed-in account menu without
+    /// triggering the refresh hook or caching the result.
+    pub fn probe_authenticated_account(&self) -> Result<bool, SourceError> {
+        if !self.is_authenticated() {
+            return Ok(false);
+        }
+        let payload = json!({
+            "context": self.innertube_context(),
+            "deviceTheme": "DEVICE_THEME_SUPPORTED",
+            "userInterfaceTheme": "USER_INTERFACE_THEME_DARK",
+        });
+        match self.post_innertube_raw(ACCOUNT_MENU_URL, &payload, &self.limiter, true, false) {
+            Ok(root) => Ok(!is_logged_out_response(&root) && parse_account_info(&root).is_some()),
+            Err(SourceError::AuthRequired) => Ok(false),
+            Err(err) => Err(err),
         }
     }
 
@@ -455,7 +539,7 @@ impl<T: HttpTransport> YtmClient<T> {
     }
 
     fn post_innertube(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
-        self.post_innertube_raw(url, payload, &self.limiter, true)
+        self.post_innertube_raw(url, payload, &self.limiter, true, true)
     }
 
     fn post_innertube_public(&self, url: &str, payload: &Value) -> Result<Value, SourceError> {
@@ -468,12 +552,12 @@ impl<T: HttpTransport> YtmClient<T> {
         payload: &Value,
         limiter: &RateLimiter,
     ) -> Result<Value, SourceError> {
-        match self.post_innertube_raw(url, payload, limiter, true) {
+        match self.post_innertube_raw(url, payload, limiter, true, true) {
             Err(SourceError::AuthRequired) if self.auth_snapshot().is_some() => {
                 warn!(
                     "InnerTube returned HTTP 401 for public endpoint {url}; retrying without auth"
                 );
-                self.post_innertube_raw(url, payload, limiter, false)
+                self.post_innertube_raw(url, payload, limiter, false, false)
             }
             other => other,
         }
@@ -485,6 +569,7 @@ impl<T: HttpTransport> YtmClient<T> {
         payload: &Value,
         limiter: &RateLimiter,
         with_auth: bool,
+        allow_refresh: bool,
     ) -> Result<Value, SourceError> {
         limiter.acquire();
 
@@ -499,16 +584,19 @@ impl<T: HttpTransport> YtmClient<T> {
             ("Accept-Language", accept_lang),
         ];
 
-        if with_auth {
-            if let Some(auth) = self.auth_snapshot() {
-                header_owned.push(("Cookie", auth.cookie_header().to_string()));
-                header_owned.push(("X-Goog-AuthUser", "0".to_string()));
-                if let Some(pid) = self.page_id() {
-                    header_owned.push(("X-Goog-PageId", pid));
-                }
-                if let Some(sapi_hdr) = auth.current_sapisidhash(ORIGIN) {
-                    header_owned.push(("Authorization", sapi_hdr));
-                }
+        let used_auth = if with_auth {
+            self.auth_snapshot()
+        } else {
+            None
+        };
+        if let Some(ref auth) = used_auth {
+            header_owned.push(("Cookie", auth.cookie_header().to_string()));
+            header_owned.push(("X-Goog-AuthUser", "0".to_string()));
+            if let Some(pid) = self.page_id() {
+                header_owned.push(("X-Goog-PageId", pid));
+            }
+            if let Some(sapi_hdr) = auth.current_sapisidhash(ORIGIN) {
+                header_owned.push(("Authorization", sapi_hdr));
             }
         }
 
@@ -524,13 +612,43 @@ impl<T: HttpTransport> YtmClient<T> {
         } else {
             serde_json::to_string(payload)?
         };
-        let resp = self.transport.post_json(url, &headers, &body)?;
-        check_response_safety(resp.status, &resp.body)?;
-        let parsed: Value = serde_json::from_str(&resp.body)?;
+        let resp =
+            self.transport
+                .send_request("POST", url, &headers, Some(body.as_bytes()), true)?;
+        if with_auth && !resp.set_cookies.is_empty() {
+            let _ = self.update_rotated_cookies(&resp.set_cookies);
+        }
+        let resp_body = String::from_utf8_lossy(&resp.bytes);
+        if let Err(err) = check_response_safety(resp.status, &resp_body) {
+            if matches!(err, SourceError::AuthRequired)
+                && with_auth
+                && allow_refresh
+                && self.try_refresh_auth(used_auth.as_ref()).is_some()
+            {
+                return self.post_innertube_raw(url, payload, limiter, true, false);
+            }
+            return Err(err);
+        }
+        let parsed: Value = serde_json::from_str(&resp_body)?;
+        if with_auth && used_auth.is_some() && is_logged_out_response(&parsed) {
+            if allow_refresh && self.try_refresh_auth(used_auth.as_ref()).is_some() {
+                return self.post_innertube_raw(url, payload, limiter, true, false);
+            }
+            return Err(SourceError::AuthRequired);
+        }
         Ok(parsed)
     }
 
     fn post_youtube_web(&self, endpoint: &str, extra_body: &Value) -> Result<Value, SourceError> {
+        self.post_youtube_web_inner(endpoint, extra_body, true)
+    }
+
+    fn post_youtube_web_inner(
+        &self,
+        endpoint: &str,
+        extra_body: &Value,
+        allow_refresh: bool,
+    ) -> Result<Value, SourceError> {
         self.limiter.acquire();
 
         let (hl, gl) = self.locale();
@@ -547,7 +665,8 @@ impl<T: HttpTransport> YtmClient<T> {
             ("Accept-Language", accept_lang),
         ];
 
-        let active_page_id = if let Some(auth) = self.auth_snapshot() {
+        let used_auth = self.auth_snapshot();
+        let active_page_id = if let Some(ref auth) = used_auth {
             header_owned.push(("Cookie", auth.cookie_header().to_string()));
             header_owned.push(("X-Goog-AuthUser", "0".to_string()));
             let pid = self.page_id();
@@ -582,9 +701,30 @@ impl<T: HttpTransport> YtmClient<T> {
         let headers: Vec<(&str, &str)> =
             header_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let body = serde_json::to_string(&Value::Object(payload_map))?;
-        let resp = self.transport.post_json(&url, &headers, &body)?;
-        check_response_safety(resp.status, &resp.body)?;
-        let parsed: Value = serde_json::from_str(&resp.body)?;
+        let resp =
+            self.transport
+                .send_request("POST", &url, &headers, Some(body.as_bytes()), true)?;
+        if used_auth.is_some() && !resp.set_cookies.is_empty() {
+            let _ = self.update_rotated_cookies(&resp.set_cookies);
+        }
+        let resp_body = String::from_utf8_lossy(&resp.bytes);
+        if let Err(err) = check_response_safety(resp.status, &resp_body) {
+            if matches!(err, SourceError::AuthRequired)
+                && used_auth.is_some()
+                && allow_refresh
+                && self.try_refresh_auth(used_auth.as_ref()).is_some()
+            {
+                return self.post_youtube_web_inner(endpoint, extra_body, false);
+            }
+            return Err(err);
+        }
+        let parsed: Value = serde_json::from_str(&resp_body)?;
+        if used_auth.is_some() && is_logged_out_response(&parsed) {
+            if allow_refresh && self.try_refresh_auth(used_auth.as_ref()).is_some() {
+                return self.post_youtube_web_inner(endpoint, extra_body, false);
+            }
+            return Err(SourceError::AuthRequired);
+        }
         Ok(parsed)
     }
 
@@ -2640,6 +2780,12 @@ fn normalize_playlist_browse_id(raw: &str) -> String {
     } else {
         format!("VL{raw}")
     }
+}
+
+fn is_logged_out_response(root: &Value) -> bool {
+    root.pointer("/responseContext/mainAppWebResponseContext/loggedOut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn check_response_safety(status: u16, body: &str) -> Result<(), SourceError> {
@@ -8562,5 +8708,184 @@ mod tests {
         assert_eq!(client.transport.captured.lock().expect("lock").len(), 1);
 
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn set_cookie_rotation_updates_next_request_and_notifies_hook() {
+        use crate::http::HttpFullResponse;
+
+        struct RotatingTransport {
+            responses: Mutex<VecDeque<HttpFullResponse>>,
+            headers: Mutex<Vec<Vec<(String, String)>>>,
+        }
+
+        impl HttpTransport for RotatingTransport {
+            fn post_json(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+                _body: &str,
+            ) -> Result<HttpResponse, SourceError> {
+                Err(SourceError::Http("unused".to_string()))
+            }
+
+            fn get_bytes(
+                &self,
+                _url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<HttpBytesResponse, SourceError> {
+                Err(SourceError::Http("unused".to_string()))
+            }
+
+            fn send_request(
+                &self,
+                _method: &str,
+                _url: &str,
+                headers: &[(&str, &str)],
+                _body: Option<&[u8]>,
+                _disable_auto_cookies: bool,
+            ) -> Result<HttpFullResponse, SourceError> {
+                self.headers.lock().expect("lock").push(
+                    headers
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                );
+                self.responses
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .ok_or_else(|| SourceError::Http("no mock response".to_string()))
+            }
+        }
+
+        let cache_dir = temp_cache_dir("ytm-cookie-rotate");
+        let transport = RotatingTransport {
+            responses: Mutex::new(VecDeque::from(vec![
+                HttpFullResponse {
+                    status: 200,
+                    bytes: br#"{}"#.to_vec(),
+                    set_cookies: vec![
+                        "__Secure-1PSIDTS=rotated_ts; Domain=.youtube.com; Path=/; Secure"
+                            .to_string(),
+                    ],
+                },
+                HttpFullResponse {
+                    status: 200,
+                    bytes: br#"{}"#.to_vec(),
+                    set_cookies: Vec::new(),
+                },
+            ])),
+            headers: Mutex::new(Vec::new()),
+        };
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let netscape = "\
+.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tS0
+.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-1PSIDTS\tinitial_ts
+";
+        client.set_auth_cookies(AuthCookies::from_netscape_text(netscape));
+        let hook_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hook_c = hook_seen.clone();
+        client.set_cookie_rotate_hook(Some(Arc::new(move |cookies| {
+            hook_c.lock().expect("lock").extend_from_slice(cookies);
+        })));
+
+        let _ = client.post_innertube(ACCOUNT_MENU_URL, &json!({}));
+        let _ = client.post_innertube(ACCOUNT_MENU_URL, &json!({}));
+
+        assert_eq!(hook_seen.lock().expect("lock").len(), 1);
+        let captured = client.transport.headers.lock().expect("lock");
+        assert_eq!(captured.len(), 2);
+        let second_cookie = captured[1]
+            .iter()
+            .find(|(k, _)| k == "Cookie")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(second_cookie.contains("__Secure-1PSIDTS=rotated_ts"));
+        assert!(!second_cookie.contains("initial_ts"));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn logged_out_http_200_triggers_refresher_once_and_retries() {
+        let cache_dir = temp_cache_dir("ytm-logged-out-refresh");
+        let logged_out_body = json!({
+            "responseContext": {
+                "mainAppWebResponseContext": { "loggedOut": true }
+            }
+        })
+        .to_string();
+        let signed_in_body = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": { "runs": [{ "text": "Refreshed User" }] }
+                                }
+                            }
+                        }
+                    }
+                }
+            }]
+        })
+        .to_string();
+
+        // Case 1: refresher succeeds -> retry returns account info
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: logged_out_body.clone(),
+            },
+            HttpResponse {
+                status: 200,
+                body: signed_in_body,
+            },
+        ]);
+        let client = Arc::new(YtmClient::with_transport(
+            transport,
+            &cache_dir,
+            Duration::ZERO,
+        ));
+        let old_netscape = ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tOLD\n";
+        let fresh_auth =
+            AuthCookies::from_netscape_text(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tFRESH\n")
+                .expect("fresh");
+        client.set_auth_cookies(AuthCookies::from_netscape_text(old_netscape));
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_c = calls.clone();
+        let client_weak = Arc::downgrade(&client);
+        let fresh_c = fresh_auth.clone();
+        client.set_auth_refresher(Some(Arc::new(move |_| {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+            if let Some(c) = client_weak.upgrade() {
+                c.set_auth_cookies(Some(fresh_c.clone()));
+            }
+            Some(fresh_c.clone())
+        })));
+
+        let info = client
+            .get_account_info()
+            .expect("should succeed after refresh")
+            .expect("some account");
+        assert_eq!(info.name.as_deref(), Some("Refreshed User"));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Case 2: refresher returns None -> AuthRequired
+        let cache_dir2 = temp_cache_dir("ytm-logged-out-fail");
+        let transport2 = MockTransport::with_posts(vec![HttpResponse {
+            status: 200,
+            body: logged_out_body,
+        }]);
+        let client2 = YtmClient::with_transport(transport2, &cache_dir2, Duration::ZERO);
+        client2.set_auth_cookies(AuthCookies::from_netscape_text(old_netscape));
+        client2.set_auth_refresher(Some(Arc::new(|_| None)));
+        let err = client2.get_account_info().expect_err("should fail");
+        assert!(matches!(err, SourceError::AuthRequired));
+
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&cache_dir2);
     }
 }

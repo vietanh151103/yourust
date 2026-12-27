@@ -2,6 +2,19 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [2.3.1] - 2026-12-27
+
+### Fixed
+- **Stay signed in across restarts (`EGUI-46`):** the YouTube Music session no longer silently dies while the app keeps showing a stale avatar.
+  - Rotated `Set-Cookie` values (`__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`) are now captured from InnerTube and `WEB_REMIX` responses and saved back to the encrypted session store.
+  - Only `youtube.com` / `music.youtube.com` cookies are sent to YouTube Music (no more `.google.com` cookies leaking into requests), and expired cookies are skipped.
+  - The app-private WebView2 profile is kept after sign-in (the browser process still closes) so Google can renew the session; it is removed on sign-out. A hidden, off-screen WebView2 refresh runs when a request comes back signed-out.
+  - A `loggedOut: true` reply (HTTP 200) is now detected. If the session cannot be renewed, YouRust signs out and clears the cached avatar instead of showing a signed-in state that no longer works.
+  - Note: accounts signed in before this version have no kept WebView2 profile; sign in once more to benefit from the silent refresh.
+
+### Windows x64
+- Download the [installer](https://github.com/vietanh151103/yourust/releases/download/v2.3.1/YouRust-Setup-x64.exe) and its [SHA-256 checksum](https://github.com/vietanh151103/yourust/releases/download/v2.3.1/YouRust-Setup-x64.sha256.txt).
+
 ## [2.3.0] - 2026-12-26
 
 ### Added
