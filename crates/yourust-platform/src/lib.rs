@@ -19,8 +19,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use cookies::{
-    apply_set_cookies_to_netscape, format_netscape_cookie_file, has_youtube_login_cookies,
-    is_relevant_domain, parse_manual_cookies, NetscapeCookie, TempCookieFile,
+    apply_set_cookies_to_netscape, cleanup_stale_temp_cookie_files, format_netscape_cookie_file,
+    has_youtube_login_cookies, is_relevant_domain, parse_manual_cookies, NetscapeCookie,
+    TempCookieFile,
 };
 pub use credentials::{
     protect_bytes, unprotect_bytes, SessionStatus, SessionStore, StorageBackend, CREDENTIAL_TARGET,

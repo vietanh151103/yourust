@@ -12,7 +12,7 @@ use crossbeam_channel::Sender;
 use tokio::runtime::Runtime;
 use yourust_lyrics::{LyricFormat, LyricsDocument, LyricsProvider, LyricsService, TrackQuery};
 use yourust_platform::{
-    AppPaths, SessionStore, TempCookieFile,
+    AppPaths, SessionStore,
     cookies::{format_netscape_cookie_file, parse_manual_cookies},
 };
 use yourust_source::{
@@ -966,10 +966,8 @@ pub struct Backend {
     lyric_order: Arc<Mutex<Vec<(Provider, bool)>>>,
     lyric_pins: Arc<Mutex<HashMap<String, Provider>>>,
     sessions: Arc<SessionStore>,
-    cookie_data_dir: PathBuf,
     cookie_jar: Arc<Mutex<Option<String>>>,
     refresh_state: Arc<Mutex<Option<Instant>>>,
-    cookie_guard: Arc<Mutex<Option<TempCookieFile>>>,
     track_cache: Arc<Mutex<HashMap<String, Track>>>,
     video_stream_cache: Arc<Mutex<HashMap<(String, u32), (innertube::VideoStream, Instant)>>>,
     home_epoch: Arc<AtomicU64>,
@@ -1045,27 +1043,25 @@ impl Backend {
         let stream_client = crate::audio::shared_stream_client();
         stream_client.set_js_cache_dir(Some(app_paths.cache_dir.join("player-js")));
 
-        let saved_page_id = load_saved_page_id(&storage);
-        let mut cookie_guard = None;
-        let mut initial_jar = None;
-        if let Ok(Some((netscape, _))) = sessions.load_netscape_cookies() {
-            if let Some(auth) = AuthCookies::from_netscape_text(&netscape) {
-                ytm.set_auth_cookies(Some(auth.clone()));
-                ytm.set_page_id(saved_page_id.clone());
-                stream_client.set_page_id(saved_page_id);
-                stream_client.set_auth_cookies(Some(auth));
-                initial_jar = Some(netscape.clone());
-            }
-            if let Ok(guard) = TempCookieFile::create(&app_paths.data_dir, &netscape) {
-                audio.send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
-                cookie_guard = Some(guard);
-            }
+        let cleaned = yourust_platform::cleanup_stale_temp_cookie_files(&app_paths.data_dir);
+        if cleaned > 0 {
+            log::info!("removed {cleaned} stale temp cookie file(s)");
         }
 
-        let cookie_data_dir = app_paths.data_dir.clone();
+        let saved_page_id = load_saved_page_id(&storage);
+        let mut initial_jar = None;
+        if let Ok(Some((netscape, _))) = sessions.load_netscape_cookies()
+            && let Some(auth) = AuthCookies::from_netscape_text(&netscape)
+        {
+            ytm.set_auth_cookies(Some(auth.clone()));
+            ytm.set_page_id(saved_page_id.clone());
+            stream_client.set_page_id(saved_page_id);
+            stream_client.set_auth_cookies(Some(auth));
+            initial_jar = Some(netscape);
+        }
+
         let cookie_jar = Arc::new(Mutex::new(initial_jar));
         let refresh_state: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let cookie_guard = Arc::new(Mutex::new(cookie_guard));
 
         let api = Arc::new(ytmapi::Api::default());
         api.set_account_scope(ytm.account_scope());
@@ -1115,8 +1111,6 @@ impl Backend {
             let jar_c = cookie_jar.clone();
             let refresh_c = refresh_state.clone();
             let sessions_c = sessions.clone();
-            let guard_c = cookie_guard.clone();
-            let cookie_dir_c = cookie_data_dir.clone();
             let data_dir_c = storage.clone();
             let login_profile = storage.join("webview");
             let api_c = api.clone();
@@ -1173,14 +1167,6 @@ impl Backend {
                                 ytm_ref.set_auth_cookies(Some(auth.clone()));
                                 stream_ref.set_auth_cookies(Some(auth.clone()));
                                 audio_c.send(AudioCmd::ClearCache);
-                                if let Ok(guard) = TempCookieFile::create(&cookie_dir_c, &netscape)
-                                {
-                                    audio_c.send(AudioCmd::SetCookieFile(Some(
-                                        guard.path().to_path_buf(),
-                                    )));
-                                    *guard_c.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(guard);
-                                }
                                 if matches!(ytm_ref.probe_authenticated_account(), Ok(true)) {
                                     log::info!(
                                         "YouTube session refreshed silently via WebView2 DBSC"
@@ -1212,9 +1198,7 @@ impl Backend {
                 ytm_ref.set_auth_cookies(None);
                 stream_ref.set_auth_cookies(None);
                 api_c.set_account_scope(None);
-                audio_c.send(AudioCmd::SetCookieFile(None));
                 audio_c.send(AudioCmd::ClearCache);
-                *guard_c.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 api_c.bump_epoch();
                 let _ = tx_c.send(Resp::LoggedIn(false));
                 wake_c();
@@ -1246,10 +1230,8 @@ impl Backend {
             lyric_order: Arc::new(Mutex::new(Vec::new())),
             lyric_pins: Arc::new(Mutex::new(HashMap::new())),
             sessions,
-            cookie_data_dir,
             cookie_jar,
             refresh_state,
-            cookie_guard,
             track_cache: Arc::new(Mutex::new(HashMap::new())),
             video_stream_cache: Arc::new(Mutex::new(HashMap::new())),
             home_epoch: Arc::new(AtomicU64::new(0)),
@@ -2767,11 +2749,6 @@ impl Backend {
                 self.stream_client.set_auth_cookies(Some(auth));
                 self.api.set_account_scope(self.ytm.account_scope());
                 self.audio.send(AudioCmd::ClearCache);
-                if let Ok(guard) = TempCookieFile::create(&self.cookie_data_dir, &netscape) {
-                    self.audio
-                        .send(AudioCmd::SetCookieFile(Some(guard.path().to_path_buf())));
-                    *self.cookie_guard.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
-                }
                 self.api.bump_epoch();
                 Ok(Some(Resp::LoggedIn(true)))
             }
@@ -2790,9 +2767,7 @@ impl Backend {
                 self.ytm.set_auth_cookies(None);
                 self.stream_client.set_auth_cookies(None);
                 self.api.set_account_scope(None);
-                self.audio.send(AudioCmd::SetCookieFile(None));
                 self.audio.send(AudioCmd::ClearCache);
-                *self.cookie_guard.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.api.bump_epoch();
                 Ok(Some(Resp::LoggedIn(false)))
             }

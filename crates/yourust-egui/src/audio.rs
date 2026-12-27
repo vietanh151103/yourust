@@ -1,6 +1,5 @@
 //! Native Windows Media Foundation AAC + WASAPI audio engine.
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -40,7 +39,6 @@ pub enum AudioCmd {
         at: Duration,
     },
     Prefetch(Vec<String>),
-    SetCookieFile(Option<PathBuf>),
     SetHighQuality(bool),
     ClearCache,
     ClearNext,
@@ -506,14 +504,6 @@ fn extract_youtube_video_id(input: &str) -> Option<String> {
     None
 }
 
-fn sync_stream_client_cookies(cookie_file: Option<&Path>) {
-    let auth = cookie_file.and_then(|p| {
-        let text = std::fs::read_to_string(p).ok()?;
-        AuthCookies::from_netscape_text(&text)
-    });
-    shared_stream_client().set_auth_cookies(auth);
-}
-
 pub fn spawn(
     volume: f32,
     log_volume: bool,
@@ -545,15 +535,12 @@ pub fn spawn(
             }
             shared_stream_client()
                 .set_page_id(crate::backend::load_saved_page_id(&crate::data_dir()));
-            let temp_cookie_guard = paths.and_then(|p| {
+            let initial_auth = paths.as_ref().and_then(|p| {
                 let store = yourust_platform::SessionStore::new(&p.data_dir);
-                if let Ok(Some((netscape, _))) = store.load_netscape_cookies() {
-                    yourust_platform::TempCookieFile::create(&p.data_dir, &netscape).ok()
-                } else {
-                    None
-                }
+                let (netscape, _) = store.load_netscape_cookies().ok()??;
+                AuthCookies::from_netscape_text(&netscape)
             });
-            sync_stream_client_cookies(temp_cookie_guard.as_ref().map(|c| c.path()));
+            shared_stream_client().set_auth_cookies(initial_auth);
 
             // Dedicated single-thread background prefetcher warming fMP4 audio+video caches.
             let (prefetch_tx, prefetch_rx) = unbounded::<Vec<String>>();
@@ -624,13 +611,6 @@ pub fn spawn(
                         }
                         AudioCmd::Prefetch(urls) => {
                             let _ = prefetch_tx.send(urls);
-                        }
-                        AudioCmd::SetCookieFile(path) => {
-                            sync_stream_client_cookies(path.as_deref());
-                            #[cfg(windows)]
-                            if let Some(ref engine) = native {
-                                engine.clear_cache();
-                            }
                         }
                         AudioCmd::SetHighQuality(on) => {
                             shared_stream_client().set_high_quality(on);

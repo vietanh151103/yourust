@@ -381,6 +381,32 @@ impl Drop for TempCookieFile {
     }
 }
 
+/// Overwrites and deletes any leftover `temp-cookies-*.txt` files inside `data_dir`.
+///
+/// Only scans `data_dir` itself (non-recursive) and never touches encrypted session files.
+pub fn cleanup_stale_temp_cookie_files(data_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("temp-cookies-") && name.ends_with(".txt") {
+            secure_delete_file(&path);
+            if !path.exists() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
 /// Overwrites a file with zeros before unlinking it.
 pub fn secure_delete_file(path: &Path) {
     if !path.exists() {
@@ -490,5 +516,35 @@ mod tests {
             &["SIDCC=fresh; Domain=.youtube.com; Path=/".to_string()],
         )
         .is_none());
+    }
+
+    #[test]
+    fn cleanup_stale_temp_cookie_files_removes_only_temp_cookies() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join("platform-cleanup-temp-cookies");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let stale1 = dir.join("temp-cookies-111.txt");
+        let stale2 = dir.join("temp-cookies-222.txt");
+        let keep_dpapi = dir.join("session.dpapi");
+        let keep_other = dir.join("config.toml");
+        fs::write(&stale1, "secret1").expect("write stale1");
+        fs::write(&stale2, "secret2").expect("write stale2");
+        fs::write(&keep_dpapi, "encrypted").expect("write dpapi");
+        fs::write(&keep_other, "cfg").expect("write cfg");
+
+        let removed = cleanup_stale_temp_cookie_files(&dir);
+        assert_eq!(removed, 2);
+        assert!(!stale1.exists());
+        assert!(!stale2.exists());
+        assert!(keep_dpapi.is_file());
+        assert!(keep_other.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
