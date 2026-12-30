@@ -359,13 +359,21 @@ impl TempCookieFile {
     pub fn create(data_dir: &Path, netscape_content: &str) -> Result<Self, AuthError> {
         fs::create_dir_all(data_dir)?;
         let path = data_dir.join(format!("temp-cookies-{}.txt", std::process::id()));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
         file.write_all(netscape_content.as_bytes())?;
         file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
         Ok(Self { path })
     }
 

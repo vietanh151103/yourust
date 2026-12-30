@@ -11,9 +11,14 @@ pub mod ytm;
 
 pub use auth::AuthCookies;
 pub use cache::DiskCache;
+#[cfg(not(windows))]
+pub use http::UreqTransport;
 #[cfg(windows)]
 pub use http::WinHttpTransport;
-pub use http::{HttpBytesResponse, HttpFullResponse, HttpResponse, HttpTransport};
+pub use http::{
+    parse_content_range_total, DefaultHttpTransport, HttpBytesResponse, HttpFullResponse,
+    HttpResponse, HttpStreamMeta, HttpTransport,
+};
 pub use model::{
     select_thumbnail, AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary,
     ArtistDetail, ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,

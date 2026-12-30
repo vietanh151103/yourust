@@ -92,12 +92,11 @@ pub struct YtmClient<T: HttpTransport> {
     auth_refresher: RwLock<Option<AuthRefresher>>,
 }
 
-#[cfg(windows)]
-impl YtmClient<crate::http::WinHttpTransport> {
-    /// Creates a production client using Windows WinHTTP, a disk cache, and a 1 req/sec limiter.
+impl YtmClient<crate::http::DefaultHttpTransport> {
+    /// Creates a production client using the platform default HTTP transport, disk cache, and rate limiter.
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self::with_transport(
-            crate::http::WinHttpTransport::new(),
+            crate::http::DefaultHttpTransport::new(),
             cache_dir,
             DEFAULT_MIN_INTERVAL,
         )

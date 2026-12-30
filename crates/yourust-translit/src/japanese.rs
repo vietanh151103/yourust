@@ -96,6 +96,32 @@ pub fn resolve_dict_dir() -> PathBuf {
             return p.join("yourust").join("cache").join("lindera-ipadic");
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home);
+        if !p.as_os_str().is_empty() {
+            return p
+                .join("Library")
+                .join("Caches")
+                .join("yourust")
+                .join("lindera-ipadic");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg_cache) = std::env::var_os("XDG_CACHE_HOME") {
+            let p = PathBuf::from(xdg_cache);
+            if p.is_absolute() {
+                return p.join("yourust").join("lindera-ipadic");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home);
+            if !p.as_os_str().is_empty() {
+                return p.join(".cache").join("yourust").join("lindera-ipadic");
+            }
+        }
+    }
     std::env::temp_dir().join("yourust-lindera-ipadic")
 }
 
@@ -143,20 +169,17 @@ fn get_segmenter(needs_kanji: bool) -> Option<Arc<Segmenter>> {
         && AUTO_DOWNLOAD.load(Ordering::Relaxed)
         && !DOWNLOAD_FAILED.load(Ordering::Relaxed)
     {
-        #[cfg(windows)]
-        {
-            match download_and_extract_ipadic(&base_dir) {
-                Ok(found) => {
-                    log::info!(
-                        "downloaded lindera IPADIC dictionary to {}",
-                        found.display()
-                    );
-                    ready_dir = Some(found);
-                }
-                Err(err) => {
-                    log::warn!("failed to download lindera IPADIC dictionary: {err}");
-                    DOWNLOAD_FAILED.store(true, Ordering::Relaxed);
-                }
+        match download_and_extract_ipadic(&base_dir) {
+            Ok(found) => {
+                log::info!(
+                    "downloaded lindera IPADIC dictionary to {}",
+                    found.display()
+                );
+                ready_dir = Some(found);
+            }
+            Err(err) => {
+                log::warn!("failed to download lindera IPADIC dictionary: {err}");
+                DOWNLOAD_FAILED.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -350,11 +373,10 @@ pub fn extract_zip(zip_bytes: &[u8], dest_dir: &Path) -> Result<PathBuf, String>
         .ok_or_else(|| "extracted archive does not contain a valid lindera dictionary".to_string())
 }
 
-#[cfg(windows)]
 fn download_and_extract_ipadic(dest_dir: &Path) -> Result<PathBuf, String> {
     let url = ipadic_download_url();
     log::info!("downloading lindera IPADIC dictionary from {url}");
-    let bytes = download_bytes_winhttp(&url)?;
+    let bytes = download_bytes(&url)?;
 
     let parent = dest_dir
         .parent()
@@ -382,7 +404,6 @@ fn download_and_extract_ipadic(dest_dir: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "installed dictionary verification failed".to_string())
 }
 
-#[cfg(windows)]
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("mkdir {} failed: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("read_dir {} failed: {e}", src.display()))? {
@@ -396,6 +417,44 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
+    download_bytes_winhttp(url)
+}
+
+#[cfg(not(windows))]
+fn download_bytes(url: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::time::Duration;
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build();
+    let resp = match agent.get(url).set("User-Agent", "YouRust/2.3").call() {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(status, _)) => {
+            return Err(format!("HTTP {status} downloading IPADIC archive"));
+        }
+        Err(ureq::Error::Transport(e)) => {
+            return Err(format!("IPADIC download failed: {e}"));
+        }
+    };
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status} downloading IPADIC archive"));
+    }
+    let mut body = Vec::new();
+    resp.into_reader()
+        .take((MAX_ARCHIVE_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("read IPADIC archive failed: {e}"))?;
+    if body.len() > MAX_ARCHIVE_BYTES {
+        return Err("IPADIC archive exceeds maximum allowed size".to_string());
+    }
+    Ok(body)
 }
 
 #[cfg(windows)]

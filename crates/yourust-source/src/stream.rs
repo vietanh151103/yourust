@@ -223,22 +223,21 @@ pub struct InnerTubeStreamClient<T: HttpTransport> {
     js_solver: JsSolver,
     auth_stream_rejected: AtomicBool,
     visionos_audio_throttled: AtomicBool,
+    visionos_video_throttled: AtomicBool,
     on_cookie_rotate: RwLock<Option<CookieRotateHook>>,
 }
 
-#[cfg(windows)]
-impl Default for InnerTubeStreamClient<crate::http::WinHttpTransport> {
+impl Default for InnerTubeStreamClient<crate::http::DefaultHttpTransport> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(windows)]
-impl InnerTubeStreamClient<crate::http::WinHttpTransport> {
-    /// Creates a production stream client backed by Windows WinHTTP.
+impl InnerTubeStreamClient<crate::http::DefaultHttpTransport> {
+    /// Creates a production stream client backed by the platform default HTTP transport.
     pub fn new() -> Self {
         Self::with_transport(
-            crate::http::WinHttpTransport::new(),
+            crate::http::DefaultHttpTransport::new(),
             DEFAULT_STREAM_MIN_INTERVAL,
         )
     }
@@ -260,6 +259,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             js_solver: JsSolver::default(),
             auth_stream_rejected: AtomicBool::new(false),
             visionos_audio_throttled: AtomicBool::new(false),
+            visionos_video_throttled: AtomicBool::new(false),
             on_cookie_rotate: RwLock::new(None),
         }
     }
@@ -354,6 +354,8 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         self.auth_stream_rejected.store(false, Ordering::Relaxed);
         self.visionos_audio_throttled
             .store(false, Ordering::Relaxed);
+        self.visionos_video_throttled
+            .store(false, Ordering::Relaxed);
         self.audio_fmp4_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -379,6 +381,19 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.retain(|_, (_, list)| list.iter().any(|(_, s)| s.client_name != "VISIONOS"));
+    }
+
+    /// Remembers that `VISIONOS` video URLs get cut off (HTTP 403) so later resolves skip
+    /// that profile and evicts its cached video streams.
+    pub fn mark_visionos_video_throttled(&self) {
+        self.visionos_video_throttled.store(true, Ordering::Relaxed);
+        let mut guard = self.fmp4_cache.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, (_, list)| list.iter().any(|(_, s)| s.client_name != "VISIONOS"));
+    }
+
+    /// Returns whether `VISIONOS` video URLs have been marked as throttled (HTTP 403).
+    pub fn is_visionos_video_throttled(&self) -> bool {
+        self.visionos_video_throttled.load(Ordering::Relaxed)
     }
 
     fn auth_snapshot(&self) -> Option<AuthCookies> {
@@ -524,12 +539,22 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
     }
 
     fn cached_fmp4(&self, video_id: &str, max_height: u32) -> Option<VideoFmp4Stream> {
+        let throttled = self.visionos_video_throttled.load(Ordering::Relaxed);
         let now = Instant::now();
         let mut guard = self.fmp4_cache.lock().unwrap_or_else(|p| p.into_inner());
         guard.retain(|_, (exp, _)| *exp > now);
-        guard
-            .get(video_id)
-            .and_then(|(_, streams)| select_best_fmp4(streams, max_height))
+        guard.get(video_id).and_then(|(_, streams)| {
+            if throttled {
+                let kept: Vec<(u32, VideoFmp4Stream)> = streams
+                    .iter()
+                    .filter(|(_, s)| s.client_name != "VISIONOS")
+                    .cloned()
+                    .collect();
+                select_best_fmp4(&kept, max_height)
+            } else {
+                select_best_fmp4(streams, max_height)
+            }
+        })
     }
 
     fn cache_audio_fmp4_streams(
@@ -1253,7 +1278,29 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         video_id: &str,
         max_height: u32,
     ) -> Result<VideoFmp4Stream, SourceError> {
-        match self.resolve_video_fmp4_inner(video_id, max_height, false)? {
+        match self.resolve_video_fmp4_inner(video_id, max_height, false, &[])? {
+            ResolvedVideo::Fmp4(fmp4) => Ok(fmp4),
+            ResolvedVideo::Direct(_) => Err(SourceError::Parse(
+                "no fMP4 H.264 video stream available".to_string(),
+            )),
+        }
+    }
+
+    /// Re-resolves a fragmented MP4 H.264 video stream skipping every client in `skip_clients`.
+    pub fn resolve_video_fmp4_excluding(
+        &self,
+        video_id: &str,
+        max_height: u32,
+        skip_clients: &[&str],
+    ) -> Result<VideoFmp4Stream, SourceError> {
+        let trimmed = video_id.trim();
+        if !skip_clients.is_empty() && !trimmed.is_empty() {
+            self.fmp4_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(trimmed);
+        }
+        match self.resolve_video_fmp4_inner(video_id, max_height, false, skip_clients)? {
             ResolvedVideo::Fmp4(fmp4) => Ok(fmp4),
             ResolvedVideo::Direct(_) => Err(SourceError::Parse(
                 "no fMP4 H.264 video stream available".to_string(),
@@ -1268,7 +1315,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         video_id: &str,
         max_height: u32,
     ) -> Result<ResolvedVideo, SourceError> {
-        self.resolve_video_fmp4_inner(video_id, max_height, true)
+        self.resolve_video_fmp4_inner(video_id, max_height, true, &[])
     }
 
     fn resolve_video_fmp4_inner(
@@ -1276,6 +1323,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         video_id: &str,
         max_height: u32,
         allow_direct_fallback: bool,
+        skip_clients: &[&str],
     ) -> Result<ResolvedVideo, SourceError> {
         let trimmed = video_id.trim();
         if trimmed.is_empty() {
@@ -1286,15 +1334,23 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         if self.is_rate_limited() {
             return Err(SourceError::RateLimited);
         }
-        if let Some(cached) = self.cached_fmp4(trimmed, max_height) {
-            return Ok(ResolvedVideo::Fmp4(cached));
+        if skip_clients.is_empty() {
+            if let Some(cached) = self.cached_fmp4(trimmed, max_height) {
+                return Ok(ResolvedVideo::Fmp4(cached));
+            }
         }
 
+        let throttled_visionos = self.visionos_video_throttled.load(Ordering::Relaxed);
         let mut last_err: Option<SourceError> = None;
         let mut fallback_direct: Option<DirectStream> = None;
         let mut cached_visitor_data: Option<Option<String>> = None;
 
         for profile in &CLIENT_PROFILES {
+            if skip_clients.contains(&profile.client_name)
+                || (throttled_visionos && profile.client_name == "VISIONOS")
+            {
+                continue;
+            }
             let visitor_data = if profile.needs_visitor_data {
                 let fetched = match cached_visitor_data {
                     Some(ref cached) => cached.clone(),
@@ -1528,6 +1584,15 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             }
         }
 
+        let skip_clients: &[&str] = match kind {
+            StreamMediaKind::Audio if self.visionos_audio_throttled.load(Ordering::Relaxed) => {
+                &["VISIONOS"]
+            }
+            StreamMediaKind::Video if self.visionos_video_throttled.load(Ordering::Relaxed) => {
+                &["VISIONOS"]
+            }
+            _ => &[],
+        };
         match self.resolve_with_profiles(
             trimmed,
             kind,
@@ -1535,6 +1600,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
             max_height,
             None,
             &CLIENT_PROFILES,
+            skip_clients,
         ) {
             Ok(stream) => Ok(stream),
             Err(err @ (SourceError::RateLimited | SourceError::BlockedByChallenge(_))) => Err(err),
@@ -1542,6 +1608,7 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_with_profiles(
         &self,
         trimmed: &str,
@@ -1550,11 +1617,15 @@ impl<T: HttpTransport> InnerTubeStreamClient<T> {
         max_video_height: u32,
         auth: Option<&AuthCookies>,
         profiles: &[InnerTubeClientProfile],
+        skip_clients: &[&str],
     ) -> Result<DirectStream, SourceError> {
         let mut last_err: Option<SourceError> = None;
         let mut cached_visitor_data: Option<Option<String>> = None;
 
         for profile in profiles {
+            if skip_clients.contains(&profile.client_name) {
+                continue;
+            }
             let visitor_data = if profile.needs_visitor_data {
                 let fetched = match cached_visitor_data {
                     Some(ref cached) => cached.clone(),
@@ -4154,5 +4225,62 @@ https://rr1.googlevideo.com/videoplayback?epbp=1&id=bad
         assert!(bodies[0].contains("\"signatureTimestamp\":20512"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throttled_visionos_video_is_skipped_and_excluding_rotates_profiles() {
+        let visitor_resp = json!({
+            "responseContext": { "visitorData": "CgtUZXN0VmlzaXRvcg%3D%3D" }
+        });
+        let player_resp = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "lengthSeconds": "240" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 137,
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "bitrate": 2800000,
+                        "initRange": { "start": "0", "end": "740" },
+                        "indexRange": { "start": "741", "end": "1950" },
+                        "url": "https://rr1.googlevideo.com/videoplayback?itag=137"
+                    }
+                ]
+            }
+        });
+        let ok = |body: &Value| {
+            Ok(HttpResponse {
+                status: 200,
+                body: body.to_string(),
+            })
+        };
+        let transport = QueueMockTransport::new(vec![
+            ok(&visitor_resp),
+            ok(&player_resp),
+            ok(&player_resp),
+            ok(&player_resp),
+        ]);
+        let client = InnerTubeStreamClient::with_transport(transport, Duration::ZERO);
+        let first = client
+            .resolve_video_fmp4("VTHROTTLE1", 1080)
+            .expect("VISIONOS resolves first");
+        assert_eq!(first.client_name, "VISIONOS");
+        assert!(!client.is_visionos_video_throttled());
+
+        client.mark_visionos_video_throttled();
+        assert!(client.is_visionos_video_throttled());
+        let next = client
+            .resolve_video_fmp4("VTHROTTLE1", 1080)
+            .expect("another profile resolves once VISIONOS is throttled");
+        assert_ne!(next.client_name, "VISIONOS");
+
+        let excl = client
+            .resolve_video_fmp4_excluding("VTHROTTLE1", 1080, &["VISIONOS", next.client_name])
+            .expect("excluding two video profiles still resolves");
+        assert_ne!(excl.client_name, "VISIONOS");
+        assert_ne!(excl.client_name, next.client_name);
     }
 }

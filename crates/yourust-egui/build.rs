@@ -17,7 +17,11 @@ fn lastfm_key() {
     use std::hash::{BuildHasher, RandomState};
     println!("cargo:rerun-if-env-changed=YTM_LASTFM_API_KEY");
     println!("cargo:rerun-if-env-changed=YTM_LASTFM_API_SECRET");
-    let var = |name| std::env::var(name).map(|v| v.trim().to_owned()).unwrap_or_default();
+    let var = |name| {
+        std::env::var(name)
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_default()
+    };
     let (key, secret) = (var("YTM_LASTFM_API_KEY"), var("YTM_LASTFM_API_SECRET"));
     let out = if key.is_empty() || secret.is_empty() {
         "None".to_owned()
@@ -53,7 +57,10 @@ fn theme_presets() {
     for p in entries {
         println!("cargo:rerun-if-changed={}", p.display());
         let id = p.file_stem().unwrap().to_string_lossy();
-        out += &format!("    ({id:?}, include_str!({:?})),\n", p.display().to_string());
+        out += &format!(
+            "    ({id:?}, include_str!({:?})),\n",
+            p.display().to_string()
+        );
     }
     out += "]\n";
     std::fs::write(
@@ -95,8 +102,7 @@ fn theme_covers() {
 
 // Embed every language's files (locales/<lang>/*.ftl) as a table of language and texts.
 fn locales() {
-    let dir =
-        std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("locales");
+    let dir = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut langs: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()

@@ -3,8 +3,17 @@
 //! Talks only to the local Discord desktop client.
 
 use serde_json::{json, Value};
+#[cfg(windows)]
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+/// Platform-native IPC stream used by [`DiscordRpcClient::connect`].
+#[cfg(windows)]
+pub type IpcStream = File;
+/// Platform-native IPC stream used by [`DiscordRpcClient::connect`].
+#[cfg(unix)]
+pub type IpcStream = std::os::unix::net::UnixStream;
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -181,7 +190,8 @@ pub struct DiscordRpcClient<S: Read + Write> {
     nonce: u64,
 }
 
-impl DiscordRpcClient<File> {
+#[cfg(windows)]
+impl DiscordRpcClient<IpcStream> {
     /// Connects to the local Discord client (`\\.\pipe\discord-ipc-0..9`) and performs the handshake.
     pub fn connect(client_id: &str) -> io::Result<Self> {
         let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Discord is not running");
@@ -195,6 +205,64 @@ impl DiscordRpcClient<File> {
         }
         Err(last_err)
     }
+}
+
+#[cfg(unix)]
+impl DiscordRpcClient<IpcStream> {
+    /// Connects to the local Discord client over Unix domain sockets (native, Flatpak, or Snap).
+    pub fn connect(client_id: &str) -> io::Result<Self> {
+        let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Discord is not running");
+        for path in unix_ipc_candidate_paths() {
+            match IpcStream::connect(&path) {
+                Ok(stream) => return Self::with_stream(stream, client_id),
+                Err(err) if err.kind() != io::ErrorKind::NotFound => last_err = err,
+                Err(_) => {}
+            }
+        }
+        Err(last_err)
+    }
+}
+
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn unix_ipc_candidate_paths_from(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for sub in ["", "app/com.discordapp.Discord", "snap.discord"] {
+            let base = if sub.is_empty() {
+                dir.clone()
+            } else {
+                dir.join(sub)
+            };
+            for idx in 0..10 {
+                let candidate = base.join(format!("discord-ipc-{idx}"));
+                if !out.contains(&candidate) {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn unix_ipc_candidate_paths() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        if let Some(val) = std::env::var_os(key) {
+            let p = PathBuf::from(val);
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    let tmp = PathBuf::from("/tmp");
+    if !dirs.contains(&tmp) {
+        dirs.push(tmp);
+    }
+    unix_ipc_candidate_paths_from(&dirs)
 }
 
 impl<S: Read + Write> DiscordRpcClient<S> {
@@ -450,5 +518,22 @@ mod tests {
             written: Vec::new(),
         };
         assert!(DiscordRpcClient::with_stream(pipe, "bad").is_err());
+    }
+
+    #[test]
+    fn unix_ipc_candidates_cover_native_flatpak_and_snap_and_dedup() {
+        let dirs = vec![
+            PathBuf::from("/run/user/1000"),
+            PathBuf::new(),
+            PathBuf::from("/run/user/1000"),
+            PathBuf::from("/tmp"),
+        ];
+        let paths = unix_ipc_candidate_paths_from(&dirs);
+        assert_eq!(paths.len(), 2 * 3 * 10);
+        assert!(paths.contains(&PathBuf::from("/run/user/1000/discord-ipc-0")));
+        assert!(paths.contains(&PathBuf::from(
+            "/run/user/1000/app/com.discordapp.Discord/discord-ipc-9"
+        )));
+        assert!(paths.contains(&PathBuf::from("/tmp/snap.discord/discord-ipc-0")));
     }
 }

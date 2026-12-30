@@ -1,23 +1,83 @@
-//! Secure cookie persistence using Windows Credential Manager with DPAPI fallback.
+//! Secure cookie persistence using Windows Credential Manager / DPAPI on Windows
+//! and owner-only (`0o600`) private files on Unix until OS keychain integration is added.
 
 use crate::cookies::secure_delete_file;
 use crate::AuthError;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// Target identifier in Windows Credential Manager.
 pub const CREDENTIAL_TARGET: &str = "YouRust:youtube_music_session";
 /// Target identifier in Windows Credential Manager for Spotify Web Player `sp_dc` cookie.
 pub const SPOTIFY_CREDENTIAL_TARGET: &str = "YouRust:spotify_sp_dc";
+#[cfg(windows)]
 const LEGACY_SPOTIFY_OAUTH_TARGET: &str = "YouRust:spotify_oauth";
 /// Safe threshold below Windows Credential Manager's ~2.5 KB credential blob limit.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const CRED_MAX_SAFE_BYTES: usize = 2048;
+
+/// Versioned header for non-Windows private file envelopes (`0o600` owner-only storage).
+#[cfg_attr(not(any(not(windows), test)), allow(dead_code))]
+const PRIVATE_ENVELOPE_MAGIC: &[u8] = b"YRST_PRIV_V1\0";
+
+/// Writes `bytes` atomically to `path`, enforcing owner-only (`0o600` / `0o700`) permissions on Unix.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let existed = parent.exists();
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let _ = existed;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session.dat");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    if fs::rename(&tmp_path, path).is_err() {
+        let mut fallback = opts.open(path)?;
+        fallback.write_all(bytes)?;
+        fallback.sync_all()?;
+        secure_delete_file(&tmp_path);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
 
 /// Backend where the current session cookie jar is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageBackend {
     CredentialManager,
     DpapiFile,
+    PrivateFile,
 }
 
 impl StorageBackend {
@@ -25,6 +85,7 @@ impl StorageBackend {
         match self {
             Self::CredentialManager => "Credential Manager",
             Self::DpapiFile => "DPAPI",
+            Self::PrivateFile => "Private File (0600)",
         }
     }
 }
@@ -65,34 +126,40 @@ impl SessionStore {
         self.data_dir.join("session.dpapi")
     }
 
+    /// Path to the owner-only (`0o600`) session file used on non-Windows platforms.
+    pub fn private_file_path(&self) -> PathBuf {
+        self.data_dir.join("session.dat")
+    }
+
     /// Path to the isolated WebView2 user data directory.
     pub fn webview_dir(&self) -> PathBuf {
         self.data_dir.join("webview-login")
     }
 
-    /// Persists Netscape-formatted cookies into Credential Manager or DPAPI-encrypted file.
+    /// Persists Netscape-formatted cookies into Credential Manager / DPAPI (Windows) or a `0o600` file (Unix).
     pub fn save_netscape_cookies(&self, netscape_text: &str) -> Result<StorageBackend, AuthError> {
         self.save_secret(netscape_text)
     }
 
     pub fn save_secret(&self, value: &str) -> Result<StorageBackend, AuthError> {
-        let bytes = value.as_bytes();
-        if bytes.len() <= CRED_MAX_SAFE_BYTES {
-            cred_write_bytes(&self.target_name, bytes)?;
-            secure_delete_file(&self.dpapi_path());
-            Ok(StorageBackend::CredentialManager)
-        } else {
-            let encrypted = dpapi_protect(bytes)?;
-            fs::create_dir_all(&self.data_dir)?;
-            let dpapi_path = self.dpapi_path();
-            let tmp_path = self.data_dir.join("session.dpapi.tmp");
-            fs::write(&tmp_path, &encrypted)?;
-            if fs::rename(&tmp_path, &dpapi_path).is_err() {
-                fs::write(&dpapi_path, &encrypted)?;
-                secure_delete_file(&tmp_path);
+        #[cfg(windows)]
+        {
+            let bytes = value.as_bytes();
+            if bytes.len() <= CRED_MAX_SAFE_BYTES {
+                cred_write_bytes(&self.target_name, bytes)?;
+                secure_delete_file(&self.dpapi_path());
+                Ok(StorageBackend::CredentialManager)
+            } else {
+                let encrypted = dpapi_protect(bytes)?;
+                write_private_file(&self.dpapi_path(), &encrypted)?;
+                let _ = cred_delete(&self.target_name);
+                Ok(StorageBackend::DpapiFile)
             }
-            let _ = cred_delete(&self.target_name);
-            Ok(StorageBackend::DpapiFile)
+        }
+        #[cfg(not(windows))]
+        {
+            write_private_file(&self.private_file_path(), value.as_bytes())?;
+            Ok(StorageBackend::PrivateFile)
         }
     }
 
@@ -102,41 +169,69 @@ impl SessionStore {
     }
 
     pub fn load_secret(&self) -> Result<Option<(String, StorageBackend)>, AuthError> {
-        if let Some(raw) = cred_read_bytes(&self.target_name)? {
-            let text = String::from_utf8(raw)
-                .map_err(|e| AuthError::Storage(format!("stored cookie UTF-8 error: {e}")))?;
-            if !text.trim().is_empty() {
-                return Ok(Some((text, StorageBackend::CredentialManager)));
+        #[cfg(windows)]
+        {
+            if let Some(raw) = cred_read_bytes(&self.target_name)? {
+                let text = String::from_utf8(raw)
+                    .map_err(|e| AuthError::Storage(format!("stored cookie UTF-8 error: {e}")))?;
+                if !text.trim().is_empty() {
+                    return Ok(Some((text, StorageBackend::CredentialManager)));
+                }
             }
-        }
 
-        let dpapi_path = self.dpapi_path();
-        if dpapi_path.is_file() {
-            let cipher = fs::read(&dpapi_path)?;
-            let plain = dpapi_unprotect(&cipher)?;
-            let text = String::from_utf8(plain)
-                .map_err(|e| AuthError::Storage(format!("DPAPI cookie UTF-8 error: {e}")))?;
-            if !text.trim().is_empty() {
-                return Ok(Some((text, StorageBackend::DpapiFile)));
+            let dpapi_path = self.dpapi_path();
+            if dpapi_path.is_file() {
+                let cipher = fs::read(&dpapi_path)?;
+                let plain = dpapi_unprotect(&cipher)?;
+                let text = String::from_utf8(plain)
+                    .map_err(|e| AuthError::Storage(format!("DPAPI cookie UTF-8 error: {e}")))?;
+                if !text.trim().is_empty() {
+                    return Ok(Some((text, StorageBackend::DpapiFile)));
+                }
             }
-        }
 
-        Ok(None)
+            Ok(None)
+        }
+        #[cfg(not(windows))]
+        {
+            let path = self.private_file_path();
+            if path.is_file() {
+                let raw = fs::read(&path)?;
+                let text = String::from_utf8(raw)
+                    .map_err(|e| AuthError::Storage(format!("stored cookie UTF-8 error: {e}")))?;
+                if !text.trim().is_empty() {
+                    return Ok(Some((text, StorageBackend::PrivateFile)));
+                }
+            }
+            Ok(None)
+        }
     }
 
     /// Checks whether a persisted session exists without exposing cookie contents.
     pub fn status(&self) -> SessionStatus {
-        if cred_exists(&self.target_name) {
-            return SessionStatus {
-                signed_in: true,
-                backend: Some(StorageBackend::CredentialManager),
-            };
+        #[cfg(windows)]
+        {
+            if cred_exists(&self.target_name) {
+                return SessionStatus {
+                    signed_in: true,
+                    backend: Some(StorageBackend::CredentialManager),
+                };
+            }
+            if self.dpapi_path().is_file() {
+                return SessionStatus {
+                    signed_in: true,
+                    backend: Some(StorageBackend::DpapiFile),
+                };
+            }
         }
-        if self.dpapi_path().is_file() {
-            return SessionStatus {
-                signed_in: true,
-                backend: Some(StorageBackend::DpapiFile),
-            };
+        #[cfg(not(windows))]
+        {
+            if self.private_file_path().is_file() {
+                return SessionStatus {
+                    signed_in: true,
+                    backend: Some(StorageBackend::PrivateFile),
+                };
+            }
         }
         SessionStatus {
             signed_in: false,
@@ -144,19 +239,25 @@ impl SessionStore {
         }
     }
 
-    /// Deletes all persisted credentials, DPAPI blobs, temporary cookie files, and WebView2 data.
+    /// Deletes all persisted credentials, DPAPI/private blobs, temporary cookie files, and WebView2 data.
     pub fn clear_session(&self) -> Result<(), AuthError> {
-        cred_delete(&self.target_name)?;
-        if self.target_name == SPOTIFY_CREDENTIAL_TARGET {
-            let _ = cred_delete(LEGACY_SPOTIFY_OAUTH_TARGET);
+        #[cfg(windows)]
+        {
+            cred_delete(&self.target_name)?;
+            if self.target_name == SPOTIFY_CREDENTIAL_TARGET {
+                let _ = cred_delete(LEGACY_SPOTIFY_OAUTH_TARGET);
+            }
         }
         self.clear_local_files()
     }
 
-    /// Clears only local DPAPI, temporary cookie files, and WebView2 folder in `data_dir`.
+    /// Clears only local DPAPI/private files, temporary cookie files, and WebView2 folder in `data_dir`.
     pub fn clear_local_files(&self) -> Result<(), AuthError> {
         secure_delete_file(&self.dpapi_path());
         secure_delete_file(&self.data_dir.join("session.dpapi.tmp"));
+        secure_delete_file(&self.private_file_path());
+        secure_delete_file(&self.data_dir.join("session.dat.tmp"));
+        secure_delete_file(&self.data_dir.join(".session.dat.tmp"));
 
         if self.data_dir.is_dir() {
             for entry in fs::read_dir(&self.data_dir)? {
@@ -390,16 +491,33 @@ mod win_sec {
     }
 }
 
+#[cfg_attr(not(any(not(windows), test)), allow(dead_code))]
+fn encode_private_envelope(plain: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PRIVATE_ENVELOPE_MAGIC.len() + plain.len());
+    out.extend_from_slice(PRIVATE_ENVELOPE_MAGIC);
+    out.extend_from_slice(plain);
+    out
+}
+
+#[cfg_attr(not(any(not(windows), test)), allow(dead_code))]
+fn decode_private_envelope(data: &[u8]) -> Result<Vec<u8>, AuthError> {
+    let payload = data
+        .strip_prefix(PRIVATE_ENVELOPE_MAGIC)
+        .ok_or_else(|| AuthError::Storage("invalid private file envelope header".to_string()))?;
+    Ok(payload.to_vec())
+}
+
 #[cfg(not(windows))]
 mod win_sec {
+    use super::{decode_private_envelope, encode_private_envelope};
     use crate::AuthError;
 
-    pub fn dpapi_protect(_plain: &[u8]) -> Result<Vec<u8>, AuthError> {
-        Err(AuthError::Storage("DPAPI requires Windows".to_string()))
+    pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, AuthError> {
+        Ok(encode_private_envelope(plain))
     }
 
-    pub fn dpapi_unprotect(_cipher: &[u8]) -> Result<Vec<u8>, AuthError> {
-        Err(AuthError::Storage("DPAPI requires Windows".to_string()))
+    pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, AuthError> {
+        decode_private_envelope(cipher)
     }
 
     pub fn cred_write_bytes(_target: &str, _bytes: &[u8]) -> Result<(), AuthError> {
@@ -421,15 +539,16 @@ mod win_sec {
     }
 }
 
+#[cfg(windows)]
 use win_sec::{cred_delete, cred_exists, cred_read_bytes, cred_write_bytes};
 pub use win_sec::{dpapi_protect, dpapi_unprotect};
 
-/// Encrypts `plain` bytes for the current Windows user via DPAPI.
+/// Protects `plain` bytes for persistence (DPAPI on Windows; versioned envelope + `0o600` file on Unix).
 pub fn protect_bytes(plain: &[u8]) -> Result<Vec<u8>, AuthError> {
     dpapi_protect(plain)
 }
 
-/// Decrypts DPAPI-protected `cipher` bytes for the current Windows user.
+/// Unprotects bytes produced by [`protect_bytes`].
 pub fn unprotect_bytes(cipher: &[u8]) -> Result<Vec<u8>, AuthError> {
     dpapi_unprotect(cipher)
 }
@@ -439,6 +558,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    #[cfg(windows)]
     #[test]
     fn dpapi_roundtrip_encrypts_and_decrypts() {
         let plain =
@@ -462,14 +582,48 @@ mod tests {
 
         let store = SessionStore::new(&dir);
         fs::write(store.dpapi_path(), b"cipher-bytes").expect("write dpapi");
+        fs::write(store.private_file_path(), b"private-bytes").expect("write private");
         fs::write(dir.join("temp-cookies-1234.txt"), b"temp").expect("write temp");
         fs::create_dir_all(store.webview_dir()).expect("mkdir wv");
 
         store.clear_local_files().expect("clear local files");
         assert!(!store.dpapi_path().exists());
+        assert!(!store.private_file_path().exists());
         assert!(!dir.join("temp-cookies-1234.txt").exists());
         assert!(!store.webview_dir().exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_private_file_writes_atomically_and_replaces() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join("platform-write-private-unit");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("session.dat");
+
+        write_private_file(&path, b"first-payload").expect("write first");
+        assert_eq!(fs::read(&path).expect("read first"), b"first-payload");
+
+        write_private_file(&path, b"second-payload").expect("write second");
+        assert_eq!(fs::read(&path).expect("read second"), b"second-payload");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_envelope_roundtrips_and_rejects_bad_header() {
+        let raw = b"{\"user\":\"alice\",\"key\":\"dummy\"}";
+        let wrapped = encode_private_envelope(raw);
+        assert!(wrapped.starts_with(PRIVATE_ENVELOPE_MAGIC));
+        assert_eq!(
+            decode_private_envelope(&wrapped).expect("decode valid"),
+            raw
+        );
+        assert!(decode_private_envelope(b"BAD_HEADER").is_err());
     }
 }

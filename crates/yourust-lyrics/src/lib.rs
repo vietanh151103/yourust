@@ -20,9 +20,11 @@ pub mod yrc;
 pub use betterlyrics::BetterLyricsProvider;
 pub use binilyrics::BiniLyricsProvider;
 pub use cache::LyricsCache;
-pub use http::LyricsHttpClient;
+#[cfg(not(windows))]
+pub use http::UreqLyricsClient;
 #[cfg(windows)]
 pub use http::WinHttpLyricsClient;
+pub use http::{DefaultLyricsHttpClient, LyricsHttpClient};
 pub use krc::{decode_krc_bytes, parse_krc_bytes, parse_krc_text};
 pub use lrc::{parse_lrc, parse_plain_lyrics};
 pub use lrclib::LrclibProvider;

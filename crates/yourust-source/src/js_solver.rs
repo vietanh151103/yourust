@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     #[ignore = "live network check against public YouTube base.js"]
     fn live_youtube_base_js_preprocesses_caches_qjsbc_and_solves() {
-        let transport = crate::http::WinHttpTransport::new();
+        let transport = crate::http::DefaultHttpTransport::new();
         let cache_dir = std::env::var_os("LOCALAPPDATA")
             .map(|p| {
                 PathBuf::from(p)

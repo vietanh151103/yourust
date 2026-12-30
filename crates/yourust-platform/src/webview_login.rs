@@ -55,10 +55,18 @@ enum LoginTarget {
     Spotify,
 }
 
+/// Localized titles shown on the WebView2 sign-in window.
+#[derive(Debug, Clone)]
+pub struct LoginWindowTitles {
+    pub title: String,
+    pub signed_in_title: String,
+}
+
 #[derive(Default)]
 struct LoginWindowState {
     target: LoginTarget,
     hwnd: HWND,
+    titles: Option<LoginWindowTitles>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     latest_cookies: Vec<NetscapeCookie>,
@@ -265,7 +273,7 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
     let state_cb = Rc::clone(&state_rc);
     let handler = GetCookiesCompletedHandler::create(Box::new(move |result, list| {
         let mut should_destroy = false;
-        let mut new_title: Option<&str> = None;
+        let mut new_title: Option<String> = None;
 
         {
             let mut st = state_cb.borrow_mut();
@@ -282,9 +290,8 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
                                 }
                                 if logged_in && on_target_home {
                                     st.signed_in_polls += 1;
-                                    new_title = Some(
-                                        "YouRust — Đã đăng nhập! Đang lưu phiên và đóng cửa sổ...",
-                                    );
+                                    new_title =
+                                        st.titles.as_ref().map(|t| t.signed_in_title.clone());
                                     if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
                                         st.closing_after_capture = true;
                                         should_destroy = true;
@@ -311,9 +318,8 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
                                     st.spotify_sp_dc = Some(sp_dc);
                                     if on_target_home {
                                         st.signed_in_polls += 1;
-                                        new_title = Some(
-                                            "YouRust — Đã đăng nhập Spotify! Đang đóng cửa sổ...",
-                                        );
+                                        new_title =
+                                            st.titles.as_ref().map(|t| t.signed_in_title.clone());
                                         if st.signed_in_polls >= CONFIRM_POLLS_REQUIRED {
                                             st.closing_after_capture = true;
                                             should_destroy = true;
@@ -336,7 +342,7 @@ fn trigger_cookie_poll(state_rc: Rc<RefCell<LoginWindowState>>, close_when_done:
         }
 
         if let Some(title) = new_title {
-            let wide = to_wide_null(title);
+            let wide = to_wide_null(&title);
             unsafe {
                 let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
             }
@@ -452,7 +458,21 @@ fn remove_dir_with_retries(dir: &Path) {
 /// The isolated app-private `user_data_dir` is preserved until logout so Google DBSC
 /// session-binding keys remain valid for silent token refresh across app restarts.
 pub fn run_webview2_login(user_data_dir: &Path) -> Result<Vec<NetscapeCookie>, AuthError> {
-    let (cookies, _) = run_webview2_session(LoginTarget::Google, user_data_dir)?;
+    run_webview2_login_with_titles(
+        user_data_dir,
+        LoginWindowTitles {
+            title: "YouRust — Sign in to YouTube Music".to_string(),
+            signed_in_title: "YouRust — Signed in! Saving session…".to_string(),
+        },
+    )
+}
+
+/// Opens a dedicated WebView2 window for YouTube Music sign-in using caller-localized window titles.
+pub fn run_webview2_login_with_titles(
+    user_data_dir: &Path,
+    titles: LoginWindowTitles,
+) -> Result<Vec<NetscapeCookie>, AuthError> {
+    let (cookies, _) = run_webview2_session(LoginTarget::Google, user_data_dir, Some(titles))?;
     Ok(cookies)
 }
 
@@ -465,7 +485,7 @@ pub fn run_webview2_silent_refresh(user_data_dir: &Path) -> Result<Vec<NetscapeC
     let dir = user_data_dir.to_path_buf();
     let handle = thread::Builder::new()
         .name("yourust-wv2-refresh".into())
-        .spawn(move || run_webview2_session(LoginTarget::GoogleSilentRefresh, &dir))
+        .spawn(move || run_webview2_session(LoginTarget::GoogleSilentRefresh, &dir, None))
         .map_err(|e| AuthError::WebView(format!("failed to spawn silent refresh thread: {e}")))?;
     let (cookies, _) = handle
         .join()
@@ -475,13 +495,28 @@ pub fn run_webview2_silent_refresh(user_data_dir: &Path) -> Result<Vec<NetscapeC
 
 /// Opens a dedicated WebView2 window for Spotify sign-in, captures the `sp_dc` cookie, closes WebView2, and removes temp data.
 pub fn run_spotify_webview2_login(user_data_dir: &Path) -> Result<String, AuthError> {
-    let (_, sp_dc) = run_webview2_session(LoginTarget::Spotify, user_data_dir)?;
+    run_spotify_webview2_login_with_titles(
+        user_data_dir,
+        LoginWindowTitles {
+            title: "YouRust — Sign in to Spotify".to_string(),
+            signed_in_title: "YouRust — Signed in to Spotify! Closing…".to_string(),
+        },
+    )
+}
+
+/// Opens a dedicated WebView2 window for Spotify sign-in using caller-localized window titles.
+pub fn run_spotify_webview2_login_with_titles(
+    user_data_dir: &Path,
+    titles: LoginWindowTitles,
+) -> Result<String, AuthError> {
+    let (_, sp_dc) = run_webview2_session(LoginTarget::Spotify, user_data_dir, Some(titles))?;
     sp_dc.ok_or(AuthError::NotCompleted)
 }
 
 fn run_webview2_session(
     target: LoginTarget,
     user_data_dir: &Path,
+    titles: Option<LoginWindowTitles>,
 ) -> Result<(Vec<NetscapeCookie>, Option<String>), AuthError> {
     let ephemeral_profile = target == LoginTarget::Spotify;
     if ephemeral_profile && user_data_dir.exists() {
@@ -496,7 +531,7 @@ fn run_webview2_session(
             .map_err(|e| AuthError::WebView(format!("CoInitializeEx failed: {e}")))?;
     }
 
-    let result = run_webview2_login_inner(target, user_data_dir);
+    let result = run_webview2_login_inner(target, user_data_dir, titles);
 
     unsafe {
         CoUninitialize();
@@ -514,6 +549,7 @@ fn run_webview2_session(
 fn run_webview2_login_inner(
     target: LoginTarget,
     user_data_dir: &Path,
+    titles: Option<LoginWindowTitles>,
 ) -> Result<(Vec<NetscapeCookie>, Option<String>), AuthError> {
     let is_silent = target == LoginTarget::GoogleSilentRefresh;
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
@@ -524,10 +560,10 @@ fn run_webview2_login_inner(
         compute_centered_rect(screen_w, screen_h)
     };
 
-    let (class_str, title_str, start_url, poll_ms) = match target {
+    let (class_str, default_title, start_url, poll_ms) = match target {
         LoginTarget::Google => (
             "YouRustWebViewLoginWindow",
-            "YouRust — Đăng nhập tài khoản nghe nhạc",
+            "YouRust — Sign in to YouTube Music",
             LOGIN_URL,
             POLL_INTERVAL_MS,
         ),
@@ -539,12 +575,16 @@ fn run_webview2_login_inner(
         ),
         LoginTarget::Spotify => (
             "YouRustSpotifyWebViewLoginWindow",
-            "YouRust — Đăng nhập Spotify",
+            "YouRust — Sign in to Spotify",
             SPOTIFY_LOGIN_URL,
             SPOTIFY_POLL_INTERVAL_MS,
         ),
     };
     let class_name = to_wide_null(class_str);
+    let title_str = titles
+        .as_ref()
+        .map(|t| t.title.as_str())
+        .unwrap_or(default_title);
     let title = to_wide_null(title_str);
 
     let hinstance = unsafe {
@@ -592,6 +632,7 @@ fn run_webview2_login_inner(
     let state_rc = Rc::new(RefCell::new(LoginWindowState {
         target,
         hwnd,
+        titles,
         deadline: is_silent.then(|| Instant::now() + SILENT_REFRESH_TIMEOUT),
         ..Default::default()
     }));

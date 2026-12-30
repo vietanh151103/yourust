@@ -135,25 +135,24 @@ impl LyricsService {
     }
 
     /// Builds the default provider chain with an explicit unofficial toggle and plain fallback.
-    #[cfg(windows)]
     pub fn with_default_providers_and_plain(
         cache_dir: PathBuf,
         enable_unofficial: bool,
         plain_fallback: Option<Box<dyn LyricsProvider>>,
     ) -> Self {
-        use crate::http::WinHttpLyricsClient;
+        use crate::http::DefaultLyricsHttpClient;
 
         let custom_config = Arc::new(RwLock::new(CustomLrcConfig::default()));
         let providers: Vec<Box<dyn LyricsProvider>> = vec![
-            Box::new(BetterLyricsProvider::new(WinHttpLyricsClient::new())),
-            Box::new(BiniLyricsProvider::new(WinHttpLyricsClient::new())),
-            Box::new(UnisonProvider::new(WinHttpLyricsClient::new())),
-            Box::new(LrclibProvider::new(WinHttpLyricsClient::new())),
-            Box::new(QqMusicProvider::new(WinHttpLyricsClient::new())),
-            Box::new(NeteaseProvider::new(WinHttpLyricsClient::new())),
-            Box::new(KugouProvider::new(WinHttpLyricsClient::new())),
+            Box::new(BetterLyricsProvider::new(DefaultLyricsHttpClient::new())),
+            Box::new(BiniLyricsProvider::new(DefaultLyricsHttpClient::new())),
+            Box::new(UnisonProvider::new(DefaultLyricsHttpClient::new())),
+            Box::new(LrclibProvider::new(DefaultLyricsHttpClient::new())),
+            Box::new(QqMusicProvider::new(DefaultLyricsHttpClient::new())),
+            Box::new(NeteaseProvider::new(DefaultLyricsHttpClient::new())),
+            Box::new(KugouProvider::new(DefaultLyricsHttpClient::new())),
             Box::new(CustomLrcProvider::with_shared_config(
-                WinHttpLyricsClient::new(),
+                DefaultLyricsHttpClient::new(),
                 Arc::clone(&custom_config),
             )),
         ];
@@ -164,16 +163,6 @@ impl LyricsService {
             plain_fallback,
             custom_config,
         )
-    }
-
-    /// Non-Windows fallback constructor (plain fallback + disk cache only).
-    #[cfg(not(windows))]
-    pub fn with_default_providers_and_plain(
-        cache_dir: PathBuf,
-        enable_unofficial: bool,
-        plain_fallback: Option<Box<dyn LyricsProvider>>,
-    ) -> Self {
-        Self::with_providers_and_config(cache_dir, Vec::new(), enable_unofficial, plain_fallback)
     }
 
     /// Updates the runtime configuration for the built-in [`CustomLrcProvider`].

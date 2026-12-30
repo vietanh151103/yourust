@@ -24,6 +24,30 @@ pub struct HttpFullResponse {
     pub set_cookies: Vec<String>,
 }
 
+/// Response metadata returned before streaming an HTTP body via [`HttpTransport::stream_bytes_with_meta`].
+#[derive(Debug, Clone, Default)]
+pub struct HttpStreamMeta {
+    pub status: u16,
+    pub content_length: Option<u64>,
+    pub content_range_total: Option<u64>,
+    pub accept_ranges: bool,
+}
+
+/// Parses total resource length from an HTTP `Content-Range` header value.
+///
+/// Examples:
+/// - `"bytes 0-65535/1234567"` -> `Some(1234567)`
+/// - `"bytes */1234"` -> `Some(1234)`
+/// - `"bytes 0-65535/*"` -> `None`
+pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_part) = header_val.trim().rsplit_once('/')?;
+    let total = total_part.trim();
+    if total.is_empty() || total == "*" {
+        return None;
+    }
+    total.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
 /// Pluggable HTTP transport so YouTube Music parsing and caching can be unit-tested offline.
 pub trait HttpTransport: Send + Sync {
     /// Sends an HTTP POST request with a UTF-8 JSON body.
@@ -40,6 +64,36 @@ pub trait HttpTransport: Send + Sync {
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<HttpBytesResponse, SourceError>;
+
+    /// Streams an HTTP GET response, reporting header metadata via `on_meta` before invoking
+    /// `on_chunk` for each received body slice. Returning `false` from either callback aborts
+    /// the transfer cleanly.
+    fn stream_bytes_with_meta(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        on_meta: &mut dyn FnMut(&HttpStreamMeta) -> bool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<HttpStreamMeta, SourceError> {
+        let resp = self.get_bytes(url, headers)?;
+        let meta = HttpStreamMeta {
+            status: resp.status,
+            content_length: (!resp.bytes.is_empty()).then_some(resp.bytes.len() as u64),
+            content_range_total: None,
+            accept_ranges: false,
+        };
+        if !(200..300).contains(&meta.status) {
+            let _ = on_meta(&meta);
+            return Ok(meta);
+        }
+        if !on_meta(&meta) {
+            return Ok(meta);
+        }
+        if !resp.bytes.is_empty() {
+            let _ = on_chunk(&resp.bytes);
+        }
+        Ok(meta)
+    }
 
     /// Sends a generic HTTP request, optionally disabling automatic cookie jars and returning
     /// any `Set-Cookie` headers received from the server.
@@ -76,7 +130,10 @@ pub trait HttpTransport: Send + Sync {
 
 #[cfg(windows)]
 mod winhttp_impl {
-    use super::{HttpBytesResponse, HttpFullResponse, HttpResponse, HttpTransport};
+    use super::{
+        parse_content_range_total, HttpBytesResponse, HttpFullResponse, HttpResponse,
+        HttpStreamMeta, HttpTransport,
+    };
     use crate::SourceError;
     use std::collections::HashMap;
     use std::ffi::{c_void, OsStr};
@@ -94,8 +151,8 @@ mod winhttp_impl {
         WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
         WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER,
         WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_PROTOCOL_FLAG_HTTP2,
-        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_SET_COOKIE,
-        WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_QUERY_ACCEPT_RANGES, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_SET_COOKIE, WINHTTP_QUERY_STATUS_CODE,
     };
 
     struct HandleGuard(*mut c_void);
@@ -624,6 +681,43 @@ mod winhttp_impl {
             Ok(status_code)
         }
 
+        fn read_header_string(request: &HandleGuard, query_id: u32) -> Option<String> {
+            let mut buf = [0u16; 256];
+            let mut byte_len = (buf.len() * size_of::<u16>()) as u32;
+            unsafe {
+                WinHttpQueryHeaders(
+                    request.0,
+                    query_id,
+                    PCWSTR::null(),
+                    Some(buf.as_mut_ptr().cast::<c_void>()),
+                    &mut byte_len,
+                    std::ptr::null_mut(),
+                )
+            }
+            .ok()?;
+            let count = (byte_len as usize) / size_of::<u16>();
+            let text = String::from_utf16_lossy(&buf[..count.min(buf.len())]);
+            let trimmed = text.trim_matches('\0').trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+
+        fn read_stream_meta(request: &HandleGuard, status: u16) -> HttpStreamMeta {
+            let content_length = Self::read_header_string(request, WINHTTP_QUERY_CONTENT_LENGTH)
+                .and_then(|s| s.parse::<u64>().ok());
+            let content_range_total =
+                Self::read_header_string(request, WINHTTP_QUERY_CONTENT_RANGE)
+                    .and_then(|s| parse_content_range_total(&s));
+            let accept_ranges = Self::read_header_string(request, WINHTTP_QUERY_ACCEPT_RANGES)
+                .is_some_and(|s| s.eq_ignore_ascii_case("bytes"))
+                || status == 206;
+            HttpStreamMeta {
+                status,
+                content_length,
+                content_range_total,
+                accept_ranges,
+            }
+        }
+
         /// Streams an HTTP GET response in chunks, invoking `on_chunk` for each received slice.
         /// Returning `false` from `on_chunk` aborts the transfer cleanly.
         pub fn stream_bytes<F>(
@@ -635,10 +729,34 @@ mod winhttp_impl {
         where
             F: FnMut(&[u8]) -> bool,
         {
+            let meta = <Self as HttpTransport>::stream_bytes_with_meta(
+                self,
+                url,
+                headers,
+                &mut |_| true,
+                &mut on_chunk,
+            )?;
+            Ok(meta.status)
+        }
+    }
+
+    impl HttpTransport for WinHttpTransport {
+        fn stream_bytes_with_meta(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            on_meta: &mut dyn FnMut(&HttpStreamMeta) -> bool,
+            on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<HttpStreamMeta, SourceError> {
             let (_session, _connect, request, status_code) =
                 self.open_and_send("GET", url, headers, None, 20_000, false)?;
+            let meta = Self::read_stream_meta(&request, status_code);
             if !(200..300).contains(&status_code) {
-                return Ok(status_code);
+                let _ = on_meta(&meta);
+                return Ok(meta);
+            }
+            if !on_meta(&meta) {
+                return Ok(meta);
             }
 
             let mut buf = vec![0u8; 32 * 1024];
@@ -671,11 +789,9 @@ mod winhttp_impl {
                 }
             }
 
-            Ok(status_code)
+            Ok(meta)
         }
-    }
 
-    impl HttpTransport for WinHttpTransport {
         fn post_json(
             &self,
             url: &str,
@@ -761,3 +877,268 @@ mod winhttp_impl {
 
 #[cfg(windows)]
 pub use winhttp_impl::WinHttpTransport;
+#[cfg(windows)]
+pub type DefaultHttpTransport = WinHttpTransport;
+
+#[cfg(not(windows))]
+mod ureq_impl {
+    use super::{
+        parse_content_range_total, HttpBytesResponse, HttpFullResponse, HttpResponse,
+        HttpStreamMeta, HttpTransport,
+    };
+    use crate::SourceError;
+    use std::io::{BufWriter, Read, Write};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    fn shared_agent() -> &'static ureq::Agent {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(15))
+                .timeout_read(Duration::from_secs(20))
+                .build()
+        })
+    }
+
+    /// Cross-platform HTTP/HTTPS transport backed by `ureq` on Linux and macOS.
+    #[derive(Debug, Default, Clone)]
+    pub struct UreqTransport;
+
+    impl UreqTransport {
+        pub fn new() -> Self {
+            Self
+        }
+
+        fn build_request(method: &str, url: &str, headers: &[(&str, &str)]) -> ureq::Request {
+            let mut req = shared_agent().request(method, url);
+            let has_ua = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+            if !has_ua {
+                req = req.set("User-Agent", "Mozilla/5.0 YouRust/2.3");
+            }
+            for &(k, v) in headers {
+                req = req.set(k, v);
+            }
+            req
+        }
+
+        fn call(
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+        ) -> Result<ureq::Response, SourceError> {
+            let req = Self::build_request(method, url, headers);
+            let res = match body {
+                Some(bytes) if !bytes.is_empty() => req.send_bytes(bytes),
+                _ => req.call(),
+            };
+            match res {
+                Ok(resp) => Ok(resp),
+                Err(ureq::Error::Status(_, resp)) => Ok(resp),
+                Err(ureq::Error::Transport(e)) => Err(SourceError::Http(e.to_string())),
+            }
+        }
+
+        fn read_meta(resp: &ureq::Response) -> HttpStreamMeta {
+            let status = resp.status();
+            let content_length = resp
+                .header("content-length")
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let content_range_total = resp
+                .header("content-range")
+                .and_then(parse_content_range_total);
+            let accept_ranges = resp
+                .header("accept-ranges")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("bytes"))
+                || status == 206;
+            HttpStreamMeta {
+                status,
+                content_length,
+                content_range_total,
+                accept_ranges,
+            }
+        }
+
+        pub fn download_to_file(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            dest: &std::path::Path,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<u16, SourceError> {
+            let resp = Self::call("GET", url, headers, None)?;
+            let meta = Self::read_meta(&resp);
+            if !(200..300).contains(&meta.status) {
+                return Ok(meta.status);
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| SourceError::Http(format!("create download dir failed: {e}")))?;
+            }
+            let file = std::fs::File::create(dest)
+                .map_err(|e| SourceError::Http(format!("create download file failed: {e}")))?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut reader = resp.into_reader();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut written = 0u64;
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| SourceError::Http(format!("read failed: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..n])
+                    .map_err(|e| SourceError::Http(format!("write failed: {e}")))?;
+                written = written.saturating_add(n as u64);
+                on_progress(written, meta.content_length);
+            }
+            writer
+                .flush()
+                .map_err(|e| SourceError::Http(format!("flush failed: {e}")))?;
+            Ok(meta.status)
+        }
+
+        pub fn stream_bytes<F>(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            mut on_chunk: F,
+        ) -> Result<u16, SourceError>
+        where
+            F: FnMut(&[u8]) -> bool,
+        {
+            let meta = <Self as HttpTransport>::stream_bytes_with_meta(
+                self,
+                url,
+                headers,
+                &mut |_| true,
+                &mut on_chunk,
+            )?;
+            Ok(meta.status)
+        }
+    }
+
+    impl HttpTransport for UreqTransport {
+        fn post_json(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: &str,
+        ) -> Result<HttpResponse, SourceError> {
+            let has_ct = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+            let mut merged: Vec<(&str, &str)> =
+                Vec::with_capacity(headers.len() + usize::from(!has_ct));
+            if !has_ct {
+                merged.push(("Content-Type", "application/json; charset=utf-8"));
+            }
+            merged.extend_from_slice(headers);
+            let resp = Self::call("POST", url, &merged, Some(body.as_bytes()))?;
+            let status = resp.status();
+            let text = resp
+                .into_string()
+                .map_err(|e| SourceError::Http(format!("response read failed: {e}")))?;
+            Ok(HttpResponse { status, body: text })
+        }
+
+        fn get_bytes(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+        ) -> Result<HttpBytesResponse, SourceError> {
+            let resp = Self::call("GET", url, headers, None)?;
+            let status = resp.status();
+            let mut bytes = Vec::new();
+            resp.into_reader()
+                .read_to_end(&mut bytes)
+                .map_err(|e| SourceError::Http(format!("response read failed: {e}")))?;
+            Ok(HttpBytesResponse { status, bytes })
+        }
+
+        fn send_request(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _disable_auto_cookies: bool,
+        ) -> Result<HttpFullResponse, SourceError> {
+            let resp = Self::call(method, url, headers, body)?;
+            let status = resp.status();
+            let set_cookies = resp
+                .all("set-cookie")
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let mut bytes = Vec::new();
+            resp.into_reader()
+                .read_to_end(&mut bytes)
+                .map_err(|e| SourceError::Http(format!("response read failed: {e}")))?;
+            Ok(HttpFullResponse {
+                status,
+                bytes,
+                set_cookies,
+            })
+        }
+
+        fn stream_bytes_with_meta(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            on_meta: &mut dyn FnMut(&HttpStreamMeta) -> bool,
+            on_chunk: &mut dyn FnMut(&[u8]) -> bool,
+        ) -> Result<HttpStreamMeta, SourceError> {
+            let resp = Self::call("GET", url, headers, None)?;
+            let meta = Self::read_meta(&resp);
+            if !(200..300).contains(&meta.status) {
+                let _ = on_meta(&meta);
+                return Ok(meta);
+            }
+            if !on_meta(&meta) {
+                return Ok(meta);
+            }
+            let mut reader = resp.into_reader();
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| SourceError::Http(format!("stream read failed: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                if !on_chunk(&buf[..n]) {
+                    break;
+                }
+            }
+            Ok(meta)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub use ureq_impl::UreqTransport;
+#[cfg(not(windows))]
+pub type DefaultHttpTransport = UreqTransport;
+
+#[cfg(test)]
+mod parse_range_tests {
+    use super::parse_content_range_total;
+
+    #[test]
+    fn parses_content_range_header_totals() {
+        assert_eq!(
+            parse_content_range_total("bytes 0-65535/1234567"),
+            Some(1_234_567)
+        );
+        assert_eq!(parse_content_range_total("bytes */4096"), Some(4096));
+        assert_eq!(parse_content_range_total("bytes 0-65535/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+        assert_eq!(parse_content_range_total("bytes 0-0/0"), None);
+    }
+}

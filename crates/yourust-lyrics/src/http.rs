@@ -1,4 +1,4 @@
-//! Pluggable HTTP client abstraction and native Windows WinHTTP implementation.
+//! Pluggable HTTP client abstraction backed by WinHTTP on Windows and `ureq` on Linux/macOS.
 
 use crate::model::LyricsError;
 
@@ -287,3 +287,90 @@ mod winhttp_impl {
 
 #[cfg(windows)]
 pub use winhttp_impl::WinHttpLyricsClient;
+#[cfg(windows)]
+pub type DefaultLyricsHttpClient = WinHttpLyricsClient;
+
+#[cfg(not(windows))]
+mod ureq_impl {
+    use super::LyricsHttpClient;
+    use crate::model::LyricsError;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    fn shared_agent() -> &'static ureq::Agent {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        AGENT.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(10))
+                .build()
+        })
+    }
+
+    /// Cross-platform HTTP/HTTPS lyrics client backed by `ureq` on Linux and macOS.
+    #[derive(Debug, Default, Clone)]
+    pub struct UreqLyricsClient;
+
+    impl UreqLyricsClient {
+        pub fn new() -> Self {
+            Self
+        }
+
+        fn execute(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&str>,
+        ) -> Result<(u16, String), LyricsError> {
+            let mut req = shared_agent().request(method, url);
+            let has_ua = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+            if !has_ua {
+                req = req.set("User-Agent", "YouRust/2.3");
+            }
+            for &(k, v) in headers {
+                req = req.set(k, v);
+            }
+            let res = match body {
+                Some(text) if !text.is_empty() => req.send_string(text),
+                _ => req.call(),
+            };
+            let resp = match res {
+                Ok(resp) => resp,
+                Err(ureq::Error::Status(_, resp)) => resp,
+                Err(ureq::Error::Transport(e)) => return Err(LyricsError::Http(e.to_string())),
+            };
+            let status = resp.status();
+            let text = resp
+                .into_string()
+                .map_err(|e| LyricsError::Http(format!("response read failed: {e}")))?;
+            Ok((status, text))
+        }
+    }
+
+    impl LyricsHttpClient for UreqLyricsClient {
+        fn get_text(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+        ) -> Result<(u16, String), LyricsError> {
+            self.execute("GET", url, headers, None)
+        }
+
+        fn post_text(
+            &self,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: &str,
+        ) -> Result<(u16, String), LyricsError> {
+            self.execute("POST", url, headers, Some(body))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub use ureq_impl::UreqLyricsClient;
+#[cfg(not(windows))]
+pub type DefaultLyricsHttpClient = UreqLyricsClient;
