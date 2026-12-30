@@ -1,6 +1,6 @@
 # YouRust
 
-<img src="crates/yourust-egui/assets/icon/icon.png" width="72" height="72" alt="YouRust app icon">
+<img src="crates/yourust/assets/icon/icon.png" width="72" height="72" alt="YouRust app icon">
 
 **YouRust 2.0.9 · Windows x64** · [Installer / Bộ cài](https://github.com/vietanh151103/yourust/releases/download/v2.0.9/YouRust-Setup-x64.exe) · [SHA-256](https://github.com/vietanh151103/yourust/releases/download/v2.0.9/YouRust-Setup-x64.sha256.txt) · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v2.0.9)
 
@@ -40,7 +40,7 @@
 
 ### About YouRust
 
-- **Native Windows playback** — Rust desktop UI built with `eframe`/`egui`, with Media Foundation decoding and WASAPI audio output. YouTube Music streams resolve directly through InnerTube, with music video switching, 10-band EQ, and SponsorBlock.
+- **Cross-platform playback engine** — Rust desktop UI built with `eframe`/`egui`, with `rodio` + `symphonia` + `rusty-opus` + `rubato` audio decoding/DSP and `openh264` H.264 video decoding (Windows MF fallback for High Profile). YouTube Music streams resolve directly through InnerTube, with music video switching, 10-band EQ, and SponsorBlock.
 - **Synchronized Lyrics & Transliteration:** Multi-provider synced lyrics (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, plain YTM, and optional QQ/NetEase/Kugou), offline Chinese Pinyin & Korean Revised Romanization, and batch lyric translation.
 - **Liquid Glass Dynamic Mini Player:** Self-sizing single-line floating capsule (`38 px` tall) with in-place crossfading Latin-only lyrics that morphs smoothly via spring physics into a `444 × 286 px` glass control card on hover/click.
 - **Offline downloads** — Save tracks as M4A with lyrics in LRC or TXT format and play them offline.
@@ -52,10 +52,8 @@
 
 | Crate | Role |
 |---|---|
-| `yourust-egui` | Primary desktop UI (`egui`/`eframe`), 30+ themes, karaoke lyrics, video player, Liquid Glass mini player |
-| `yourust-app` | Legacy desktop UI (`iced`, binary `yourust`), configuration, logging, `yt-dlp` CLI updater |
+| `yourust` | Primary desktop UI (`egui`/`eframe`), 30+ themes, karaoke lyrics, video player, Liquid Glass mini player |
 | `yourust-source` | `MusicSource` trait, InnerTube API client, and direct stream resolver |
-| `yourust-player` | Legacy `libmpv2` playback engine, 10-band EQ/DSP, and software video decoder |
 | `yourust-lyrics` | Synced lyric providers, matching, LRC/TTML/QRC/KRC/YRC parsing, and disk cache |
 | `yourust-translit` | Offline Chinese (Pinyin) and Korean (Revised Romanization) transliteration |
 | `yourust-platform` | WebView2 login, Credential Manager/DPAPI, SMTC, system tray, hotkeys, single-instance, Discord RPC |
@@ -63,7 +61,7 @@
 
 ### Credits & Licenses
 
-- **UI/UX and performance (`crates/yourust-egui`)**. Layouts, 30+ themes, karaoke lyrics renderer, shaders, icons, and localizations are adapted from **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** under `GPL-3.0-only` (see [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)). YouRust also uses the project as a reference for performance optimizations, including reducing memory usage.
+- **UI/UX and performance (`crates/yourust`)**. Layouts, 30+ themes, karaoke lyrics renderer, shaders, icons, and localizations are adapted from **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** under `GPL-3.0-only` (see [`crates/yourust/LICENSE`](crates/yourust/LICENSE)). YouRust also uses the project as a reference for performance optimizations, including reducing memory usage.
 - **Liquid Glass Mini Player Inspiration:** Capsule proportions and spring morphing behavior in `mini.rs` were inspired by **[AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust)** (`GPL-3.0`).
 - **Fonts, Shaders & Media Tools:** Inter, DM Sans, Google Sans Flex, Figtree, Instrument Sans (`SIL OFL 1.1`), Lucide icons (`ISC`), Kawarp background shader port (`MIT`, Better Lyrics), `libmpv`, and `yt-dlp`.
 
@@ -76,14 +74,13 @@ Download **`YouRust-Setup-x64.exe`** from the latest release. The **`YouRust-Set
 
 ### Requirements (From Source)
 
-- Place `WebView2Loader.dll` in `bin/` before packaging `yourust-egui`. Keep it beside the executable when running the portable build.
-- For the legacy `yourust-app` build, provide `libmpv-2.dll` and `yt-dlp.exe`. Use **Node.js** on `PATH` for cookie-authenticated `yt-dlp` streams with `js_runtime = "node"`.
+- Place `WebView2Loader.dll` in `bin/` before packaging `yourust` on Windows. Keep it beside the executable when running the portable build.
 - Binaries, archives, and local credentials are listed in [`.gitignore`](.gitignore).
 
 ### Build, Package & Shortcuts
 
 ```powershell
-cargo build --release --locked -p yourust-egui
+cargo build --release --locked -p yourust
 
 # Package portable folder & ZIP (dist/yourust-win-x64)
 .\scripts\package-release.ps1 -SkipBuild -Zip
@@ -110,7 +107,7 @@ cargo build --release --locked -p yourust-egui
 
 ### Giới thiệu (About)
 
-- **Phát nhạc native trên Windows** — Giao diện Rust với `eframe`/`egui`, giải mã qua Media Foundation và xuất âm thanh qua WASAPI. Phát trực tiếp từ YouTube Music qua InnerTube, hỗ trợ chuyển Music Video, EQ 10 dải và SponsorBlock.
+- **Phát nhạc đa nền tảng** — Giao diện Rust với `eframe`/`egui`, giải mã âm thanh bằng `rodio` + `symphonia` + `rusty-opus` + `rubato` và video H.264 bằng `openh264` (kèm fallback Windows MF cho High Profile). Phát trực tiếp từ YouTube Music qua InnerTube, hỗ trợ chuyển Music Video, EQ 10 dải và SponsorBlock.
 - **Lyrics đồng bộ & Phiên âm:** Hỗ trợ đa nguồn lời bài hát (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, plain YTM và tùy chọn QQ/NetEase/Kugou), phiên âm offline tiếng Trung (Pinyin) & tiếng Hàn (Revised Romanization) cùng dịch lời bài hát.
 - **Trình phát thu nhỏ Liquid Glass:** Con nhộng nổi cao `38 px` hiển thị lời **1 dòng** với crossfade mờ tại chỗ và tự co giãn độ rộng theo câu lời; rê chuột hoặc bấm để bung mượt thành thẻ điều khiển `444 × 286 px` bằng lò xo vật lý.
 - **Tải nhạc để nghe offline** — Lưu bài hát dưới dạng M4A kèm lời LRC hoặc TXT và phát khi không có mạng.
@@ -122,10 +119,8 @@ cargo build --release --locked -p yourust-egui
 
 | Crate | Vai trò |
 |---|---|
-| `yourust-egui` | Giao diện desktop chính (`egui`/`eframe`), 30+ theme, karaoke lyrics, video player, mini player Liquid Glass |
-| `yourust-app` | Giao diện cũ (`iced`, tệp thực thi `yourust`), cấu hình, nhật ký và trình cập nhật `yt-dlp` |
+| `yourust` | Giao diện desktop chính (`egui`/`eframe`), 30+ theme, karaoke lyrics, video player, mini player Liquid Glass |
 | `yourust-source` | Trait `MusicSource`, client API InnerTube và bộ giải mã luồng phát |
-| `yourust-player` | Bộ phát cũ dùng `libmpv2`, EQ 10 dải/DSP và bộ giải mã khung hình video |
 | `yourust-lyrics` | Đồng bộ, phân tích và cache lyric (`Better Lyrics`, `Unison`, `BiniLyrics`, `LRCLIB`, tùy chọn QQ/NetEase/Kugou, plain YTM) |
 | `yourust-translit` | Phiên âm tiếng Trung (Pinyin) và tiếng Hàn (Revised Romanization) |
 | `yourust-platform` | WebView2 login, Credential Manager/DPAPI, SMTC, khay hệ thống, phím tắt, 1-instance, Discord RPC |
@@ -133,9 +128,9 @@ cargo build --release --locked -p yourust-egui
 
 ### Ghi công & Nguồn giao diện UI/UX
 
-- **UI/UX và hiệu năng (`crates/yourust-egui`)**. Bố cục cửa sổ, 30+ theme, trình hiển thị karaoke lyrics, shader nền, biểu tượng và bản địa hóa được chuyển thể từ dự án mã nguồn mở **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (giấy phép `GPL-3.0-only`, xem [`crates/yourust-egui/LICENSE`](crates/yourust-egui/LICENSE)). YouRust cũng tham khảo dự án này khi tối ưu hiệu năng, bao gồm giảm mức sử dụng RAM.
+- **UI/UX và hiệu năng (`crates/yourust`)**. Bố cục cửa sổ, 30+ theme, trình hiển thị karaoke lyrics, shader nền, biểu tượng và bản địa hóa được chuyển thể từ dự án mã nguồn mở **[grapedjuice/ytm-rs](https://github.com/grapedjuice/ytm-rs)** (giấy phép `GPL-3.0-only`, xem [`crates/yourust/LICENSE`](crates/yourust/LICENSE)). YouRust cũng tham khảo dự án này khi tối ưu hiệu năng, bao gồm giảm mức sử dụng RAM.
 - **Cảm hứng Mini Player Liquid Glass:** Kích thước con nhộng và chuyển động lò xo trong `mini.rs` tham khảo từ **[AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust)** (`GPL-3.0`).
-- Các crate backend (`yourust-source`, `yourust-player`, `yourust-lyrics`, `yourust-translit`, `yourust-platform`) do YouRust phát triển và nối vào UI qua [`crates/yourust-egui/src/backend.rs`](crates/yourust-egui/src/backend.rs).
+- Các crate backend (`yourust-source`, `yourust-lyrics`, `yourust-translit`, `yourust-platform`) do YouRust phát triển và nối vào UI qua [`crates/yourust/src/backend.rs`](crates/yourust/src/backend.rs).
 
 ### Cài đặt & Tự cập nhật
 
@@ -146,14 +141,13 @@ Tải **`YouRust-Setup-x64.exe`** từ bản phát hành mới nhất. Tệp **`
 
 ### Yêu cầu chạy thực tế (khi tự build)
 
-- Đặt `WebView2Loader.dll` vào `bin/` trước khi đóng gói `yourust-egui`. Khi chạy bản portable, để DLL này cạnh tệp thực thi.
-- Bản cũ `yourust-app` dùng `libmpv-2.dll` và `yt-dlp.exe`. Đặt **Node.js** trong `PATH` nếu `yt-dlp` cần phân giải luồng kèm cookie với `js_runtime = "node"`.
+- Đặt `WebView2Loader.dll` vào `bin/` trước khi đóng gói `yourust` trên Windows. Khi chạy bản portable, để DLL này cạnh tệp thực thi.
 - Git bỏ qua tệp nhị phân, gói nén và thông tin xác thực cục bộ theo [`.gitignore`](.gitignore).
 
 ### Build, đóng gói & phím tắt
 
 ```powershell
-cargo build --release --locked -p yourust-egui
+cargo build --release --locked -p yourust
 
 # Đóng gói bản portable & ZIP (dist/yourust-win-x64)
 .\scripts\package-release.ps1 -SkipBuild -Zip

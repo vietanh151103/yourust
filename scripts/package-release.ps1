@@ -1,7 +1,6 @@
 param(
     [switch]$SkipBuild,
     [switch]$Zip,
-    [switch]$IncludeLegacyIced,
     [string]$OutDir = "dist\yourust-win-x64"
 )
 
@@ -38,27 +37,17 @@ try {
         if (-not (Test-Path $CargoExe)) {
             Write-Error "cargo.exe not found in PATH or at $CargoExe."
         }
-        if ($IncludeLegacyIced) {
-            & $CargoExe build --release --workspace --offline
-        } else {
-            & $CargoExe build --release -p yourust-egui --offline
-        }
+        & $CargoExe build --release -p yourust --offline
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }
     }
 
-    $EguiExeSrc = Join-Path $Root "target\release\yourust-egui.exe"
+    $AppExeSrc = Join-Path $Root "target\release\yourust.exe"
     $WebViewSrc = Join-Path $Root "bin\WebView2Loader.dll"
     $ConfigSrc = Join-Path $Root "config.example.toml"
 
-    $required = @($EguiExeSrc, $WebViewSrc, $ConfigSrc)
-    if ($IncludeLegacyIced) {
-        $ExeSrc = Join-Path $Root "target\release\yourust.exe"
-        $MpvSrc = Join-Path $Root "bin\libmpv-2.dll"
-        $YtDlpSrc = Join-Path $Root "bin\yt-dlp.exe"
-        $required += @($ExeSrc, $MpvSrc, $YtDlpSrc)
-    }
+    $required = @($AppExeSrc, $WebViewSrc, $ConfigSrc)
 
     foreach ($req in $required) {
         if (-not (Test-Path $req)) {
@@ -72,23 +61,18 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 
-    Copy-Item $EguiExeSrc (Join-Path $Dest "yourust-egui.exe")
+    Copy-Item $AppExeSrc (Join-Path $Dest "yourust.exe")
     Copy-Item $WebViewSrc (Join-Path $Dest "WebView2Loader.dll")
     Copy-Item $ConfigSrc (Join-Path $Dest "config.example.toml")
-    if ($IncludeLegacyIced) {
-        Copy-Item $ExeSrc (Join-Path $Dest "yourust.exe")
-        Copy-Item $MpvSrc (Join-Path $Dest "libmpv-2.dll")
-        Copy-Item $YtDlpSrc (Join-Path $Dest "yt-dlp.exe")
-    }
 
     $ReadmeTxt = @"
 YouRust - Ung dung nghe nhac YouTube Music native, nhe cho Windows.
 Du an ca nhan, khong lien ket voi YouTube/Google (Not affiliated with YouTube or Google).
 
 CACH CHAY:
-1. Chay truc tiep file yourust-egui.exe (phat am thanh/video native qua Windows Media Foundation + WASAPI,
-   chi can WebView2Loader.dll di kem canh exe).
-2. Neu muon tuy chinh cau hinh: doi ten config.example.toml thanh config.toml dat canh yourust-egui.exe
+1. Chay truc tiep file yourust.exe (phat am thanh/video da nen tang qua rodio + symphonia + openh264,
+   tren Windows chi can WebView2Loader.dll di kem canh exe).
+2. Neu muon tuy chinh cau hinh: doi ten config.example.toml thanh config.toml dat canh yourust.exe
    hoac trong %APPDATA%\yourust\config.toml.
 3. Bam X: Thu xuong khay he thong (khi bat trong Cai dat -> Chung). Chuot phai icon khay de dieu khien hoac Thoat.
 "@

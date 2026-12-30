@@ -1,17 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/yourust-app",
-    "crates/yourust-egui",
+    "crates/yourust",
     "crates/yourust-source",
-    "crates/yourust-player",
     "crates/yourust-lyrics",
     "crates/yourust-translit",
     "crates/yourust-platform",
     "crates/yourust-setup",
 ]
-exclude = ["t0-poc"]
-default-members = ["crates/yourust-app"]
+default-members = ["crates/yourust"]
 
 [workspace.package]
 version = "2.3.1"
@@ -20,9 +17,6 @@ publish = false
 
 [workspace.dependencies]
 any_ascii = "0.3.3"
-iced = { version = "0.13.1", default-features = false, features = ["advanced", "wgpu", "image", "tokio"] }
-image = { version = "0.24.9", default-features = false, features = ["jpeg", "png", "gif"] }
-libmpv2 = "7.0.1"
 lindera = { version = "7.4.2", default-features = false, features = ["mmap"] }
 log = { version = "0.4", features = ["std"] }
 miniz_oxide = "0.9.1"
@@ -31,8 +25,6 @@ rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 roxmltree = "0.21.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
-toml = "0.8"
 thiserror = "1.0"
 wana_kana = { version = "5.0.1", default-features = false }
 webview2-com = "0.34"
@@ -57,7 +49,6 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 yourust-source = { path = "crates/yourust-source" }
-yourust-player = { path = "crates/yourust-player" }
 yourust-lyrics = { path = "crates/yourust-lyrics" }
 yourust-translit = { path = "crates/yourust-translit" }
 yourust-platform = { path = "crates/yourust-platform" }

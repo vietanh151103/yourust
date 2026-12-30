@@ -1,0 +1,65 @@
+[package]
+name = "yourust"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-only"
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+audioadapter-buffers = "5.1"
+cpal = "0.18"
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "system_fonts", "links", "clipboard", "accesskit", "persistence"] }
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
+egui_extras = { version = "0.37.0", default-features = false, features = ["image"] }
+env_logger = { version = "0.11.11", default-features = false, features = ["humantime"] }
+fluent-templates = "0.15.1"
+global-hotkey = "0.9"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+log.workspace = true
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+raw-window-handle = "0.6"
+rfd = "0.17.2"
+rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
+rubato = "5.2.0"
+rusty-opus = "0.9.1"
+serde.workspace = true
+serde_json.workspace = true
+skrifa = "0.44.0"
+souvlaki = "0.8.3"
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "alac", "flac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+sys-locale = "0.3.2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+unicode-bidi = "0.3"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
+url = "2.5.8"
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan"] }
+yourust-lyrics.workspace = true
+yourust-platform.workspace = true
+yourust-source.workspace = true
+yourust-translit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16"
+webpki-roots = "0.26"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSGeometry", "NSObjCRuntime", "NSProcessInfo", "NSString", "NSUserDefaults"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["metal"] }
+
+[dev-dependencies]
+egui_system_font_provider = "0.37.0"
+
+[lints]

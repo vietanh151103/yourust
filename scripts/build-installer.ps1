@@ -84,7 +84,7 @@ try {
     $DistAbs = if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $Root $DistDir }
     $OutAbs = if ([System.IO.Path]::IsPathRooted($OutExe)) { $OutExe } else { Join-Path $Root $OutExe }
 
-    if ((-not $SkipAppBuild) -or (-not (Test-Path (Join-Path $DistAbs "yourust-egui.exe")))) {
+    if ((-not $SkipAppBuild) -or (-not (Test-Path (Join-Path $DistAbs "yourust.exe")))) {
         Initialize-GnuBuildEnv -WorkspaceRoot $Root
         & (Join-Path $PSScriptRoot "package-release.ps1") -OutDir $DistDir
         if ($LASTEXITCODE -ne 0) {
@@ -98,10 +98,10 @@ try {
     }
     $UseInno = ($null -ne $ResolvedIscc)
 
-    $AppExe = Join-Path $DistAbs "yourust-egui.exe"
+    $AppExe = Join-Path $DistAbs "yourust.exe"
     $WebViewDll = Join-Path $DistAbs "WebView2Loader.dll"
     $ConfigFile = Join-Path $DistAbs "config.example.toml"
-    $IconFile = Join-Path $Root "crates\yourust-egui\assets\icon\icon.ico"
+    $IconFile = Join-Path $Root "crates\yourust\assets\icon\icon.ico"
 
     foreach ($req in @($AppExe, $WebViewDll, $ConfigFile, $IconFile)) {
         if (-not (Test-Path $req)) {
@@ -116,7 +116,7 @@ try {
     $StageDir = Join-Path $WorkDir "payload"
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-    Copy-Item $AppExe (Join-Path $StageDir "yourust-egui.exe")
+    Copy-Item $AppExe (Join-Path $StageDir "yourust.exe")
     Copy-Item $WebViewDll (Join-Path $StageDir "WebView2Loader.dll")
     Copy-Item $ConfigFile (Join-Path $StageDir "config.example.toml")
     Copy-Item $IconFile (Join-Path $StageDir "yourust.ico")
@@ -132,8 +132,8 @@ YouRust - Ung dung nghe nhac YouTube Music native, nhe cho Windows.
 Du an ca nhan, khong lien ket voi YouTube/Google (Not affiliated with YouTube or Google).
 
 THU MUC CAI DAT:
-- Chay yourust-egui.exe hoac shortcut YouRust tren Desktop / Start Menu.
-- Phat am thanh/video native qua Windows Media Foundation + WASAPI (chi can WebView2Loader.dll di kem).
+- Chay yourust.exe hoac shortcut YouRust tren Desktop / Start Menu.
+- Phat am thanh/video da nen tang qua rodio + symphonia + openh264 (tren Windows chi can WebView2Loader.dll di kem).
 $UninstallNote
 - Du lieu nguoi dung (%LOCALAPPDATA%\yourust va %APPDATA%\yourust) duoc giu lai khi go cai dat.
 "@

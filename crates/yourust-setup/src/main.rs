@@ -1,4 +1,4 @@
-//! Native single-file Windows installer & uninstaller for YouRust (`yourust-egui`).
+//! Native single-file Windows installer & uninstaller for YouRust (`yourust`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -10,15 +10,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const APP_EXE_NAME: &str = "yourust-egui.exe";
+const APP_EXE_NAME: &str = "yourust.exe";
 const UNINSTALL_EXE_NAME: &str = "Uninstall-YouRust.exe";
 const ICON_NAME: &str = "yourust.ico";
 
 const PAYLOAD_FILES: &[&str] = &[
+    "yourust.exe",
     "yourust-egui.exe",
-    "libmpv-2.dll",
     "WebView2Loader.dll",
-    "yt-dlp.exe",
     "yourust.ico",
     "config.example.toml",
     "README.txt",

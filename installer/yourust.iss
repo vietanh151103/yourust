@@ -11,7 +11,7 @@
   #define OutBaseFilename "YouRust-Setup-x64"
 #endif
 #ifndef IconFile
-  #define IconFile "..\crates\yourust-egui\assets\icon\icon.ico"
+  #define IconFile "..\crates\yourust\assets\icon\icon.ico"
 #endif
 
 [Setup]
@@ -63,15 +63,18 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+Type: files; Name: "{app}\yourust-egui.exe"
+
 [Registry]
 Root: HKA; Subkey: "Software\Classes\yourust"; ValueType: string; ValueData: "URL:YouRust"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\yourust"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKA; Subkey: "Software\Classes\yourust\shell\open\command"; ValueType: string; ValueData: """{app}\yourust-egui.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\yourust\shell\open\command"; ValueType: string; ValueData: """{app}\yourust.exe"" ""%1"""
 
 [Icons]
-Name: "{autoprograms}\YouRust"; Filename: "{app}\yourust-egui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\yourust.ico"
+Name: "{autoprograms}\YouRust"; Filename: "{app}\yourust.exe"; WorkingDir: "{app}"; IconFilename: "{app}\yourust.ico"
 Name: "{autoprograms}\Uninstall YouRust"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\YouRust"; Filename: "{app}\yourust-egui.exe"; WorkingDir: "{app}"; IconFilename: "{app}\yourust.ico"; Tasks: desktopicon
+Name: "{autodesktop}\YouRust"; Filename: "{app}\yourust.exe"; WorkingDir: "{app}"; IconFilename: "{app}\yourust.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\yourust-egui.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\yourust.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent

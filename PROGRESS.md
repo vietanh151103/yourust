@@ -86,7 +86,9 @@ Agent cập nhật file này sau mỗi nhiệm vụ. Không xóa lịch sử, ch
 | EGUI-45 | Import & Auto-Sync Playlist / Liked Songs từ Spotify sang YouTube Music (giao thức Web Player, không cần Developer App/Premium, viết mới 100%) | Xong | Xóa luồng OAuth cũ; viết mới `transfer/{spotify,matching,mod,sync}.rs` (TOTP + `client token` + quét/cache `spotify_queries.json`, phân trang `343`/`50`, `Reading`→`Searching` 16 luồng signed-out→`Checking` 8 luồng→`Review`→`Saving` tách >5.000 bài hoặc Liked Music, auto-save 5s, Auto-Sync `Off`/`Start`/`Hours` 6h); nối `Site::Spotify` WebView2 bắt `sp_dc` (`YouRust:spotify_sp_dc`) + dán thủ công dự phòng; sửa lỗi xoay liên tục khi mở playlist vừa chuyển (`get_playlist` chuẩn hóa `id` cache `PL...`/`VLPL...` + `Resp::CollectionMore { failed: true }`); 0 crate ngoài mới; đã kiểm chứng trên desktop & phát hành ở `v2.2.0` |
 | v2.2.0 | Phát hành Windows x64 `v2.2.0`: Import & Auto-Sync Spotify Web Player (`EGUI-45`) + sửa lỗi xoay liên tục khi mở playlist vừa chuyển | Xong | Đồng bộ version `2.1.0 -> 2.2.0` (`Cargo.toml`, `Cargo.lock`, `installer/yourust.iss`, `CHANGELOG.md`); `clippy` ngoài `yourust-egui` `-D warnings` sạch, `18/18` `yourust-platform`, `69/69` (`1 ignored`) `yourust-source` (gồm test `get_playlist_normalizes_cached_id_between_bare_and_vl_prefix`), `29/29` `yourust-egui` (`transfer` + `account::tests` + `backend::tests`); release `yourust-egui.exe` `23.956.992 B` (`4m 23s`), Inno Setup `dist\YouRust-Setup-x64.exe` `10.347.479 B` (`ProductVersion=2.2.0`, SHA-256 `f74f5254b942b5afff3fc317260ae775fff388849caba4dae961d7ed3a51f91f`), smoke test `SMOKE_EXIT=0`; commit, tag `v2.2.0` và push `origin` |
 | EGUI-46 | Giữ đăng nhập YouTube Music bền vững qua các lần tắt/bật app (lọc tên miền `youtube.com`, lưu xoay vòng `Set-Cookie`, giữ hồ sơ WebView2 DBSC + tự làm mới ẩn, phát hiện `loggedOut: true`) | Xong | Sửa 4 nguyên nhân gốc trong `yourust-source/{auth,ytm,stream}.rs`, `yourust-platform/{cookies,webview_login,lib}.rs`, `yourust-egui/src/backend.rs`; 0 crate mới; `clippy` ngoài `yourust-egui` `-D warnings` sạch (`8.57s`), `19/19` `yourust-platform`, `73/73` (`1 ignored`) `yourust-source`, `14/14` `yourust-egui` (`backend::tests` + `account::tests`); đã phát hành & push trong `v2.3.1` (`6f3564b`) |
-| EGUI-47 | Loại bỏ hoàn toàn tệp cookie thô `temp-cookies-*.txt` trong `yourust-egui` & tự động dọn tệp cũ khi khởi động | Xong | Xóa an toàn (ghi đè `0`) **18** tệp `temp-cookies-*.txt` tồn đọng trong `%LOCALAPPDATA%\yourust\` (`DELETED=18 REMAINING=0`); thêm `cleanup_stale_temp_cookie_files` (`yourust-platform/src/cookies.rs`); gỡ `TempCookieFile::create`/`AudioCmd::SetCookieFile`/`sync_stream_client_cookies`, nạp `AuthCookies` thẳng trong RAM (`audio.rs`, `backend.rs`) và gọi dọn lúc khởi động; 0 crate mới; `clippy` ngoài `yourust-egui` `-D warnings` sạch (`17.19s`), `20/20` `yourust-platform`, `58/58` (`1 ignored`) `yourust-egui` (`backend::tests` + `audio::`), debug build `target\debug\yourust-egui.exe` (`777.339.392 B`, chưa commit/push) |
+| EGUI-47 | Loại bỏ hoàn toàn tệp cookie thô `temp-cookies-*.txt` trong `yourust-egui` & tự động dọn tệp cũ khi khởi động | Xong | Xóa an toàn (ghi đè `0`) **18** tệp `temp-cookies-*.txt` tồn đọng trong `%LOCALAPPDATA%\yourust\` (`DELETED=18 REMAINING=0`); thêm `cleanup_stale_temp_cookie_files` (`yourust-platform/src/cookies.rs`); gỡ `TempCookieFile::create`/`AudioCmd::SetCookieFile`/`sync_stream_client_cookies`, nạp `AuthCookies` thẳng trong RAM (`audio.rs`, `backend.rs`) và gọi dọn lúc khởi động; 0 crate mới; `clippy` ngoài `yourust-egui` `-D warnings` sạch (`17.19s`), `20/20` `yourust-platform`, `58/58` (`1 ignored`) `yourust-egui` (`backend::tests` + `audio::`), đã commit & push (`c152300`) |
+| EGUI-48 | Chuẩn hóa ngôn ngữ `en-US` và `vi-VN` (100% khớp khóa Fluent, gỡ chuỗi tiếng Việt hard-code trong Rust, sửa nhãn dịch máy `player.ftl`/`interface.ftl`, cập nhật `en-US/transfer.ftl` & `window.ftl`) | Xong | Thêm `LoginWindowTitles` + `run_*_with_titles` (`yourust-platform/src/webview_login.rs`, `lib.rs`); chuyển toàn bộ chuỗi tiếng Việt hard-code trong `login.rs`, `ui/integrations.rs`, `lastfm.rs` sang `tr!`; dịch đủ **80** khóa thiếu + **7** khóa mới sang `vi-VN`, sửa nhãn dịch máy (`player.ftl`, `interface.ftl`) và mô tả cũ (`en-US/transfer.ftl`, `window.ftl`); thêm unit test `vi_vn_matches_en_us_keys_and_en_us_has_no_vietnamese` (`i18n.rs`); 0 crate mới; `clippy` ngoài `yourust-egui` `-D warnings` sạch (`17.23s`), `20/20` `yourust-platform`, `8/8` (`1 ignored`) `i18n::tests`, debug build `target\debug\yourust-egui.exe` (`777.982.464 B`, chưa commit/push) |
+| EGUI-49 | Chuyển Audio/Video Engine của `yourust-egui` sang đa nền tảng (`rodio` + `cpal` + `symphonia` + `rusty-opus` + `rubato` + `openh264`) & thêm Parallel Seek-Aware Stream Buffer | Xong | Gỡ `mf_audio.rs`, `wasapi.rs`, `native.rs` và feature `Win32_Media_Audio`; thêm `audio/{stream_buffer,decoder,output,engine}.rs`, `tempo.rs` (WSOLA + Hermite), `video/openh264_dec.rs` (giữ `mf_h264` làm fallback Windows); 4 worker tải song song (block đầu 64 KB, sau 256 KB, ưu tiên block seek, hỗ trợ `Range: bytes=`, `?range=`, HLS `.m3u8` & DASH); chuỗi DSP đủ `eq -> stereo -> reverb -> tempo -> limiter (+ norm) -> spectrum`; sửa lỗi `rusty-opus` `frame_size`; `clippy` ngoài `yourust-egui` sạch (`0` lỗi), `74/74` (`1 ignored`) `yourust-source`, `75/75` `yourust-egui` (`audio::`, `video::`, `backend::tests`), `0` cảnh báo mới, build debug xong (`SMOKE_EXIT=0`, `54,05–54,46 MB` RAM, `0,2604%` CPU idle; chưa test phát nhạc/MV live trên desktop, chưa commit/push) |
 
 Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 
@@ -653,4 +655,172 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo test -p yourust-platform --offline`: `20 passed; 0 failed; 0 ignored` (`0.01s`, gồm `cleanup_stale_temp_cookie_files_removes_only_temp_cookies`).
   - `cargo test -p yourust-egui --offline -- backend::tests audio::`: `58 passed; 0 failed; 1 ignored` (`1.67s`).
   - `cargo build -p yourust-egui --offline`: thành công (`1m 33s`, `target\debug\yourust-egui.exe` = `777.339.392 B`).
-- **Lưu ý trung thực:** Lúc `23:16:30`, `yourust.log` vẫn ghi `YouRust 2.3.0 starting` và `egui-ui\webview` chưa tồn tại (tệp `temp-cookies-9516.txt` cũng vừa được bản `2.3.0` tạo thêm lúc `23:16:30` và đã bị xóa cùng 17 tệp cũ). `EGUI-47` chưa commit/push và còn 1 cảnh báo nhỏ `unused_imports` (`Path, PathBuf` ở `audio.rs:3`).
+- **Lưu ý trung thực:** Lúc `23:16:30`, `yourust.log` vẫn ghi `YouRust 2.3.0 starting` và `egui-ui\webview` chưa tồn tại (tệp `temp-cookies-9516.txt` cũng vừa được bản `2.3.0` tạo thêm lúc `23:16:30` và đã bị xóa cùng 17 tệp cũ). `EGUI-47` đã dọn `unused_imports` (`audio.rs:3`), commit `c152300` và push `origin/main` (không build lại release theo yêu cầu chủ dự án).
+
+### EGUI-48 · Chuẩn hóa ngôn ngữ `en-US` và `vi-VN` — Xong
+- **Không thêm crate mới** (`Cargo.toml` / `Cargo.lock` không thay đổi).
+- **Đã triển khai:**
+  - **Gỡ chuỗi tiếng Việt hard-code trong Rust (nguyên nhân lọt sang giao diện tiếng Anh):**
+    - `crates/yourust-platform/src/webview_login.rs`, `src/lib.rs`: thêm `LoginWindowTitles`, `run_webview2_login_with_titles`, `run_spotify_webview2_login_with_titles`; đổi tiêu đề mặc định sang tiếng Anh sạch.
+    - `crates/yourust-egui/src/login.rs`: truyền tiêu đề cửa sổ đăng nhập Google/Spotify theo ngôn ngữ app qua `tr!`.
+    - `crates/yourust-egui/src/ui/integrations.rs`: thay toast Discord hard-code bằng `tr!("status-discord-start-failed")`.
+    - `crates/yourust-egui/src/lastfm.rs`: thay 2 thông báo lỗi hard-code bằng `tr!("lastfm-missing-api-key")` và `tr!("lastfm-auth-timeout")`.
+  - **Chuẩn hóa `en-US`:** thêm 7 khóa mới (`details.ftl`, `status-details.ftl`), đổi `"YT Music couldn't open"` → `"YouRust couldn't open"` (`window.ftl`), cập nhật 4 dòng OAuth cũ trong `transfer.ftl` cho khớp luồng Web Player mới.
+  - **Dịch đủ 80 khóa còn thiếu + 7 khóa mới sang `vi-VN` (100% khớp khóa với `en-US`):** `settings.ftl` (+48), `status-details.ftl` (+14), `window.ftl` (+9, dùng `YouRust`), `details.ftl` (+7), `settings-extra.ftl` (+4), `interface.ftl` (+3 và sửa `Phát`/`Âm lượng`/`Phát ngẫu nhiên`/`Đã phát gần đây`), `browse-categories.ftl` (+2).
+  - **Sửa nhãn dịch máy trong `vi-VN/player.ftl`:** `Âm lượng { $percent }%`, `Phát { $title }`, `Phát tiếp theo`, `Đang phát từ nghệ sĩ`, `Bắt đầu đài phát thanh`, `Trễ/Sớm lời bài hát`, `Độ lệch thời gian lời bài hát…`.
+  - **Unit test tự động (`crates/yourust-egui/src/i18n.rs`):** thêm `vi_vn_matches_en_us_keys_and_en_us_has_no_vietnamese` dùng `defined_ids` kiểm tra parse Fluent sạch, khớp 100% khóa `en-US`/`vi-VN`, và không có ký tự tiếng Việt trong bất kỳ thông điệp `en-US` nào.
+- **Kiểm tra (offline, GNU toolchain):**
+  - `rustfmt` trên 6 tệp Rust đã sửa: thành công.
+  - `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: sạch `0` lỗi, `0` cảnh báo (`17.23s`).
+  - `cargo test -p yourust-platform --offline`: `20 passed; 0 failed; 0 ignored` (`0.01s`).
+  - `cargo test -p yourust-egui --offline -- i18n::tests`: `8 passed; 0 failed; 1 ignored` (`0.05s`, gồm `vi_vn_matches_en_us_keys_and_en_us_has_no_vietnamese ... ok`).
+  - `cargo build -p yourust-egui --offline`: thành công (`56.88s`, `target\debug\yourust-egui.exe` = `777.982.464 B`, 103 cảnh báo cũ không phát sinh cảnh báo mới).
+- **Lưu ý:** Playlist *đã tạo sẵn* trên YouTube Music khi app đang ở tiếng Việt sẽ giữ nguyên tên phía YouTube (`"... (từ Spotify)"`); các playlist mới nhập ở chế độ tiếng Anh sẽ dùng `"... (from Spotify)"`. Chưa nâng version, chưa build release/installer, chưa `git commit`/`git push`.
+
+### EGUI-49 · Chuyển Audio/Video Engine của `yourust-egui` sang đa nền tảng + thêm Parallel Stream Buffer — Xong
+- **Crate mới thêm từ crates.io (đã khóa trong `Cargo.lock`):**
+  - `rodio = "0.23.0"` (`https://github.com/RustAudio/rodio`, `default-features = false, features = ["playback"]`): luồng phát âm thanh đa nền tảng (`MixerDeviceSink` + `Source`).
+  - `cpal = "0.18.2"` (`https://github.com/RustAudio/cpal`): liệt kê/chọn thiết bị đầu ra đa nền tảng (khớp phiên bản phụ thuộc của `rodio`).
+  - `symphonia = "0.5.5"` (`https://github.com/pdeljanov/Symphonia`, `default-features = false`, features: `aac`, `alac`, `flac`, `isomp4`, `mkv`, `mp3`, `ogg`, `pcm`, `vorbis`, `wav`): demux & decode thuần Rust.
+  - `rusty-opus = "0.9.1"` (`https://github.com/Remade-With-Rust/rusty-opus`): giải mã Opus thuần Rust (không cần C/FFI `libopus`).
+  - `rubato = "5.2.0"` (`https://github.com/HEnquist/rubato`): chuyển đổi tần số lấy mẫu FFT (`Fft<f32>`).
+  - `audioadapter-buffers = "5.2.0"` (`https://github.com/HEnquist/audioadapter`): adapter bộ đệm `InterleavedSlice` cho `rubato` 5.x.
+  - `openh264 = "0.9.10"` (`https://github.com/ralfbiedert/openh264-rust`, `default-features = false, features = ["source"]`): giải mã H.264 đồng nhất trên Windows/Linux/macOS (biên dịch tĩnh bằng `w64devkit`).
+  - `ureq = "2.12.1"` (`https://github.com/algesten/ureq`, chỉ trong `[target.'cfg(not(windows))'.dependencies]` của `yourust-source`): HTTP/HTTPS transport cho Linux/macOS (Windows tiếp tục dùng `WinHttpTransport`, không thêm crate mạng/TLS).
+- **Đã triển khai:**
+  - **Transport đa nền tảng (`crates/yourust-source/src/{http.rs,lib.rs}`):** bổ sung `HttpStreamMeta`, `parse_content_range_total`, `stream_bytes_with_meta` (`WinHttpTransport` truy vấn `Content-Length`, `Content-Range`, `Accept-Ranges`), thêm `UreqTransport` (`#[cfg(not(windows))]`) và xuất `DefaultHttpTransport`.
+  - **Parallel Seek-Aware Stream Buffer (`crates/yourust-egui/src/audio/stream_buffer.rs`):** `ParallelStreamBuffer` dùng **4 worker**, block đầu **64 KB**, các block sau **256 KB**, ưu tiên block tại vị trí đang đọc/seek và hủy kết nối cũ khi tua xa; hỗ trợ cả `Range: bytes=from-to` (SoundCloud/HTTP trực tiếp) lẫn `?range=from-to`/`&range=from-to` (YouTube `googlevideo.com`), tự fallback đọc tuần tự nếu server trả HTTP 200 không hỗ trợ Range; thêm `SplicedFmp4Source` cho seek O(1) theo `sidx` và `SegmentedStreamSource` (4 worker) hỗ trợ HLS `.m3u8` (master/media, `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, tách PES âm thanh MPEG-TS) và danh sách segment DASH.
+  - **Audio Engine & DSP (`crates/yourust-egui/src/audio/`):**
+    - Xóa `mf_audio.rs`, `wasapi.rs`, `native.rs`; bỏ feature `Win32_Media_Audio` khỏi `crates/yourust-egui/Cargo.toml`.
+    - Giữ nguyên interface `AudioCmd` / `AudioHandle` trong `audio.rs` (không phá vỡ `backend.rs` và UI); đổi `backend.rs` sang gọi `crate::audio::decoder::parse_aac_track`.
+    - `tempo.rs`: triển khai thật `Tempo` (bypass bit-exact ở `1.0x`, cubic Hermite varispeed, WSOLA stereo ~24 ms Hann / ±8 ms tương quan `L + R` giữ cao độ).
+    - `decoder.rs`: `UnifiedAudioDecoder` kết hợp Symphonia + `rusty-opus` (sửa lỗi `rusty-opus 0.9.1` yêu cầu truyền đúng số mẫu gói RFC 6716 qua `opus_packet_samples_48k` thay vì kích thước buffer 5760) + `rubato::Fft` resampling, giữ `parse_aac_track` thuần Rust.
+    - `output.rs`: `RodioOutput` (`rodio` + `cpal`) chạy trọn chuỗi DSP **`eq` -> `stereo` -> `reverb` -> `tempo` -> `limiter` (+ `norm`) -> `spectrum`**, fade mượt khi pause/resume, tự hạ `level_env = 0.0` sau fade-out và tự đóng sink sau `2s` tạm dừng (`need_audio = q.playing`) để giữ CPU idle ~0%.
+    - `engine.rs`: `CrossPlatformAudioEngine` hỗ trợ file cục bộ, HTTP trực tiếp/SoundCloud/Opus, HLS `.m3u8`, và DASH fMP4 AAC (giữ `WEB_REMIX` Premium 256 kbps, cache `sidx`, `known_duration_ms`, `pts_offset_secs` và failover profile khi HTTP 403).
+  - **Video Decoder (`crates/yourust-egui/src/video/{openh264_dec.rs,mod.rs}`):** `OpenH264Decoder` (`Flush::NoFlush` cho DPB B-frame) làm decoder mặc định đồng nhất trên Windows/Linux/macOS; giữ `#[cfg(windows)] mf_h264` chỉ làm fallback runtime khi gặp bitstream High Profile không được OpenH264 hỗ trợ; gỡ rào `#[cfg(windows)]` quanh `Player`/`run_fmp4`, thêm `i420_planes_to_image`, dùng `native_append_range_query`.
+- **Kiểm tra & số đo thật (offline, 0 request mạng ngoài, GNU toolchain):**
+  - `rustfmt` trên 11 tệp Rust đã sửa/thêm (giữ nguyên `build.rs` và các tệp uncommitted cũ ngoài phạm vi).
+  - `cargo test -p yourust-source --offline`: **`74 passed; 0 failed; 1 ignored`** (`0.28s`).
+  - `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`12.67s`).
+  - `cargo test -p yourust-egui --offline -- audio:: video:: backend::tests`: **`75 passed; 0 failed; 0 ignored`** (`4.35s`, gồm loopback `127.0.0.1` HTTP `Range:` song song, `?range=`, seek nhảy trực tiếp bỏ qua block giữa, HLS `.m3u8`, `rusty-opus` roundtrip + `rubato` `44.1 kHz -> 48 kHz`, Symphonia WAV, `Tempo` WSOLA/varispeed, trọn chuỗi DSP, và `openh264` roundtrip với stride có padding).
+  - `cargo build -p yourust-egui --offline`: thành công (`1m 01s`), giảm từ 107 xuống 100 cảnh báo cũ, **`NEW_MODULE_WARNINGS=0`** trên toàn bộ file `audio/` và `video/` mới/sửa.
+  - Smoke test cô lập (`YTM_DATA_DIR=target\tmp\smoke-egui49`, `YTM_BACKGROUND=1`, `--exit-after 4`, **chạy ngay trước chỉnh sửa nhỏ cuối ở `output.rs`/`engine.rs`**): **`SMOKE_EXIT=0`**, `target\debug\yourust-egui.exe` = `844.151.296 B`, `PrivateMemorySize64` = `54,05 MB -> 54,46 MB`, CPU idle = `0,2604%` (12 luồng).
+- **Lưu ý / chưa làm:** Chưa chạy phát nhạc/MV live qua YouTube/SoundCloud thật trên desktop, chưa build release/installer, chưa `git commit`/`git push`. Không đụng vào các thay đổi chưa commit sẵn có (`build.rs`, `PROMPTS.md`, `locales/*`, `i18n.rs`, `lastfm.rs`, `login.rs`, `ui/integrations.rs`, `yourust-platform/*`).
+
+### EGUI-50 · Sửa lỗi video 1 tiếng không tải được, đứng hình MV khi tua & lỗi `Tempo` underrun sau `EGUI-49` — Xong
+- **Quyền đã được cấp (2026-12-29):** Chủ dự án yêu cầu `"đọc log để hiểu rõ hơn"`, cho phép đọc `%LOCALAPPDATA%\yourust\egui-ui\yourust.log` và `yourust.prev.log`.
+- **Không thêm crate mới** (`Cargo.toml` / `Cargo.lock` không thay đổi).
+- **Nguyên nhân gốc đã xác định từ `yourust.log` và mã nguồn:**
+  1. **Video/bài dài 1 tiếng (`R-0sHWWoLQA`) không load được:**
+     - `SplicedFmp4Source::is_seekable()` trả `true`, khiến Symphonia `IsoMp4Reader` quét tuyến tính toàn bộ `moof`/`mdat` xuyên suốt file 1 tiếng trong lúc `get_probe().format(...)` (`yourust.log` ghi `stream_buffer` bắn block 21..24 ở 5,3–6,3 MB ngay sau `audio ready` 11 ms, trước khi phát tiếng).
+     - `ParallelStreamBuffer::open` luôn khởi chạy worker từ byte `0` trước khi `retarget(frag.offset)`, và `PREFETCH_WINDOW_BLOCKS = 12` nạp dồn 3 MiB.
+     - `open_track` cache `index` trước khi `open_from_fmp4_index` thành công; khi gặp `HTTP 403` không loại cache, không đánh dấu `VISIONOS` bị throttle, không thử profile khác và không fallback sang Opus `itag=251`/HLS.
+     - `ParallelStreamBuffer::read` / `SegmentedStreamSource::read` trả `ErrorKind::UnexpectedEof` cho lỗi HTTP 403/mạng, khiến decoder hiểu nhầm là EOF bình thường.
+  2. **Bài có MV (`vYE2WyHypF0`) đứng hình sau khi tua vài đoạn:**
+     - `yourust.log` (`02:02:38..02:02:46`) ghi `video fmp4 decoder stopped: fragment HTTP 403` trên `VISIONOS` sau 3 lần tua (`0.0s -> 65.8s -> 67.4s -> 50.0s`). `run_fmp4` không có failover profile nên dừng hẳn (`shared.failed = true`) và để lại URL `VISIONOS` hỏng trong cả `fmp4_cache` lẫn `video_stream_cache` (mở lại lúc `02:03:03` dính cache chết sau 11 ms).
+     - `CrossPlatformAudioEngine::seek` chỉ `reset_stream` sau khi `perform_seek` hoàn tất (chậm 150–400 ms HTTP), làm PCM cũ tiếp tục ghi đè `AudioStatus::position_ms` về mốc cũ, kéo `run_fmp4` tua giật lặp lại.
+     - `OpenH264Decoder` (`Flush::NoFlush`) không gọi `drain_all()` trước khung IDR, làm tồn đọng `Pts` cũ trong `pending` heap.
+  3. **Lỗi ẩn trong DSP `Tempo` (`tempo.rs`):** Khi `speed != 1.0` hoặc `pitch != 0`, nếu hàng đợi `RodioOutput` rỗng tạm thời lúc mới phát/tua (`upstream_eos == false`), `Tempo` tự chốt `in_eos = true` / `resample_eos = true` vĩnh viễn và im tiếng.
+- **Đã triển khai:**
+  - `crates/yourust-source/src/stream.rs`: thêm `visionos_video_throttled`, `mark_visionos_video_throttled`, `is_visionos_video_throttled`, `resolve_video_fmp4_excluding`, lọc `VISIONOS` khỏi `cached_fmp4`/`resolve_video_fmp4_inner`/`resolve_with_profiles` khi đã bị throttle (+1 test).
+  - `crates/yourust-egui/src/audio/stream_buffer.rs`: hạ `PREFETCH_WINDOW_BLOCKS` `12 -> 4`, thêm `ParallelStreamBuffer::open_at`, đặt `SplicedFmp4Source::{is_seekable() -> false, byte_len() -> None}`, đổi lỗi HTTP/mạng sang `io::Error::other` (+3 test).
+  - `crates/yourust-egui/src/audio/tempo.rs`: truyền `upstream_eos: bool` vào `Tempo::next_frame` (chỉ chốt EOS khi thực sự hết luồng, +1 test hồi phục sau 50 lần rỗng).
+  - `crates/yourust-egui/src/audio/output.rs`: truyền `q.eos` vào `DspChain::process_frame` và bật `limiter.boost()` khi `reverb.process` hoạt động.
+  - `crates/yourust-egui/src/audio/decoder.rs`: ánh xạ tên codec thân thiện (`aac`, `alac`, `flac`, `mp3`, `vorbis`, `pcm`) và thêm test fMP4 1 tiếng `60 MiB` mở qua `SplicedFmp4Source` không quét toàn bộ file.
+  - `crates/yourust-egui/src/audio/engine.rs`: gọi `output.reset_stream` ngay trong `CrossPlatformAudioEngine::seek`, gộp các lệnh `Seek` liên tiếp (`coalescing`), kiểm tra `seek_seq` trước khi reset sau `perform_seek`, dùng `open_at(..., frag.offset)`, resume đọc đủ `sidx` trong `fetch_fmp4_index`, chỉ cache index sau khi mở thành công và xoay vòng profile fMP4 + fallback Opus/HLS khi lỗi `403`.
+  - `crates/yourust-egui/src/innertube.rs`, `backend.rs`, `video/openh264_dec.rs`, `video/mod.rs`: thêm `video_id`/`max_height`/`client_name` vào `VideoStream`, lọc cache `VISIONOS` khi đã bị throttle, thêm failover profile tự động trong `run_fmp4` khi gặp `HTTP 403`/lỗi mạng, drain DPB trước mọi lát IDR (`has_idr_slice`) và cuối fragment, giới hạn `MAX_PENDING_PTS = 16`, hạ `SEEK_BACK = 0.25` và sửa `seek_target` khi tua ngược từ EOF (+2 test).
+- **Kiểm tra & số đo thật (offline, 0 request mạng ngoài, GNU toolchain):**
+  - `rustfmt` trên 10 tệp Rust đã sửa (không chạm `build.rs` và các tệp uncommitted cũ).
+  - `cargo clippy --workspace --exclude yourust-egui --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`8.39s`).
+  - `cargo test -p yourust-source --offline`: **`75 passed; 0 failed; 1 ignored`** (`0.28s`).
+  - `cargo test -p yourust-egui --offline -- audio:: video:: backend::tests`: **`82 passed; 0 failed; 0 ignored`** (`1.65s`).
+  - `cargo build -p yourust-egui --offline`: thành công (`1m 17s`, 101 cảnh báo cũ + 1 cảnh báo nhỏ `unused_variable` `init_len` trong test `decoder.rs`, 0 cảnh báo ở code chạy thật mới/sửa).
+  - Smoke test cô lập (`YTM_DATA_DIR=target\tmp\smoke-egui50`, `YTM_BACKGROUND=1`, `--exit-after 4`, bỏ `bin\` khỏi `PATH`): **`SMOKE_EXIT=0`**, `PrivateMemorySize64` = **`54.24 MB -> 54.24 MB`**, CPU idle = **`0%`** (12 luồng).
+- **Lưu ý / chưa làm:** Chưa chạy phát lại video 1 tiếng / MV thực tế trên mạng YouTube thật sau khi sửa (chờ chủ dự án kiểm chứng trực tiếp bằng `target\debug\yourust-egui.exe`), chưa build release/installer, chưa `git commit`/`git push`.
+
+### EGUI-50b · Xác nhận log phát thực tế, dọn cảnh báo `init_len`/`total_len` & đánh giá khả năng chạy native Linux/macOS (`3.0.0`) — Xong
+- **Quyền đã được cấp (2026-12-29):** Chủ dự án đồng ý đọc `%LOCALAPPDATA%\yourust\egui-ui\yourust.log` và `yourust.prev.log`.
+- **Kết quả kiểm chứng thực tế từ `yourust.log` (`2026-12-29T07:43:20Z..07:49:16Z`):**
+  - Video 1 tiếng `R-0sHWWoLQA` (`1920x1080`, 425 fragments): âm thanh mở và bắt đầu phát trong **`14 ms`** (`codec=aac bitrate=129kbps sample_rate=44100Hz itag=140 engine=rodio-symphonia`), **`0` lỗi `HTTP 403`**, **`0` `symphonia probe failed`**, **`0` `video fmp4 decoder stopped`**.
+  - Tua liên tiếp **8 lần** xuyên suốt ~18 phút (`342.6s -> 648.8s -> 655.4s -> 908.1s -> 913.6s -> 917.4s -> 1068.7s -> 1069.3s -> 1074.9s`) đều mượt (`43–73 ms` mỗi khung đầu sau khi fallback sang Windows MF).
+  - **Ghi nhận quan trọng:** Với luồng 1080p High Profile `R-0sHWWoLQA`, `OpenH264` báo `OpenH264 decode failed` tại `655.4s` và `913.6s` và đã tự chuyển sang `Windows MF fallback` mượt. Trên Linux/macOS hiện chưa có decoder H.264 dự phòng thứ hai.
+- **Dọn cảnh báo & kiểm tra offline:**
+  - Xóa biến thừa `init_len` ở `crates/yourust-egui/src/audio/decoder.rs` và gắn `#[allow(dead_code)]` cho `ParallelStreamBuffer::total_len` ở `crates/yourust-egui/src/audio/stream_buffer.rs`.
+  - `rustfmt` sạch 2 tệp; `cargo build -p yourust-egui --offline` giảm từ 102 xuống **100 cảnh báo cũ** (`0` cảnh báo ở `audio/decoder.rs`, `audio/stream_buffer.rs`, `audio/engine.rs`, `audio/output.rs`, `audio/tempo.rs`, `video/`).
+- **Đánh giá sẵn sàng Linux/macOS (`3.0.0`) — CHƯA SẴN SÀNG:**
+  - Core audio/video (`EGUI-49`/`EGUI-50`) và `yourust-source::DefaultHttpTransport` (`UreqTransport`) đã đa nền tảng, **nhưng chưa thể biên dịch/chạy native trên Linux/macOS** vì:
+    1. 6 tệp trong `yourust-egui` vẫn gọi thẳng `WinHttpTransport` (`backend.rs`, `lastfm.rs`, `update.rs`, `sponsorblock.rs`, `translate.rs`, `transfer/spotify.rs`).
+    2. `jam.rs` có 41 chỗ gọi WinHTTP WebSocket (chưa có backend Linux/macOS).
+    3. `yourust-platform` (`credentials.rs`, `webview_login.rs`, `single_instance.rs`) và `login.rs` phụ thuộc Windows Credential Manager/DPAPI + WebView2.
+    4. Các module OS/UI (`theme.rs`, `backdrop.rs`, `tray.rs`, `ui/titlebar.rs`, `ui/mini.rs`, `update.rs`) và `.github/workflows/` CI/packaging cho Linux/macOS chưa hoàn tất.
+  - Vì vậy **chưa nâng lên `3.0.0`** và **chưa commit/đóng gói** (do câu lệnh giữ nguyên phần `<chọn: ...>` chưa chọn giữa commit cục bộ hay nâng version + đóng gói Windows).
+
+### EGUI-51 · Chuyển 6 tệp sang `DefaultHttpTransport`, tách `cfg(windows)`, xóa code cũ & đổi tên `yourust-egui` → `yourust` — Xong
+- **Không thêm crate mới.** Gỡ bỏ phụ thuộc cũ (`iced`, `image 0.24.9`, `libmpv2`, `tokio`, `toml`, `yourust-player`) khỏi `[workspace.dependencies]` trong `Cargo.toml`.
+- **Đã triển khai:**
+  - **Chuẩn hóa `yourust_source::DefaultHttpTransport` (`crates/yourust-source/src/{http.rs,lib.rs,ytm.rs,stream.rs,js_solver.rs}`):** gỡ alias tạm `WinHttpTransport = UreqTransport` trên `not(windows)`, xuất `WinHttpTransport` chỉ khi `#[cfg(windows)]`, chuyển `YtmClient::new()`, `InnerTubeStreamClient::new()`/`default()` và test `js_solver.rs` sang `DefaultHttpTransport`.
+  - **Xóa code `yourust` cũ & đổi tên `crates/yourust-egui` → `crates/yourust`:** xóa `crates/yourust-app`, `crates/yourust-player`, `t0-poc`; chuyển toàn bộ `crates/yourust-egui` sang `crates/yourust` (`name = "yourust"`, `default-members = ["crates/yourust"]`). Cập nhật `build.rs`, `log_file.rs` (`DEFAULT_FILTER = "warn,yourust=info,yourust_source=info"`), `main.rs` (`app_id = "yourust"`, giữ `paths.data_dir.join("egui-ui")` trên Windows để bảo toàn dữ liệu người dùng cũ), `media.rs`, `appicon.rs`, `autostart.rs`, `update.rs`, `installer/yourust.iss` (thêm `[InstallDelete]` dọn `yourust-egui.exe`), `scripts/package-release.ps1`, `scripts/build-installer.ps1`, `crates/yourust-setup/src/main.rs`, `run-yourust.ps1`, `.gitignore`, `README.md`.
+  - **Chuyển 6 tệp sang `DefaultHttpTransport` (`0` kết quả `WinHttpTransport` còn lại trong `crates/yourust/src`):** `backend.rs`, `lastfm.rs`, `update.rs`, `sponsorblock.rs`, `translate.rs`, `transfer/spotify.rs`.
+  - **Tách `cfg(windows)` & fallback đa nền tảng:** `login.rs` (fallback thông báo chỉ hỗ trợ WebView2 trên Windows), `backend.rs` (chặn `run_webview2_silent_refresh` sau `#[cfg(windows)]`), `open.rs` (sửa nhánh `open`/`xdg-open` thiếu `std::process::Command`), `macos.rs` (đồng bộ `Cmd` với `ui/integrations.rs`), `update.rs` (thêm `bundle_of`, tách `installed()` và `start_after_exit` cho non-Windows), `theme.rs` (gọn `MappedFile::leak_static`), `tray.rs`, và `crates/yourust-platform/src/credentials.rs` (`#[cfg(windows)]` cho test DPAPI).
+- **Kiểm tra & số đo thật (offline, GNU toolchain, 0 request mạng ngoài):**
+  - Kiểm tra tĩnh: `WinHttpTransport` trong `crates/yourust/src` = **`0`**, `yourust-egui` trong `crates/yourust/src` = **`0`**, `crates/yourust-app`/`crates/yourust-player`/`crates/yourust-egui`/`t0-poc` đều `False`.
+  - `rustfmt` trên 23 tệp Rust đã sửa: thành công.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`34.95s`).
+  - `cargo test --workspace --exclude yourust --offline`: **154/154 passed** (`yourust-lyrics` 43, `yourust-platform` 20, `yourust-setup` 6, `yourust-source` 75 + 1 ignored, `yourust-translit` 10).
+  - `cargo build -p yourust --offline`: thành công (`1m 53s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+  - `cargo test -p yourust --offline -- audio:: video:: backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests`: **`168 passed; 1 failed; 1 ignored`**. Test trượt là `ui::mini::tests::latin_only_lyrics_transliterates_korean_chinese_and_hides_unromanized_japanese` (dòng 5850 `ui/mini.rs` — không sửa trong nhiệm vụ này).
+  - Smoke test cô lập (`YTM_DATA_DIR=target\tmp\smoke-egui51`, `YTM_BACKGROUND=1`, `--exit-after 4`, bỏ `bin\` khỏi `PATH`): **`SMOKE_EXIT=0`**, `target\debug\yourust.exe` = **`841.594.368 B`**, `PrivateMemorySize64` = **`53.92 MB -> 53.92 MB`**, CPU idle = **`0%`**. `yourust.log` ghi đúng `INFO yourust YouRust 2.3.1 starting`.
+- **Chưa làm:** chưa đụng `PROMPTS.md`, chưa `git commit`/`git push`, chưa build release/installer. Chưa port `yourust-lyrics`/`yourust-translit` HTTP sang `not(windows)`, `yourust-platform` keychain Linux/macOS và `jam.rs` WebSocket đa nền tảng.
+
+### EGUI-52 · Port non-Windows cho `yourust-lyrics`, `yourust-translit`, `yourust-platform` & sửa test `mini::tests` — Xong
+- **Không thêm crate ngoài mới** (tái sử dụng `ureq = "2.12"` (`ureq 2.12.1`) đã có sẵn trong `Cargo.lock`).
+- **Đã triển khai:**
+  - **`yourust-lyrics` (`Cargo.toml`, `src/{http.rs,lib.rs,service.rs}`):** thêm `UreqLyricsClient` (`#[cfg(not(windows))]`) và alias `DefaultLyricsHttpClient` (`WinHttpLyricsClient` trên Windows, `UreqLyricsClient` trên Linux/macOS); gộp `LyricsService::with_default_providers_and_plain` thành 1 nhánh đa nền tảng dùng chung cho đủ 8 provider.
+  - **`yourust-translit` (`Cargo.toml`, `src/japanese.rs`):** thêm tải IPADIC qua `ureq` (`download_bytes` trên `not(windows)` với giới hạn `MAX_ARCHIVE_BYTES`), gỡ rào `#[cfg(windows)]` quanh `download_and_extract_ipadic`/`copy_dir_recursive`, và bổ sung `resolve_dict_dir()` cho macOS (`~/Library/Caches/yourust/lindera-ipadic`) & Linux (`$XDG_CACHE_HOME`/`~/.cache`).
+  - **`yourust-platform` (`src/{lib.rs,cookies.rs,credentials.rs,discord.rs}`):**
+    - `AppPaths`: thêm `from_macos_home`, `from_xdg` (bỏ qua giá trị rỗng/tương đối) và nhánh `from_env()` cho Windows/macOS/Linux (+2 test).
+    - `cookies.rs`: khóa quyền `0o600` trên Unix cho `TempCookieFile`.
+    - `credentials.rs`: thêm `write_private_file` (ghi nguyên tử, `0o600`/`0o700` trên Unix), `StorageBackend::PrivateFile` (`session.dat`), dọn cả `session.dat` trong `clear_local_files`, và envelope `YRST_PRIV_V1\0` cho `protect_bytes`/`unprotect_bytes` trên non-Windows (giữ nguyên Credential Manager/DPAPI trên Windows; **lưu ý trung thực:** trên Unix hiện bảo vệ bằng quyền file `0o600`, chưa tích hợp OS Keychain/Secret Service). Cập nhật `crates/yourust/src/lastfm.rs::save_session` dùng `write_private_file` (+2 test).
+    - `discord.rs`: thêm `IpcStream` (`UnixStream` trên Unix, `File` trên Windows) và `unix_ipc_candidate_paths_from` hỗ trợ native/Flatpak/Snap (+1 test).
+  - **`crates/yourust/src/ui/mini.rs`:** xác nhận test `latin_only_lyrics_transliterates_korean_chinese_and_hides_unromanized_japanese` fail do `yourust-translit` nay phiên âm offline được Hiragana (`"ありがとう"` → `"arigatou"`). Cập nhật & đổi tên thành `latin_only_lyrics_transliterates_cjk_korean_and_hides_unromanizable_lines`, giữ kiểm chứng ẩn dòng không chuyển Latin được (`"★☆"`) và track tiếng Quảng Đông (`"yue"`).
+- **Kiểm tra & số đo thật (offline, GNU toolchain, 0 request mạng ngoài):**
+  - `rustfmt` trên 10 tệp Rust đã sửa: exit code `0`.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`1.75s`).
+  - `cargo test --workspace --exclude yourust --offline`: **159 passed; 0 failed; 1 ignored** (`yourust-lyrics` 43, `yourust-platform` 25, `yourust-setup` 6, `yourust-source` 75 + 1 ignored, `yourust-translit` 10).
+  - `cargo test -p yourust --offline -- audio:: video:: backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests`: **`169 passed; 0 failed; 1 ignored`** (`4.35s`).
+  - `cargo build -p yourust --offline`: thành công (`49.58s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+- **Chưa làm:** chưa đụng `PROMPTS.md`, chưa `git commit`/`git push`, chưa build release/installer. Phần còn lại để chạy native Linux/macOS: WebSocket client đa nền tảng cho `jam.rs` và workflow CI/đóng gói Linux/macOS.
+
+### EGUI-53 · WebSocket đa nền tảng cho `jam.rs`, sửa `media.rs` MPRIS & tạo GitHub Actions CI — Xong một phần (chờ chạy CI thực tế)
+- **Không thêm crate ngoài mới** (chỉ khai báo các crate đã có sẵn trong `Cargo.lock`: `rustls 0.23.49`, `rustls-pki-types 1.16.0`, `webpki-roots 0.26.11`, `dbus 0.9.12`, `objc2 0.6.5`, `objc2-app-kit 0.3.2`, `objc2-foundation 0.3.2`).
+- **Đã triển khai:**
+  - **`crates/yourust/Cargo.toml`:** gắn dependency theo target (`[target.'cfg(not(windows))'.dependencies]`: `rustls`, `rustls-pki-types`, `webpki-roots`; `[target.'cfg(target_os = "linux")'.dependencies]`: `dbus`; `[target.'cfg(target_os = "macos")'.dependencies]`: `objc2`, `objc2-app-kit` và `objc2-foundation` với `default-features = false` để tránh kéo `objc2-core-video`).
+  - **Lưu ý `wgpu` `metal` trên macOS:** đã tạm bỏ `wgpu = { version = "30.0.1", default-features = false, features = ["metal"] }` vì `wgpu-core-deps-apple` chưa có trong `Cargo.lock`/cache offline của Windows (`cargo check --offline` báo lỗi không tìm thấy gói này). Cần bật lại và khóa `Cargo.lock` khi có mạng hoặc khi chạy CI macOS.
+  - **`crates/yourust/src/media.rs`:** gỡ các lời gọi không tồn tại trên `souvlaki 0.8.3` MPRIS (`controls.seeked`, `controls.set_shuffle`, `controls.set_loop_status`), giữ nguyên `set_volume` và `set_playback`; thu hẹp `#[cfg(test)]` cho `fn jumped`.
+  - **`crates/yourust/src/jam.rs`:** triển khai `#[cfg(any(not(windows), test))] mod portable_ws` (RFC 6455 `ws://` TCP và `wss://` qua `rustls` + `webpki-roots` trên non-Windows, handshake `101` + `Sec-WebSocket-Accept`, client masking, ping/pong/close, ghép frame text phân mảnh, giới hạn `MAX_WS_MESSAGE_BYTES`, reconnect backoff `RECONNECT_BACKOFF_MS`). Đấu `Jam::spawn_ws` nhánh `#[cfg(not(windows))]` vào `portable_ws::run_client`. Gỡ `#[cfg(windows)]` khỏi `live_loopback_host_and_guest_sync_state_requests_and_clean_end` và thêm 2 test: `portable_ws_loopback_host_and_guest_sync_state_requests_and_clean_end` và `portable_ws_codec_handles_masking_and_fragmented_frames`.
+  - **`.github/workflows/ci.yml`:** tạo workflow CI cho 3 hệ điều hành (`ubuntu-latest` kèm apt deps cho âm thanh/DBus/GTK/Wayland/X11/NASM, `macos-latest`, `windows-latest`) chạy `clippy` backend, test backend, test có chọn lọc `yourust` và `cargo build -p yourust --locked`. **Chưa `git push`.**
+- **Kiểm tra & số đo thật (offline, GNU toolchain, 0 request mạng ngoài):**
+  - `rustfmt --edition 2024 crates/yourust/src/jam.rs crates/yourust/src/media.rs`: exit code `0`.
+  - `cargo check -p yourust --offline`: thành công (`1m 20s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`0.79s`).
+  - `cargo test --workspace --exclude yourust --offline`: **159 passed; 0 failed; 1 ignored** (`yourust-lyrics` 43, `yourust-platform` 25, `yourust-setup` 6, `yourust-source` 75 + 1 ignored, `yourust-translit` 10).
+  - `cargo test -p yourust --offline -- jam:: media::tests audio:: video:: backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests`: **`198 passed; 0 failed; 1 ignored`** (`4.38s`).
+  - `cargo build -p yourust --offline`: thành công (`48.54s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+- **Chưa làm / lưu ý trung thực:** Chưa chạy biên dịch/test thực tế trên runner Linux/macOS (cần push nhánh để GitHub Actions chạy xác thực). Chưa đụng `PROMPTS.md`, chưa `git commit`/`git push`.
+
+### EGUI-53b · Rà soát `git status`/`diff` `EGUI-48..53`, bật lại `wgpu` `metal` trên macOS & lập kế hoạch commit — Xong (chờ duyệt commit/push)
+- **Đã triển khai:**
+  - Bật lại `wgpu = { version = "30.0.1", default-features = false, features = ["metal"] }` trong `[target.'cfg(target_os = "macos")'.dependencies]` của `crates/yourust/Cargo.toml`.
+  - Cập nhật `Cargo.lock` từ `crates.io`: chỉ thêm đúng 1 gói **`wgpu-core-deps-apple v30.0.2`**.
+  - Rà soát `git status --short`: `689` mục thay đổi (`M .gitignore`, `M Cargo.lock`, `M Cargo.toml`, `M PROGRESS.md`, `A PROMPTS.md` đang staged — **không đụng**, `M README.md`, xóa `crates/yourust-app`, `crates/yourust-player`, `t0-poc`, đổi tên `crates/yourust-egui` → `crates/yourust` với `635` tệp, thêm `.github/workflows/ci.yml`, sửa các crate backend + script đóng gói). Không có tệp rác (`.exe`, `.dll`, `.log`, `.tmp`, `.bak`, `.pdb`, `temp-cookies*`) trong `crates/yourust` và `.github` (`STRAY=0`).
+- **Kiểm tra:**
+  - `cargo check -p yourust` (có mạng từ `crates.io`): exit code `0`, `Locking 1 package ... Adding wgpu-core-deps-apple v30.0.2` (`0.89s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+  - `cargo check -p yourust --offline --locked`: `LOCKED_CHECK_EXIT=0` (khớp `Cargo.lock` cho CI).
+- **Chưa làm:** Chưa `git commit`, chưa `git push`, chưa đụng `PROMPTS.md`. Chờ chủ dự án duyệt kế hoạch commit (tách hoặc gộp) trước khi thực hiện.
+
+### EGUI-54 · Commit cục bộ theo Phương án A (3 commit, bỏ qua `PROMPTS.md`) và `git push origin main` chạy CI — Đang thực hiện
+- **Quyền đã được cấp (2026-12-30):** Chủ dự án duyệt thực hiện commit cục bộ theo Phương án A (bỏ qua `PROMPTS.md`) và `git push origin main` để chạy thử GitHub Actions CI trên Linux, macOS và Windows.
+- **3 commit dự kiến:**
+  1. `Port backend crates to non-Windows HTTP, Unix paths, and IPC`
+  2. `Consolidate workspace onto cross-platform yourust with rodio/symphonia/openh264 and portable WebSocket`
+  3. `Add GitHub Actions CI workflow for Linux, macOS, and Windows`
