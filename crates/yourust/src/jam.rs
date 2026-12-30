@@ -1727,9 +1727,8 @@ mod portable_ws {
         use std::sync::OnceLock;
         static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
         Arc::clone(CONFIG.get_or_init(|| {
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let cfg = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

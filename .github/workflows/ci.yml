@@ -21,7 +21,7 @@ env:
 
 jobs:
   linux:
-    name: Build & Test (Linux)
+    name: "Build & Test (Linux)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,12 +48,13 @@ jobs:
       - name: Test (backend crates)
         run: cargo test --workspace --exclude yourust --locked
       - name: Test (yourust targeted)
-        run: cargo test -p yourust --locked -- audio:: video:: jam:: media::tests backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests
+        run: |
+          cargo test -p yourust --locked -- audio:: video:: jam:: media::tests backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests
       - name: Build (yourust)
         run: cargo build -p yourust --locked
 
   macos:
-    name: Build & Test (macOS)
+    name: "Build & Test (macOS)"
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,12 +67,13 @@ jobs:
       - name: Test (backend crates)
         run: cargo test --workspace --exclude yourust --locked
       - name: Test (yourust targeted)
-        run: cargo test -p yourust --locked -- audio:: video:: jam:: media::tests backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests
+        run: |
+          cargo test -p yourust --locked -- audio:: video:: jam:: media::tests backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests
       - name: Build (yourust)
         run: cargo build -p yourust --locked
 
   windows:
-    name: Build & Test (Windows)
+    name: "Build & Test (Windows)"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +86,7 @@ jobs:
       - name: Test (backend crates)
         run: cargo test --workspace --exclude yourust --locked
       - name: Test (yourust targeted)
-        run: cargo test -p yourust --locked -- audio:: video:: jam:: media::tests backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests
+        run: |
+          cargo test -p yourust --locked -- audio:: video:: jam:: media::tests backend::tests lastfm::tests sponsorblock::tests translate::tests transfer:: update::tests log_file::tests autostart::tests deeplink::tests tray::tests rtss::tests awake::tests i18n::tests ui::mini::tests
       - name: Build (yourust)
         run: cargo build -p yourust --locked

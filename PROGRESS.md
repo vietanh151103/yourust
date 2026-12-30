@@ -818,9 +818,25 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo check -p yourust --offline --locked`: `LOCKED_CHECK_EXIT=0` (khớp `Cargo.lock` cho CI).
 - **Chưa làm:** Chưa `git commit`, chưa `git push`, chưa đụng `PROMPTS.md`. Chờ chủ dự án duyệt kế hoạch commit (tách hoặc gộp) trước khi thực hiện.
 
-### EGUI-54 · Commit cục bộ theo Phương án A (3 commit, bỏ qua `PROMPTS.md`) và `git push origin main` chạy CI — Đang thực hiện
+### EGUI-54 · Commit cục bộ theo Phương án A (3 commit, bỏ qua `PROMPTS.md`) và `git push origin main` chạy CI — Xong
 - **Quyền đã được cấp (2026-12-30):** Chủ dự án duyệt thực hiện commit cục bộ theo Phương án A (bỏ qua `PROMPTS.md`) và `git push origin main` để chạy thử GitHub Actions CI trên Linux, macOS và Windows.
-- **3 commit dự kiến:**
-  1. `Port backend crates to non-Windows HTTP, Unix paths, and IPC`
-  2. `Consolidate workspace onto cross-platform yourust with rodio/symphonia/openh264 and portable WebSocket`
-  3. `Add GitHub Actions CI workflow for Linux, macOS, and Windows`
+- **3 commit đã push (`c152300..4a21e33 main -> main`):**
+  1. `6540927` — `Port backend crates to non-Windows HTTP, Unix paths, and IPC`
+  2. `2fa4f4a` — `Consolidate workspace onto cross-platform yourust with rodio/symphonia/openh264 and portable WebSocket`
+  3. `4a21e33` — `Add GitHub Actions CI workflow for Linux, macOS, and Windows`
+
+### EGUI-55 · Kiểm tra run CI `52656050198`, sửa lỗi YAML `.github/workflows/ci.yml` & phòng ngừa lỗi build non-Windows — Xong (chờ phép `git push`)
+- **Kết quả kiểm tra GitHub Actions (`gh run view 52656050198 -R vietanh151103/yourust`):**
+  - `headSha`: `4a21e33076ab854373a982a23879b1e819774ca9`, `status`: `completed`, `conclusion`: `failure`, **`jobs: []`**.
+  - **Nguyên nhân:** lỗi cú pháp YAML tại `.github/workflows/ci.yml#L51` (và lặp ở dòng 69, 87) vì `run: cargo test ... audio:: ...` không dùng block scalar nên YAML hiểu `audio:: ` là mapping key (`: `). Các job Linux, macOS và Windows **chưa từng bắt đầu chạy**.
+- **Đã sửa:**
+  - `.github/workflows/ci.yml`: đổi 3 dòng `Test (yourust targeted)` sang block scalar `run: |`, đặt dấu ngoặc kép cho tên job chứa `&` (`"Build & Test (Linux)"`, `"Build & Test (macOS)"`, `"Build & Test (Windows)"`).
+  - `crates/yourust/Cargo.toml`: bổ sung feature `"std"` cho `objc2-app-kit` và `objc2-foundation` trên macOS (do `default-features = false` tắt `"std"`).
+  - `crates/yourust/src/jam.rs`: đổi khởi tạo `rustls::RootCertStore` sang API chuẩn `rustls 0.23` (`RootCertStore::empty()` + `roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())`).
+- **Kiểm tra (offline, GNU toolchain, 0 request mạng ngoài):**
+  - Kiểm tra tĩnh `ci.yml`: `BAD_RUN_LINES=0` (không còn dòng `run: ...` chứa `: `).
+  - `rustfmt --edition 2024 crates/yourust/src/jam.rs`: exit code `0`.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`0.48s`).
+  - `cargo check -p yourust --offline --locked`: exit code `0` (`5.03s`, `100` cảnh báo cũ, `0` cảnh báo mới, `Cargo.lock` không đổi).
+  - `cargo test -p yourust --offline -- jam::`: **`21 passed; 0 failed; 0 ignored`** (`0.33s`).
+- **Chưa làm:** Chưa `git push` (chờ bạn cho phép push commit mới để kích hoạt lại CI trên Linux, macOS và Windows). Không chạm `PROMPTS.md`.
