@@ -1,8 +1,8 @@
 //! Secure cookie persistence using Windows Credential Manager / DPAPI on Windows
 //! and owner-only (`0o600`) private files on Unix until OS keychain integration is added.
 
-use crate::cookies::secure_delete_file;
 use crate::AuthError;
+use crate::cookies::secure_delete_file;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -101,6 +101,7 @@ pub struct SessionStatus {
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     data_dir: PathBuf,
+    #[cfg_attr(not(windows), allow(dead_code))]
     target_name: String,
 }
 
@@ -284,8 +285,8 @@ impl SessionStore {
 #[cfg(windows)]
 pub fn pkce_material() -> Result<(String, [u8; 32], String), AuthError> {
     use windows::Win32::Security::Cryptography::{
-        BCryptGenRandom, BCryptHash, BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        BCRYPT_ALG_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        BCryptGenRandom, BCryptHash,
     };
 
     let mut random = [0u8; 64];
@@ -322,15 +323,15 @@ mod win_sec {
     use crate::AuthError;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{LocalFree, ERROR_NOT_FOUND, HLOCAL};
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, HLOCAL, LocalFree};
     use windows::Win32::Security::Credentials::{
-        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
-        CRED_TYPE_GENERIC,
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+        CredReadW, CredWriteW,
     };
     use windows::Win32::Security::Cryptography::{
-        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
+    use windows::core::{PCWSTR, PWSTR};
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -518,24 +519,6 @@ mod win_sec {
 
     pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, AuthError> {
         decode_private_envelope(cipher)
-    }
-
-    pub fn cred_write_bytes(_target: &str, _bytes: &[u8]) -> Result<(), AuthError> {
-        Err(AuthError::Storage(
-            "Credential Manager requires Windows".to_string(),
-        ))
-    }
-
-    pub fn cred_read_bytes(_target: &str) -> Result<Option<Vec<u8>>, AuthError> {
-        Ok(None)
-    }
-
-    pub fn cred_exists(_target: &str) -> bool {
-        false
-    }
-
-    pub fn cred_delete(_target: &str) -> Result<(), AuthError> {
-        Ok(())
     }
 }
 

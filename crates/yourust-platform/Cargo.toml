@@ -8,11 +8,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-log.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+log.workspace = true
 webview2-com.workspace = true
 windows.workspace = true
 windows-core.workspace = true

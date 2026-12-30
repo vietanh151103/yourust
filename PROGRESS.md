@@ -840,3 +840,20 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo check -p yourust --offline --locked`: exit code `0` (`5.03s`, `100` cảnh báo cũ, `0` cảnh báo mới, `Cargo.lock` không đổi).
   - `cargo test -p yourust --offline -- jam::`: **`21 passed; 0 failed; 0 ignored`** (`0.33s`).
 - **Chưa làm:** Chưa `git push` (chờ bạn cho phép push commit mới để kích hoạt lại CI trên Linux, macOS và Windows). Không chạm `PROMPTS.md`.
+
+### EGUI-56 · Push `7001d81`, theo dõi CI run `52672805329` & sửa 5 lỗi `dead_code` non-Windows trong `yourust-platform` — Xong (chờ phép `git push`)
+- **Quyền đã được cấp (2026-12-30):** Chủ dự án đồng ý `git push origin main` commit `7001d81` (`4a21e33..7001d81 main -> main`).
+- **Kết quả GitHub Actions run `52672805329` (`https://github.com/vietanh151103/yourust/actions/runs/52672805329`):**
+  - **Build & Test (Windows):** **SUCCESS** (pass toàn bộ: `clippy`, test backend, test có chọn lọc `yourust`, `cargo build -p yourust --locked`).
+  - **Build & Test (Linux):** **FAILURE** ở `Clippy (backend crates)`.
+  - **Build & Test (macOS):** **FAILURE** ở `Clippy (backend crates)`.
+  - **Nguyên nhân duy nhất trên cả Linux & macOS:** 5 cảnh báo `dead_code` (bị `-D warnings` chặn) trong `crates/yourust-platform/src/credentials.rs` (`target_name` dòng 104 và 4 hàm stub không dùng `cred_write_bytes`, `cred_read_bytes`, `cred_exists`, `cred_delete` dòng 523..537), kèm 1 cảnh báo `cargo::unused_dependencies` cho `log` trong `crates/yourust-platform/Cargo.toml` (vì `log` chỉ dùng trong `system.rs` và `webview_login.rs` trên Windows). 4 crate backend còn lại (`yourust-source`, `yourust-lyrics`, `yourust-translit`, `yourust-setup`) đã pass `clippy` sạch trên cả 3 hệ điều hành.
+- **Đã sửa tối thiểu:**
+  - `crates/yourust-platform/src/credentials.rs`: gắn `#[cfg_attr(not(windows), allow(dead_code))]` cho `SessionStore::target_name` và xóa 4 hàm stub private không dùng trong `#[cfg(not(windows))] mod win_sec`.
+  - `crates/yourust-platform/Cargo.toml`: chuyển `log.workspace = true` vào `[target.'cfg(windows)'.dependencies]`.
+- **Kiểm tra offline trên Windows (GNU toolchain):**
+  - `rustfmt --edition 2024 crates/yourust-platform/src/credentials.rs`: exit code `0`.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`2.94s`).
+  - `cargo test -p yourust-platform --offline`: **`25 passed; 0 failed; 0 ignored`** (`0.01s`).
+  - `cargo check -p yourust --offline --locked`: exit code `0` (`5.98s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+- **Chưa làm:** Chưa `git push` commit sửa lỗi mới (chờ bạn cho phép push để CI Linux/macOS đi tiếp tới test backend, test `yourust` và build `yourust`). Không chạm `PROMPTS.md`.
