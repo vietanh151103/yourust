@@ -19,25 +19,25 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use cookies::{
-    apply_set_cookies_to_netscape, cleanup_stale_temp_cookie_files, format_netscape_cookie_file,
-    has_youtube_login_cookies, is_relevant_domain, parse_manual_cookies, NetscapeCookie,
-    TempCookieFile,
+    NetscapeCookie, TempCookieFile, apply_set_cookies_to_netscape, cleanup_stale_temp_cookie_files,
+    format_netscape_cookie_file, has_youtube_login_cookies, is_relevant_domain,
+    parse_manual_cookies,
 };
 pub use credentials::{
-    protect_bytes, unprotect_bytes, write_private_file, SessionStatus, SessionStore,
-    StorageBackend, CREDENTIAL_TARGET, SPOTIFY_CREDENTIAL_TARGET,
+    CREDENTIAL_TARGET, SPOTIFY_CREDENTIAL_TARGET, SessionStatus, SessionStore, StorageBackend,
+    protect_bytes, unprotect_bytes, write_private_file,
 };
 pub use discord::{DiscordActivity, DiscordRpcClient};
 #[cfg(windows)]
-pub use single_instance::{acquire_single_instance, InstanceStatus, SingleInstanceGuard};
+pub use single_instance::{InstanceStatus, SingleInstanceGuard, acquire_single_instance};
 pub use system::{
     MediaMetadata, MediaStatus, SystemEvent, SystemIntegration, SystemIntegrationConfig,
     SystemIntegrationStatus,
 };
 #[cfg(windows)]
 pub use webview_login::{
-    run_spotify_webview2_login, run_spotify_webview2_login_with_titles, run_webview2_login,
-    run_webview2_login_with_titles, run_webview2_silent_refresh, LoginWindowTitles,
+    LoginWindowTitles, run_spotify_webview2_login, run_spotify_webview2_login_with_titles,
+    run_webview2_login, run_webview2_login_with_titles, run_webview2_silent_refresh,
 };
 
 /// Display name of the application.
@@ -168,25 +168,15 @@ mod tests {
 
     #[test]
     fn resolves_paths_from_explicit_roots() {
-        let paths = AppPaths::from_roots(
-            r"C:\Users\Test\AppData\Roaming",
-            r"C:\Users\Test\AppData\Local",
-        );
-        assert_eq!(
-            paths.config_dir,
-            PathBuf::from(r"C:\Users\Test\AppData\Roaming\yourust")
-        );
-        assert_eq!(
-            paths.data_dir,
-            PathBuf::from(r"C:\Users\Test\AppData\Local\yourust")
-        );
-        assert_eq!(
-            paths.cache_dir,
-            PathBuf::from(r"C:\Users\Test\AppData\Local\yourust\cache")
-        );
+        let roaming = PathBuf::from(r"C:\Users\Test\AppData\Roaming");
+        let local = PathBuf::from(r"C:\Users\Test\AppData\Local");
+        let paths = AppPaths::from_roots(&roaming, &local);
+        assert_eq!(paths.config_dir, roaming.join("yourust"));
+        assert_eq!(paths.data_dir, local.join("yourust"));
+        assert_eq!(paths.cache_dir, local.join("yourust").join("cache"));
         assert_eq!(
             paths.config_file(),
-            PathBuf::from(r"C:\Users\Test\AppData\Roaming\yourust\config.toml")
+            roaming.join("yourust").join("config.toml")
         );
     }
 

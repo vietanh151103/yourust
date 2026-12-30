@@ -857,3 +857,20 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo test -p yourust-platform --offline`: **`25 passed; 0 failed; 0 ignored`** (`0.01s`).
   - `cargo check -p yourust --offline --locked`: exit code `0` (`5.98s`, `100` cảnh báo cũ, `0` cảnh báo mới).
 - **Chưa làm:** Chưa `git push` commit sửa lỗi mới (chờ bạn cho phép push để CI Linux/macOS đi tiếp tới test backend, test `yourust` và build `yourust`). Không chạm `PROMPTS.md`.
+
+### EGUI-57 · Push `5fd0f25`, theo dõi CI run `52679918623` & sửa test `resolves_paths_from_explicit_roots` trên Unix — Xong (chờ phép `git push`)
+- **Quyền đã được cấp (2026-12-30):** Chủ dự án đồng ý `git push origin main` commit `5fd0f25` (`7001d81..5fd0f25 main -> main`).
+- **Kết quả GitHub Actions run `52679918623` (`https://github.com/vietanh151103/yourust/actions/runs/52679918623`):**
+  - **Build & Test (Windows):** **SUCCESS** trong `10m26s` (pass toàn bộ 4 bước).
+  - **Build & Test (Linux):** **PASS `Clippy (backend crates)`**, **FAILURE** tại `Test (backend crates)` trong `2m23s`.
+    - `yourust-lyrics`: `43 passed; 0 failed`.
+    - `yourust-platform`: `18 passed; 1 failed` — duy nhất test `tests::resolves_paths_from_explicit_roots` (`crates/yourust-platform/src/lib.rs:175`) so sánh dấu `\` cứng với `PathBuf::join` (trên Linux `join` trả về `/`).
+  - **Build & Test (macOS):** **CANCELLED** (`steps: []`, GitHub Actions không cấp phát được runner `macos-latest` trong 15 phút — **không phải lỗi code**).
+- **Đã sửa tối thiểu:**
+  - `crates/yourust-platform/src/lib.rs`: dùng `roaming.join("yourust")` / `local.join("yourust")` thay vì chuỗi `\` cứng trong `tests::resolves_paths_from_explicit_roots`.
+- **Kiểm tra offline trên Windows (GNU toolchain):**
+  - `rustfmt --edition 2024 crates/yourust-platform/src/lib.rs`: exit code `0`.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`0.95s`).
+  - `cargo test -p yourust-platform --offline`: **`25 passed; 0 failed; 0 ignored`** (`0.02s`).
+  - `cargo check -p yourust --offline --locked`: exit code `0` (`3.76s`, `100` cảnh báo cũ, `0` cảnh báo mới).
+- **Chưa làm:** Chưa `git push` commit sửa test mới (chờ bạn cho phép push để chạy lại CI Linux/macOS/Windows). Không chạm `PROMPTS.md`.
