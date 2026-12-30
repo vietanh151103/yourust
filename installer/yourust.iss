@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.1"
+  #define MyAppVersion "3.0.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\target\tmp\setup-stage\payload"

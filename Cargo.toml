@@ -11,7 +11,7 @@ members = [
 default-members = ["crates/yourust"]
 
 [workspace.package]
-version = "2.3.1"
+version = "3.0.0"
 edition = "2021"
 publish = false
 

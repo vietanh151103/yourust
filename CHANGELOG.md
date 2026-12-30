@@ -2,6 +2,37 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [3.0.0] - 2026-12-30
+
+### Added
+- **Cross-platform Audio & Video Engine (`EGUI-49`):** Replaced the Windows-only Media Foundation + WASAPI audio stack with `rodio` + `symphonia` (AAC, ALAC, FLAC, ISOMP4, MKV, MP3, OGG, PCM, Vorbis, WAV) + `rusty-opus` + `rubato`, keeping the full DSP chain (`eq` → `stereo` → `reverb` → `tempo` → `limiter` → `spectrum`), and switched H.264 decoding to `openh264` across Windows, Linux, and macOS (keeping Windows Media Foundation as a runtime fallback on Windows).
+- **Parallel Seek-Aware Stream Buffer (`EGUI-49`):** 4-worker HTTP buffer (`64 KB` initial block, `256 KB` subsequent blocks) supporting standard `Range: bytes=from-to`, YouTube `?range=from-to`, HLS `.m3u8`, and DASH fMP4 streams.
+- **Native Linux & macOS Support (`EGUI-51..59`):**
+  - Added non-Windows `ureq` HTTP transport across `yourust-source`, `yourust-lyrics`, and `yourust-translit`.
+  - Added macOS/XDG app paths, owner-only `0o600` private session file storage, and Unix Discord IPC socket discovery in `yourust-platform`.
+  - Implemented cross-platform RFC 6455 WebSocket client (`portable_ws` over `rustls` + `webpki-roots`) in `jam.rs`.
+  - Enabled `wgpu` `metal` and `objc2-app-kit` `NSScreen` on macOS, plus `dbus` on Linux.
+- **GitHub Actions CI & Multi-OS Release Packaging (`EGUI-53..60`):** Added `.github/workflows/ci.yml` (verified green on Windows, Linux, and macOS in run `52688798389`) and `.github/workflows/release.yml` to build and publish Windows x64, Linux x64, and macOS arm64 artifacts.
+- **Localization Parity (`EGUI-48`):** Completed `vi-VN` translations matching 100% of `en-US` keys and removed hard-coded Vietnamese strings from Rust code, guarded by automated tests.
+
+### Changed
+- **Workspace Consolidation (`EGUI-51`):** Removed legacy `crates/yourust-app`, `crates/yourust-player`, and `t0-poc`; renamed `crates/yourust-egui` to `crates/yourust` and removed obsolete workspace dependencies (`iced`, `image 0.24.9`, `libmpv2`, `tokio`, `toml`, `yourust-player`).
+
+### Fixed
+- **1-Hour Video & Rapid MV Seeking Stability (`EGUI-50`):** Fixed Symphonia probing full 1-hour fMP4 files, added immediate stream reset & coalescing on seeks, added `VISIONOS` HTTP 403 throttling/failover, drained OpenH264 DPB before IDR frames, and fixed `Tempo` DSP premature EOS on temporary queue underruns.
+- **Non-Windows Compatibility (`EGUI-53`, `EGUI-56..58`):** Removed unsupported `souvlaki 0.8.3` MPRIS calls (`seeked`, `set_shuffle`, `set_loop_status`), cleaned non-Windows `dead_code` warnings in `yourust-platform`, and switched `yourust-platform` path tests to `PathBuf::join`.
+
+### Downloads
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/YouRust-Setup-x64.exe) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/YouRust-Setup-x64.sha256.txt)), [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-win-x64.zip) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-win-x64.zip.sha256.txt)).
+- **Linux x64:** [yourust_3.0.0_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust_3.0.0_amd64.deb) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust_3.0.0_amd64.deb.sha256.txt)), [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-linux-x64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-linux-x64.tar.gz.sha256.txt)).
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/YouRust-macOS-arm64.dmg) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/YouRust-macOS-arm64.dmg.sha256.txt)), [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-macos-arm64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-macos-arm64.tar.gz.sha256.txt)).
+
+### Known Limitations on Linux & macOS (v3.0.0)
+- Session storage on Linux/macOS currently uses an owner-only (`0o600`) private file instead of Secret Service / macOS Keychain.
+- Interactive Google/Spotify WebView sign-in is Windows-only (WebView2); on Linux/macOS use manual cookie import where supported.
+- The macOS `.app`/`.dmg` is ad-hoc signed (not notarized with an Apple Developer ID); right-click → Open or remove quarantine if Gatekeeper blocks first launch.
+- H.264 video decoding uses OpenH264 without a secondary hardware decoder fallback on Linux/macOS.
+
 ## [2.3.1] - 2026-12-27
 
 ### Fixed

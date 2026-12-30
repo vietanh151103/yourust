@@ -1,0 +1,287 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: "Release Build (Windows x64)"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p yourust --locked
+      - name: Stage WebView2Loader.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "bin" | Out-Null
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $dll = Get-ChildItem -Path (Join-Path $cargoHome "registry\src") -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "webview2-com-sys-.*\\x64\\WebView2Loader\.dll$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $dll) {
+            $dll = Get-ChildItem -Path "target\release\build" -Filter "WebView2Loader.dll" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "webview2-com-sys-.*\\out\\x64\\WebView2Loader\.dll$" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+          }
+          if (-not $dll) {
+            Write-Error "Unable to locate x64 WebView2Loader.dll in Cargo registry or build output."
+          }
+          Copy-Item $dll.FullName "bin\WebView2Loader.dll" -Force
+          Write-Host "Copied WebView2Loader.dll from $($dll.FullName)"
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1 -SkipBuild -Zip -OutDir dist/yourust-win-x64
+          $zipHash = (Get-FileHash -Path "dist\yourust-win-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "dist\yourust-win-x64.zip.sha256.txt" -Value "$zipHash  yourust-win-x64.zip" -Encoding UTF8
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -SkipAppBuild -Mode Auto -DistDir dist/yourust-win-x64 -OutExe dist/YouRust-Setup-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          if-no-files-found: error
+          path: |
+            dist/YouRust-Setup-x64.exe
+            dist/YouRust-Setup-x64.sha256.txt
+            dist/yourust-win-x64.zip
+            dist/yourust-win-x64.zip.sha256.txt
+
+  build-linux:
+    name: "Release Build (Linux x64)"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            pkg-config \
+            nasm
+      - name: Build release binary
+        run: cargo build --release -p yourust --locked
+      - name: Package tarball and .deb
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f && /^version *=/{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)"
+          echo "Packaging YouRust Linux x64 v${VERSION}"
+
+          mkdir -p dist/yourust-linux-x64
+          cp target/release/yourust dist/yourust-linux-x64/yourust
+          chmod 755 dist/yourust-linux-x64/yourust
+          cp config.example.toml dist/yourust-linux-x64/config.example.toml
+          cp crates/yourust/assets/icon/icon.png dist/yourust-linux-x64/yourust.png
+
+          cat > dist/yourust-linux-x64/yourust.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=YouRust
+          Comment=Lightweight native music player (not affiliated with YouTube or Google)
+          Exec=yourust %u
+          Icon=yourust
+          Terminal=false
+          Categories=AudioVideo;Audio;Music;Player;
+          MimeType=x-scheme-handler/yourust;
+          StartupWMClass=yourust
+          EOF
+
+          cat > dist/yourust-linux-x64/README.txt <<'EOF'
+          YouRust - Lightweight native music player for Linux x64.
+          Personal project, not affiliated with YouTube or Google.
+
+          RUN:
+          ./yourust
+
+          Optional config: copy config.example.toml to ~/.config/yourust/config.toml
+          Notes: credentials on Linux currently use an owner-only (0600) private file
+          instead of Secret Service/Keychain; H.264 video uses OpenH264.
+          EOF
+
+          (cd dist/yourust-linux-x64 && sha256sum yourust config.example.toml yourust.png yourust.desktop README.txt > SHA256SUMS.txt)
+          tar -C dist -czf dist/yourust-linux-x64.tar.gz yourust-linux-x64
+          (cd dist && sha256sum yourust-linux-x64.tar.gz > yourust-linux-x64.tar.gz.sha256.txt)
+
+          DEB_ROOT="dist/deb/yourust_${VERSION}_amd64"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/bin" \
+                   "${DEB_ROOT}/usr/share/applications" \
+                   "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps"
+          cp target/release/yourust "${DEB_ROOT}/usr/bin/yourust"
+          chmod 755 "${DEB_ROOT}/usr/bin/yourust"
+          cp dist/yourust-linux-x64/yourust.desktop "${DEB_ROOT}/usr/share/applications/yourust.desktop"
+          cp crates/yourust/assets/icon/icon.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/yourust.png"
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: yourust
+          Version: ${VERSION}
+          Section: sound
+          Priority: optional
+          Architecture: amd64
+          Depends: libasound2t64 | libasound2, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, libxkbcommon0, libwayland-client0
+          Maintainer: YouRust <https://github.com/vietanh151103/yourust>
+          Description: Lightweight native music player for Linux
+           Cross-platform music player built with Rust and egui.
+           Not affiliated with YouTube or Google.
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/yourust_${VERSION}_amd64.deb"
+          (cd dist && sha256sum "yourust_${VERSION}_amd64.deb" > "yourust_${VERSION}_amd64.deb.sha256.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          if-no-files-found: error
+          path: |
+            dist/yourust-linux-x64.tar.gz
+            dist/yourust-linux-x64.tar.gz.sha256.txt
+            dist/yourust_*_amd64.deb
+            dist/yourust_*_amd64.deb.sha256.txt
+
+  build-macos:
+    name: "Release Build (macOS arm64)"
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release -p yourust --locked
+      - name: Package .app, .dmg, and .tar.gz
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next}/^\[/{f=0}f && /^version *=/{gsub(/"/,"",$3);print $3;exit}' Cargo.toml)"
+          echo "Packaging YouRust macOS arm64 v${VERSION}"
+
+          APP="dist/YouRust.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources" dist/AppIcon.iconset dist/dmg-root
+          cp target/release/yourust "${APP}/Contents/MacOS/yourust"
+          chmod 755 "${APP}/Contents/MacOS/yourust"
+
+          ICON_SRC="crates/yourust/assets/icon/icon-macos.png"
+          sips -z 16 16     "${ICON_SRC}" --out dist/AppIcon.iconset/icon_16x16.png      >/dev/null
+          sips -z 32 32     "${ICON_SRC}" --out dist/AppIcon.iconset/icon_16x16@2x.png   >/dev/null
+          sips -z 32 32     "${ICON_SRC}" --out dist/AppIcon.iconset/icon_32x32.png      >/dev/null
+          sips -z 64 64     "${ICON_SRC}" --out dist/AppIcon.iconset/icon_32x32@2x.png   >/dev/null
+          sips -z 128 128   "${ICON_SRC}" --out dist/AppIcon.iconset/icon_128x128.png    >/dev/null
+          sips -z 256 256   "${ICON_SRC}" --out dist/AppIcon.iconset/icon_128x128@2x.png >/dev/null
+          sips -z 256 256   "${ICON_SRC}" --out dist/AppIcon.iconset/icon_256x256.png    >/dev/null
+          sips -z 512 512   "${ICON_SRC}" --out dist/AppIcon.iconset/icon_256x256@2x.png >/dev/null
+          sips -z 512 512   "${ICON_SRC}" --out dist/AppIcon.iconset/icon_512x512.png    >/dev/null
+          sips -z 1024 1024 "${ICON_SRC}" --out dist/AppIcon.iconset/icon_512x512@2x.png >/dev/null
+          iconutil -c icns dist/AppIcon.iconset -o "${APP}/Contents/Resources/AppIcon.icns"
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>YouRust</string>
+            <key>CFBundleDisplayName</key>
+            <string>YouRust</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.vietanh151103.yourust</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>yourust</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleURLTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleURLName</key>
+                <string>YouRust Invite Link</string>
+                <key>CFBundleURLSchemes</key>
+                <array>
+                  <string>yourust</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "${APP}"
+
+          cp -R "${APP}" dist/dmg-root/YouRust.app
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create -volname "YouRust" -srcfolder dist/dmg-root -ov -format UDZO dist/YouRust-macOS-arm64.dmg
+          (cd dist && shasum -a 256 YouRust-macOS-arm64.dmg > YouRust-macOS-arm64.dmg.sha256.txt)
+
+          tar -C dist -czf dist/yourust-macos-arm64.tar.gz YouRust.app
+          (cd dist && shasum -a 256 yourust-macos-arm64.tar.gz > yourust-macos-arm64.tar.gz.sha256.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          if-no-files-found: error
+          path: |
+            dist/YouRust-macOS-arm64.dmg
+            dist/YouRust-macOS-arm64.dmg.sha256.txt
+            dist/yourust-macos-arm64.tar.gz
+            dist/yourust-macos-arm64.tar.gz.sha256.txt
+
+  publish:
+    name: "Publish GitHub Release"
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+      - name: Generate combined checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          (cd dist-all && sha256sum *.exe *.zip *.tar.gz *.deb *.dmg > SHA256SUMS.txt)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-all/* --clobber
+          else
+            gh release create "${TAG}" dist-all/* --title "YouRust ${TAG}" --generate-notes
+          fi

@@ -887,3 +887,30 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - **Kiểm tra offline trên Windows (GNU toolchain):**
   - `cargo check -p yourust --offline --locked`: exit code `0` (`3.67s`, `100` cảnh báo cũ, `0` cảnh báo mới, `Cargo.lock` không đổi).
 - **Chưa làm:** Chưa `git push` commit sửa feature `NSScreen` (chờ bạn cho phép push để xác nhận cả 3/3 OS xanh trên GitHub Actions). Không chạm `PROMPTS.md`.
+
+### EGUI-59 · Push `da4aa07` & xác nhận GitHub Actions CI **PASS 3/3 hệ điều hành** (`52688798389`) — Xong
+- **Quyền đã được cấp (2026-12-30):** Chủ dự án đồng ý `git push origin main` commit `da4aa07` (`fedb303..da4aa07 main -> main`).
+- **Kết quả GitHub Actions run `52688798389` (`https://github.com/vietanh151103/yourust/actions/runs/52688798389`):** **`conclusion: success` (3/3 hệ điều hành xanh trọn bộ 4 bước):**
+  - **Build & Test (Linux):** **SUCCESS** trong `4m55s` (`Clippy (backend crates)`, `Test (backend crates)`, `Test (yourust targeted)`, `Build (yourust)`).
+  - **Build & Test (Windows):** **SUCCESS** trong `10m20s` (cả 4 bước).
+  - **Build & Test (macOS):** **SUCCESS** trong `19m16s` (cả 4 bước — feature `NSScreen` đã sửa dứt điểm lỗi cuối cùng).
+- **Ghi chú nhỏ (không chặn):** GitHub Actions hiện cảnh báo deprecation `Node.js 20` cho `actions/checkout@v4` (có thể nâng lên `@v5` sau nếu cần).
+- **Chưa làm:** Chưa commit/push `PROGRESS.md` mục `EGUI-59`, chưa nâng version (`2.3.1` → `3.0.0`), chưa thêm workflow đóng gói release đa nền tảng (`.exe`/Inno Setup, `.dmg`/`.app`, `.AppImage`/`.deb`). Không chạm `PROMPTS.md`.
+
+### EGUI-60 · Nâng version lên `3.0.0`, tạo `.github/workflows/release.yml` đa nền tảng & cập nhật `CHANGELOG.md` — Xong (chưa push)
+- **Không thêm crate ngoài mới** (chỉ cập nhật version các crate nội bộ trong `Cargo.lock` từ `2.3.1` → `3.0.0`).
+- **Đã triển khai:**
+  - `Cargo.toml` & `installer/yourust.iss`: nâng `[workspace.package] version` và `MyAppVersion` từ `2.3.1` → **`3.0.0`**.
+  - `.github/workflows/release.yml`: tạo workflow đóng gói release kích hoạt theo tag `v*` hoặc `workflow_dispatch`:
+    - `build-windows` (`windows-latest`): build release, lấy `WebView2Loader.dll` (x64) từ `webview2-com-sys`, chạy `scripts/package-release.ps1` + `scripts/build-installer.ps1` tạo `YouRust-Setup-x64.exe` và `yourust-win-x64.zip` kèm `.sha256.txt`.
+    - `build-linux` (`ubuntu-latest`): build release kèm apt deps, đóng gói `yourust-linux-x64.tar.gz` và `yourust_3.0.0_amd64.deb` (gồm `.desktop` hỗ trợ `yourust://`, icon 256×256) kèm `.sha256.txt`.
+    - `build-macos` (`macos-latest`, arm64): build release, đóng gói `YouRust.app` (Info.plist `yourust://`, `AppIcon.icns` từ `sips`/`iconutil`, ký ad-hoc `codesign --sign -`), xuất `YouRust-macOS-arm64.dmg` và `yourust-macos-arm64.tar.gz` kèm `.sha256.txt`.
+    - `publish` (`ubuntu-latest`, `permissions: contents: write`, chỉ chạy trên tag `v*`): gom artifact, tạo `SHA256SUMS.txt` tổng hợp và tạo/cập nhật GitHub Release bằng `gh release`.
+  - `CHANGELOG.md`: thêm mục `## [3.0.0] - 2026-12-30` (Added, Changed, Fixed, link tải dự kiến cho 3 OS và ghi chú trung thực giới hạn trên Linux/macOS v3.0.0).
+- **Kiểm tra (offline, Windows GNU toolchain, 0 request mạng ngoài):**
+  - Kiểm tra tĩnh `.github/workflows/release.yml`: `BAD_RUN_LINES=0`.
+  - `cargo check -p yourust --offline`: exit code `0` (`17.70s`, cập nhật `Cargo.lock` lên `3.0.0`, `100` cảnh báo cũ, `0` cảnh báo mới).
+  - `cargo check -p yourust --offline --locked`: exit code `0` (`0.85s`).
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`4.53s`).
+  - `cargo test --workspace --exclude yourust --offline`: **159 passed; 0 failed; 1 ignored** (`yourust-lyrics` 43, `yourust-platform` 25, `yourust-setup` 6, `yourust-source` 75 + 1 ignored, `yourust-translit` 10).
+- **Chưa làm:** Chưa chạy thử `.github/workflows/release.yml` trên runner thật (cần commit, tạo tag `v3.0.0` và push sau khi bạn duyệt). Chưa chạm `PROMPTS.md`.
