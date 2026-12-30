@@ -914,3 +914,28 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`4.53s`).
   - `cargo test --workspace --exclude yourust --offline`: **159 passed; 0 failed; 1 ignored** (`yourust-lyrics` 43, `yourust-platform` 25, `yourust-setup` 6, `yourust-source` 75 + 1 ignored, `yourust-translit` 10).
 - **Chưa làm:** Chưa chạy thử `.github/workflows/release.yml` trên runner thật (cần commit, tạo tag `v3.0.0` và push sau khi bạn duyệt). Chưa chạm `PROMPTS.md`.
+
+### EGUI-61 · Phát hành **YouRust v3.0.0** đa nền tảng (Windows, Linux, macOS) — Xong
+- **Quyền đã được cấp (2026-12-30):** Chủ dự án đồng ý commit cục bộ bản `v3.0.0` (bỏ qua `PROMPTS.md`), tạo tag `v3.0.0` và `git push origin main v3.0.0`.
+- **Commit & tag:** `f0d1f8f` (`Release YouRust v3.0.0 with multi-OS release workflow`, tag `v3.0.0`, đã push `da4aa07..f0d1f8f main -> main` và `* [new tag] v3.0.0 -> v3.0.0`).
+- **Kết quả GitHub Actions Release run `52693728092` (`https://github.com/vietanh151103/yourust/actions/runs/52693728092`):** **`conclusion: success` (4/4 job xanh ngay lần đầu):**
+  - `Release Build (Linux x64)`: **SUCCESS** (`8m9s`)
+  - `Release Build (Windows x64)`: **SUCCESS** (`10m10s`)
+  - `Release Build (macOS arm64)`: **SUCCESS** (`10m43s`)
+  - `Publish GitHub Release`: **SUCCESS** (`23s`)
+- **GitHub Release đã xuất bản:** `https://github.com/vietanh151103/yourust/releases/tag/v3.0.0` (13 assets):
+  - Windows x64: `YouRust-Setup-x64.exe` (`11.172.519 B` ≈ `10,65 MiB`), `yourust-win-x64.zip` (`12.349.656 B` ≈ `11,78 MiB`) + `.sha256.txt`
+  - Linux x64: `yourust_3.0.0_amd64.deb` (`11.518.056 B` ≈ `10,98 MiB`), `yourust-linux-x64.tar.gz` (`14.585.792 B` ≈ `13,91 MiB`) + `.sha256.txt`
+  - macOS arm64: `YouRust-macOS-arm64.dmg` (`13.327.058 B` ≈ `12,71 MiB`), `yourust-macos-arm64.tar.gz` (`12.379.224 B` ≈ `11,81 MiB`) + `.sha256.txt`
+  - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
+- **Chưa làm:** Chưa commit/push mục `EGUI-61` trong `PROGRESS.md`. Không chạm `PROMPTS.md`. Chưa kiểm thử cài đặt/chạy thực tế bản `.deb`/`.dmg` trên máy Linux/macOS thật.
+
+### EGUI-62 · Cập nhật `README.md` cho **YouRust v3.0.0** đa nền tảng — Xong (chưa commit/push)
+- **Đã triển khai:**
+  - Cập nhật `README.md` (song ngữ Anh – Việt): đổi tiêu đề và liên kết tải sang `v3.0.0` cho cả 3 hệ điều hành (`YouRust-Setup-x64.exe`, `yourust-win-x64.zip`, `yourust_3.0.0_amd64.deb`, `yourust-linux-x64.tar.gz`, `YouRust-macOS-arm64.dmg`, `yourust-macos-arm64.tar.gz`, `SHA256SUMS.txt`).
+  - Bổ sung hướng dẫn cài đặt theo từng OS (Inno Setup/`.zip`, `.deb`/`.tar.gz`, `.dmg`/`.tar.gz` kèm xử lý Gatekeeper ad-hoc `Right-click → Open` hoặc `xattr -dr com.apple.quarantine`), hướng dẫn tự build (gồm apt deps cho Linux, macOS, Windows), và mục **Known Limitations / Giới hạn hiện tại trên Linux & macOS (v3.0.0)**.
+  - Cập nhật phần **About**, **Workspace Structure** và gỡ các tham chiếu cũ (`2.0.9`, `libmpv`, `yt-dlp`).
+- **Kiểm tra:**
+  - `MISSING_LINKS=0` (đủ 9 đường dẫn tương đối trong `README.md` tồn tại trên đĩa).
+  - `STALE_MATCHES=0` (không còn `2.0.9`, `libmpv`, `yt-dlp`, `yourust-egui`).
+- **Chưa làm:** Chưa commit, chưa `git push`, không chạm `PROMPTS.md`.
