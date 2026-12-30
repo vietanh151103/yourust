@@ -874,3 +874,16 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo test -p yourust-platform --offline`: **`25 passed; 0 failed; 0 ignored`** (`0.02s`).
   - `cargo check -p yourust --offline --locked`: exit code `0` (`3.76s`, `100` cảnh báo cũ, `0` cảnh báo mới).
 - **Chưa làm:** Chưa `git push` commit sửa test mới (chờ bạn cho phép push để chạy lại CI Linux/macOS/Windows). Không chạm `PROMPTS.md`.
+
+### EGUI-58 · Dọn 5 file `rustfmt`, push `fedb303`, Linux **PASS 100%** & sửa lỗi duy nhất trên macOS (`NSScreen`) — Xong (chờ phép `git push`)
+- **Quyền đã được cấp (2026-12-30):** Chủ dự án đồng ý dọn 5 file `rustfmt` thừa trong `crates/yourust-platform/src/` và `git push origin main` commit `fedb303` (`5fd0f25..fedb303 main -> main`).
+- **Kết quả GitHub Actions run `52682623577` (`https://github.com/vietanh151103/yourust/actions/runs/52682623577`):**
+  - **Build & Test (Windows):** **SUCCESS** trong `8m1s` (pass toàn bộ 4 bước).
+  - **Build & Test (Linux):** **SUCCESS** trong `10m50s` (**lần đầu tiên PASS trọn bộ**: `Clippy (backend crates)`, `Test (backend crates)`, `Test (yourust targeted)`, `Build (yourust)`).
+  - **Build & Test (macOS):** **PASS `Clippy (backend crates)` và `Test (backend crates)`**, **FAILURE** tại `Test (yourust targeted)` trong `12m5s` với **duy nhất 1 lỗi biên dịch**:
+    - `error[E0599]: no method named screen found for struct Retained<NSWindow>` tại `crates/yourust/src/ui/mini/swipe.rs:267` do thiếu feature `"NSScreen"` trên `objc2-app-kit`.
+- **Đã sửa tối thiểu:**
+  - `crates/yourust/Cargo.toml`: thêm `"NSScreen"` vào `features` của `objc2-app-kit` dưới `[target.'cfg(target_os = "macos")'.dependencies]`.
+- **Kiểm tra offline trên Windows (GNU toolchain):**
+  - `cargo check -p yourust --offline --locked`: exit code `0` (`3.67s`, `100` cảnh báo cũ, `0` cảnh báo mới, `Cargo.lock` không đổi).
+- **Chưa làm:** Chưa `git push` commit sửa feature `NSScreen` (chờ bạn cho phép push để xác nhận cả 3/3 OS xanh trên GitHub Actions). Không chạm `PROMPTS.md`.
