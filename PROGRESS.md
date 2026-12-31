@@ -1022,8 +1022,22 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 - **Kiểm tra tĩnh cục bộ (trước commit):** LF (`CR=0` trên 5 tệp mới), YAML tĩnh (`tabs=0`, `badRun=0`), `Git Bash -n` (`EXIT=0`), `rustfmt --edition 2024 --check crates/yourust/src/main.rs` (`EXIT=0`).
 - **Chưa làm:** Chưa commit/push cập nhật `PROGRESS.md` này, chưa tạo release tag mới (nếu muốn thay asset `.deb` trên GitHub Releases cần phát hành tag mới như `v3.0.2`). Không chạm `PROMPTS.md`.
 
-### EGUI-67 · Chuẩn bị phát hành **v3.0.2** (đóng gói Linux .deb chuẩn mới) — Xong (chưa commit/push, chờ duyệt)
-- **Đã làm:** nâng version 3.0.1 → 3.0.2 (Cargo.toml, installer/yourust.iss, Cargo.lock chỉ đổi 6 dòng crate nội bộ qua cargo update --workspace --offline, 0 crate ngoài mới); cập nhật liên kết/lệnh pt install trong README.md (3.0.1 còn 0 chỗ); thêm mục ## [3.0.2] - 2026-12-31 vào CHANGELOG.md; tạo dist/RELEASE-NOTES-v3.0.2.md (gitignored, song ngữ Việt – Anh, không ghi checksum trước khi build).
-- **Kiểm tra:** git diff --stat Cargo.lock: 6 dòng; README.md 0 chỗ 3.0.1. Chưa chạy cargo build/test do máy hiện tại thiếu gcc/dlltool (xem EGUI-66); sẽ do GitHub Actions xác nhận khi push tag.
-- **Chưa làm:** chưa commit, chưa tạo tag 3.0.2, chưa push. Không chạm PROMPTS.md.
+### EGUI-67 · Chuẩn bị phát hành **v3.0.2** (đóng gói Linux `.deb` chuẩn mới) — Xong (chưa commit/push, chờ duyệt)
+- **Đã làm:** nâng version `3.0.1` → `3.0.2` (`Cargo.toml`, `installer/yourust.iss`, `Cargo.lock` chỉ đổi 6 dòng crate nội bộ qua `cargo update --workspace --offline`, 0 crate ngoài mới); cập nhật liên kết/lệnh `apt install` trong `README.md` (`3.0.1` còn 0 chỗ); thêm mục `## [3.0.2] - 2026-12-31` vào `CHANGELOG.md`; tạo `dist/RELEASE-NOTES-v3.0.2.md` (gitignored, song ngữ Việt – Anh, không ghi checksum trước khi build).
+- **Kiểm tra:** `git diff --stat Cargo.lock`: 6 dòng; `README.md` 0 chỗ `3.0.1`. Chưa chạy cargo build/test do máy hiện tại thiếu `gcc`/`dlltool` (xem EGUI-66); sẽ do GitHub Actions xác nhận khi push tag.
+- **Chưa làm:** chưa commit, chưa tạo tag `v3.0.2`, chưa push. Không chạm `PROMPTS.md`.
 
+### EGUI-68 · Phát hành **YouRust v3.0.2** đa nền tảng & cập nhật release notes — Xong
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 6 tệp `EGUI-67` (bỏ qua `PROMPTS.md`), tạo tag `v3.0.2`, `git push origin main v3.0.2`, theo dõi workflow Release bằng `gh` CLI và cập nhật mô tả release từ `dist/RELEASE-NOTES-v3.0.2.md` kèm SHA-256 thật của `.deb`.
+- **Commit & tag:** `0489794` (`Release YouRust v3.0.2: standard Linux .deb packaging and CI smoke-checks`, tag `v3.0.2`, đã push `8a555e2..0489794 main -> main` và `* [new tag] v3.0.2 -> v3.0.2`). Giữ nguyên trạng thái `A  PROMPTS.md`.
+- **Kết quả GitHub Actions Release run `52970548835` (`https://github.com/vietanh151103/yourust/actions/runs/52970548835`):** **`conclusion: success` (4/4 job xanh):**
+  - `Release Build (Linux x64)`: **SUCCESS** (`4m22s`)
+  - `Release Build (Windows x64)`: **SUCCESS** (`6m34s`)
+  - `Release Build (macOS arm64)`: **SUCCESS** (`8m19s`)
+  - `Publish GitHub Release`: **SUCCESS** (`25s`)
+- **GitHub Release đã xuất bản & cập nhật mô tả từ `dist/RELEASE-NOTES-v3.0.2.md`:** `https://github.com/vietanh151103/yourust/releases/tag/v3.0.2` (13 assets):
+  - Windows x64: `YouRust-Setup-x64.exe` (`11.178.083 B` ≈ `10,66 MiB`), `yourust-win-x64.zip` (`12.360.413 B` ≈ `11,79 MiB`) + `.sha256.txt`
+  - Linux x64: `yourust_3.0.2_amd64.deb` (`11.521.752 B` ≈ `10,99 MiB`, SHA-256: `69dcfe775d12a799048ad33f5362e5e4d98174126ee946b820767407dafb177a`), `yourust-linux-x64.tar.gz` (`14.590.502 B` ≈ `13,91 MiB`) + `.sha256.txt`
+  - macOS arm64: `YouRust-macOS-arm64.dmg` (`13.330.499 B` ≈ `12,71 MiB`), `yourust-macos-arm64.tar.gz` (`12.381.149 B` ≈ `11,81 MiB`) + `.sha256.txt`
+  - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
+- **Chưa làm:** Chưa commit/push mục `EGUI-68` trong `PROGRESS.md`. Không chạm `PROMPTS.md`. Chưa kiểm thử GUI thực tế của `.deb` trên Ubuntu desktop vật lý.
