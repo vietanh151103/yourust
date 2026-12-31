@@ -1942,7 +1942,12 @@ impl Backend {
                     }
                 },
                 Some(Target::Playlist(id)) => {
-                    match self.ytm.get_playlist(&PlaylistId(id.clone())) {
+                    let res = if id == "LM" || id == ytm::LIBRARY_SONGS {
+                        self.ytm.get_liked_songs()
+                    } else {
+                        self.ytm.get_playlist(&PlaylistId(id.clone()))
+                    };
+                    match res {
                         Ok(detail) => detail.tracks.iter().map(map_track).collect(),
                         Err(e) => {
                             let _ = self.tx.send(Resp::Error(format!(
@@ -2384,20 +2389,45 @@ impl Backend {
                 }
                 Ok(Some(Resp::Artist(page)))
             }
-            Req::Playlist { id, load, .. } => {
-                let detail = if id == "LM" || id == ytm::LIBRARY_SONGS {
-                    self.ytm.get_liked_songs()?
+            Req::Playlist { id, load, stream } => {
+                let is_liked = id == "LM" || id == ytm::LIBRARY_SONGS;
+                let pid = PlaylistId(if is_liked {
+                    "LM".to_owned()
                 } else {
-                    self.ytm.get_playlist(&PlaylistId(id.clone()))?
-                };
-                let mut c = map_playlist_detail(detail);
-                c.id = id;
-                self.cache_tracks(&c.tracks);
-                Ok(Some(Resp::Collection {
+                    id.clone()
+                });
+                if !stream {
+                    let detail = if is_liked {
+                        self.ytm.get_liked_songs()?
+                    } else {
+                        self.ytm.get_playlist(&pid)?
+                    };
+                    let mut c = map_playlist_detail(detail);
+                    c.id = id;
+                    self.cache_tracks(&c.tracks);
+                    return Ok(Some(Resp::Collection {
+                        load,
+                        c,
+                        more: false,
+                    }));
+                }
+
+                let first = self.ytm.get_playlist_first_page(&pid)?;
+                stream_playlist_pages(
+                    id,
                     load,
-                    c,
-                    more: false,
-                }))
+                    first,
+                    yourust_source::ytm::DEFAULT_MAX_PLAYLIST_TRACKS,
+                    |token| self.ytm.get_playlist_continuation(&pid, token),
+                    |tracks| self.cache_tracks(tracks),
+                    |detail| self.ytm.cache_complete_playlist(&pid, detail),
+                    |resp| {
+                        let _ = self.tx.send(resp);
+                        self.wake();
+                    },
+                    || self.api.set_limited(true),
+                );
+                Ok(None)
             }
             Req::Library => {
                 let playlists = self
@@ -3607,6 +3637,121 @@ fn map_artist_card(a: &ArtistSummary) -> Card {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stream_playlist_pages<FFetch, FCacheTracks, FCacheComplete, FEmit, FLimited>(
+    id: String,
+    load: u64,
+    mut full_detail: PlaylistDetail,
+    max_tracks: usize,
+    mut fetch_page: FFetch,
+    mut cache_tracks: FCacheTracks,
+    mut cache_complete: FCacheComplete,
+    mut emit: FEmit,
+    mut on_rate_limited: FLimited,
+) where
+    FFetch: FnMut(&str) -> Result<yourust_source::PlaylistPage, SourceError>,
+    FCacheTracks: FnMut(&[Track]),
+    FCacheComplete: FnMut(&PlaylistDetail),
+    FEmit: FnMut(Resp),
+    FLimited: FnMut(),
+{
+    let mut next_token = full_detail.continuation.take();
+    let mut c = map_playlist_detail(full_detail.clone());
+    c.id = id.clone();
+    cache_tracks(&c.tracks);
+
+    if next_token.is_none() || full_detail.tracks.len() >= max_tracks {
+        emit(Resp::Collection {
+            load,
+            c,
+            more: false,
+        });
+        return;
+    }
+
+    emit(Resp::Collection {
+        load,
+        c,
+        more: true,
+    });
+
+    let mut seen_tokens = HashSet::new();
+    while let Some(token) = next_token.take() {
+        if full_detail.tracks.len() >= max_tracks || !seen_tokens.insert(token.clone()) {
+            full_detail.continuation = None;
+            cache_complete(&full_detail);
+            emit(Resp::CollectionMore {
+                id,
+                load,
+                tracks: Vec::new(),
+                set_ids: Vec::new(),
+                more: false,
+                failed: false,
+            });
+            return;
+        }
+        match fetch_page(&token) {
+            Ok(page) => {
+                if page.tracks.is_empty() {
+                    full_detail.continuation = None;
+                    cache_complete(&full_detail);
+                    emit(Resp::CollectionMore {
+                        id,
+                        load,
+                        tracks: Vec::new(),
+                        set_ids: Vec::new(),
+                        more: false,
+                        failed: false,
+                    });
+                    return;
+                }
+                let remaining = max_tracks.saturating_sub(full_detail.tracks.len());
+                let take_n = page.tracks.len().min(remaining);
+                let src_tracks: Vec<_> = page.tracks.into_iter().take(take_n).collect();
+                let mut src_sets = page.set_video_ids;
+                src_sets.resize(take_n, None);
+
+                let tracks: Vec<Track> = src_tracks.iter().map(map_track).collect();
+                cache_tracks(&tracks);
+                full_detail.tracks.extend(src_tracks);
+                full_detail.set_video_ids.extend(src_sets.iter().cloned());
+
+                next_token = page.continuation.filter(|tok| {
+                    full_detail.tracks.len() < max_tracks && !seen_tokens.contains(tok)
+                });
+                let has_more = next_token.is_some();
+                if !has_more {
+                    full_detail.continuation = None;
+                    cache_complete(&full_detail);
+                }
+                emit(Resp::CollectionMore {
+                    id: id.clone(),
+                    load,
+                    tracks,
+                    set_ids: src_sets,
+                    more: has_more,
+                    failed: false,
+                });
+            }
+            Err(err) => {
+                log::warn!("playlist continuation failed for {id}: {err}");
+                if matches!(err, SourceError::RateLimited) {
+                    on_rate_limited();
+                }
+                emit(Resp::CollectionMore {
+                    id,
+                    load,
+                    tracks: Vec::new(),
+                    set_ids: Vec::new(),
+                    more: false,
+                    failed: true,
+                });
+                return;
+            }
+        }
+    }
+}
+
 fn map_playlist_detail(p: PlaylistDetail) -> Collection {
     let tracks: Vec<Track> = p.tracks.iter().map(map_track).collect();
     let n = tracks.len();
@@ -4240,5 +4385,149 @@ mod tests {
             crate::model::Target::Song(t) => assert_eq!(t.id, "LIB1"),
             other => panic!("expected song target, got {other:?}"),
         }
+    }
+
+    fn dummy_summary(idx: usize) -> yourust_source::TrackSummary {
+        use yourust_source::{TrackId, TrackSummary};
+        TrackSummary {
+            id: TrackId(format!("T_{idx:04}")),
+            title: format!("Track {idx}"),
+            artists: vec!["Artist".to_owned()],
+            artist_refs: Vec::new(),
+            album: None,
+            duration_secs: Some(180),
+            thumbnails: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stream_playlist_pages_emits_all_250_tracks_and_caches_when_complete() {
+        use yourust_source::{PlaylistDetail, PlaylistId, PlaylistPage};
+        let first = PlaylistDetail {
+            id: PlaylistId("PL_250".to_owned()),
+            title: "250 Songs".to_owned(),
+            subtitle: None,
+            thumbnails: Vec::new(),
+            tracks: (0..100).map(dummy_summary).collect(),
+            set_video_ids: (0..100).map(|i| Some(format!("S_{i:04}"))).collect(),
+            owned: false,
+            continuation: Some("TOK_2".to_owned()),
+        };
+
+        let mut events = Vec::new();
+        let mut cached_tracks = 0usize;
+        let mut cached_complete = None;
+        let mut limited = false;
+
+        super::stream_playlist_pages(
+            "PL_250".to_owned(),
+            42,
+            first,
+            yourust_source::ytm::DEFAULT_MAX_PLAYLIST_TRACKS,
+            |tok| match tok {
+                "TOK_2" => Ok(PlaylistPage {
+                    tracks: (100..200).map(dummy_summary).collect(),
+                    set_video_ids: (100..200).map(|i| Some(format!("S_{i:04}"))).collect(),
+                    continuation: Some("TOK_3".to_owned()),
+                }),
+                "TOK_3" => Ok(PlaylistPage {
+                    tracks: (200..250).map(dummy_summary).collect(),
+                    set_video_ids: (200..250).map(|i| Some(format!("S_{i:04}"))).collect(),
+                    continuation: None,
+                }),
+                other => panic!("unexpected token: {other}"),
+            },
+            |ts| cached_tracks += ts.len(),
+            |d| cached_complete = Some(d.tracks.len()),
+            |resp| events.push(resp),
+            || limited = true,
+        );
+
+        assert!(!limited);
+        assert_eq!(cached_tracks, 250);
+        assert_eq!(cached_complete, Some(250));
+        assert_eq!(events.len(), 3);
+        match &events[0] {
+            super::Resp::Collection { load, c, more } => {
+                assert_eq!(*load, 42);
+                assert_eq!(c.tracks.len(), 100);
+                assert!(*more);
+            }
+            _ => panic!("expected Collection"),
+        }
+        match &events[1] {
+            super::Resp::CollectionMore {
+                tracks,
+                more,
+                failed,
+                ..
+            } => {
+                assert_eq!(tracks.len(), 100);
+                assert!(*more);
+                assert!(!*failed);
+            }
+            _ => panic!("expected CollectionMore #1"),
+        }
+        match &events[2] {
+            super::Resp::CollectionMore {
+                tracks,
+                more,
+                failed,
+                ..
+            } => {
+                assert_eq!(tracks.len(), 50);
+                assert!(!*more);
+                assert!(!*failed);
+            }
+            _ => panic!("expected CollectionMore #2"),
+        }
+    }
+
+    #[test]
+    fn stream_playlist_pages_reports_failure_without_caching_partial_list() {
+        use yourust_source::{PlaylistDetail, PlaylistId, SourceError};
+        let first = PlaylistDetail {
+            id: PlaylistId("PL_FAIL".to_owned()),
+            title: "Fail Mid".to_owned(),
+            subtitle: None,
+            thumbnails: Vec::new(),
+            tracks: (0..100).map(dummy_summary).collect(),
+            set_video_ids: vec![None; 100],
+            owned: false,
+            continuation: Some("TOK_2".to_owned()),
+        };
+
+        let mut events = Vec::new();
+        let mut cached_complete = false;
+        let mut limited = false;
+
+        super::stream_playlist_pages(
+            "PL_FAIL".to_owned(),
+            7,
+            first,
+            yourust_source::ytm::DEFAULT_MAX_PLAYLIST_TRACKS,
+            |_| Err(SourceError::RateLimited),
+            |_| {},
+            |_| cached_complete = true,
+            |resp| events.push(resp),
+            || limited = true,
+        );
+
+        assert!(limited);
+        assert!(!cached_complete);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            super::Resp::Collection { more: true, .. }
+        ));
+        assert!(matches!(
+            &events[1],
+            super::Resp::CollectionMore {
+                more: false,
+                failed: true,
+                tracks,
+                ..
+            } if tracks.is_empty()
+        ));
     }
 }

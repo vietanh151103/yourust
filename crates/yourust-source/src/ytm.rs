@@ -7,14 +7,14 @@ use crate::model::{
     AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail,
     ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
     ArtistSummary, FeedChip, HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage,
-    PlaylistDetail, PlaylistId, PlaylistSummary, SearchPage, SearchResults, SearchScope,
-    SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail,
-    TrackId, TrackRating, TrackSummary,
+    PlaylistDetail, PlaylistId, PlaylistPage, PlaylistSummary, SearchPage, SearchResults,
+    SearchScope, SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit,
+    TrackDetail, TrackId, TrackRating, TrackSummary,
 };
 use crate::rate_limit::RateLimiter;
 use crate::{MusicSource, SourceError};
 use log::{debug, warn};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,6 +66,8 @@ const SUGGEST_CACHE_TTL: Duration = Duration::from_secs(60);
 const HOME_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const EXPLORE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Default upper bound on tracks fetched across playlist / Liked Songs continuation pages.
+pub const DEFAULT_MAX_PLAYLIST_TRACKS: usize = 10_000;
 const ACCOUNT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const HISTORY_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -418,6 +420,176 @@ impl<T: HttpTransport> YtmClient<T> {
         Ok(results)
     }
 
+    fn is_liked_playlist_id(trimmed: &str) -> bool {
+        trimmed == "LM" || trimmed == "FEmusic_liked_videos"
+    }
+
+    fn playlist_cache_target(&self, trimmed: &str) -> (&'static str, String) {
+        let epoch = self.auth_epoch.load(Ordering::Relaxed);
+        if Self::is_liked_playlist_id(trimmed) {
+            ("library", format!("v2:liked_songs:{epoch}"))
+        } else {
+            let browse_id = normalize_playlist_browse_id(trimmed);
+            (
+                "playlists",
+                format!("v2:{}:{epoch}:{browse_id}", self.auth_scope()),
+            )
+        }
+    }
+
+    /// Fetches the first page of a playlist (or `"LM"` Liked Songs), serving a complete
+    /// `v2:` cached copy when available (`continuation == None`).
+    pub fn get_playlist_first_page(&self, id: &PlaylistId) -> Result<PlaylistDetail, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id cannot be empty".to_string(),
+            ));
+        }
+        let is_liked = Self::is_liked_playlist_id(trimmed);
+        if is_liked {
+            self.require_auth()?;
+        }
+        let (bucket, cache_key) = self.playlist_cache_target(trimmed);
+        if let Some(mut cached) = self.cache.get_json::<PlaylistDetail>(bucket, &cache_key) {
+            debug!("playlist cache hit for `{cache_key}`");
+            cached.id = PlaylistId(if is_liked {
+                "LM".to_string()
+            } else {
+                trimmed.to_string()
+            });
+            cached.continuation = None;
+            return Ok(cached);
+        }
+
+        let browse_id = if is_liked {
+            "FEmusic_liked_videos".to_string()
+        } else {
+            normalize_playlist_browse_id(trimmed)
+        };
+        let payload = json!({
+            "context": self.innertube_context(),
+            "browseId": browse_id,
+        });
+        let root = if is_liked {
+            self.post_innertube(BROWSE_URL, &payload)?
+        } else {
+            self.post_innertube_public(BROWSE_URL, &payload)?
+        };
+        let detail = parse_playlist_detail(
+            if is_liked { "LM" } else { trimmed },
+            if is_liked { "Liked Songs" } else { "Playlist" },
+            &root,
+        );
+        if detail.continuation.is_none() && !detail.tracks.is_empty() {
+            self.cache_complete_playlist(id, &detail);
+        }
+        Ok(detail)
+    }
+
+    /// Fetches one continuation page of tracks for a playlist or Liked Songs.
+    pub fn get_playlist_continuation(
+        &self,
+        id: &PlaylistId,
+        token: &str,
+    ) -> Result<PlaylistPage, SourceError> {
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist id cannot be empty".to_string(),
+            ));
+        }
+        let tok = token.trim();
+        if tok.is_empty() {
+            return Err(SourceError::InvalidInput(
+                "playlist continuation token cannot be empty".to_string(),
+            ));
+        }
+        let is_liked = Self::is_liked_playlist_id(trimmed);
+        if is_liked {
+            self.require_auth()?;
+        }
+        let encoded_tok = percent_encode_query_component(tok);
+        let cont_url =
+            format!("{BROWSE_URL}&ctoken={encoded_tok}&continuation={encoded_tok}&type=next");
+        let cont_payload = json!({
+            "context": self.innertube_context(),
+            "continuation": tok,
+        });
+        let page = if is_liked {
+            self.post_innertube(&cont_url, &cont_payload)?
+        } else {
+            self.post_innertube_public(&cont_url, &cont_payload)?
+        };
+        let parsed = parse_playlist_detail(trimmed, "", &page);
+        let mut set_video_ids = parsed.set_video_ids;
+        set_video_ids.resize(parsed.tracks.len(), None);
+        Ok(PlaylistPage {
+            tracks: parsed.tracks,
+            set_video_ids,
+            continuation: parsed.continuation,
+        })
+    }
+
+    /// Stores a complete (`continuation: None`, non-empty) playlist detail in the `v2:` cache.
+    pub fn cache_complete_playlist(&self, id: &PlaylistId, detail: &PlaylistDetail) {
+        if detail.tracks.is_empty() {
+            return;
+        }
+        let trimmed = id.0.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (bucket, cache_key) = self.playlist_cache_target(trimmed);
+        let mut stored = detail.clone();
+        stored.continuation = None;
+        if let Err(err) = self
+            .cache
+            .put_json(bucket, &cache_key, LIBRARY_CACHE_TTL, &stored)
+        {
+            warn!("failed to cache playlist metadata for `{cache_key}`: {err}");
+        }
+    }
+
+    fn fetch_playlist_complete(
+        &self,
+        id: &PlaylistId,
+        max_tracks: usize,
+    ) -> Result<PlaylistDetail, SourceError> {
+        let mut detail = self.get_playlist_first_page(id)?;
+        let mut next_token = detail.continuation.take();
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+
+        while let Some(token) = next_token.take() {
+            if detail.tracks.len() >= max_tracks || !seen_tokens.insert(token.clone()) {
+                break;
+            }
+            let page = self.get_playlist_continuation(id, &token)?;
+            if page.tracks.is_empty() {
+                break;
+            }
+            let remaining = max_tracks.saturating_sub(detail.tracks.len());
+            let take_n = page.tracks.len().min(remaining);
+            detail.tracks.extend(page.tracks.into_iter().take(take_n));
+            let mut page_sets = page.set_video_ids;
+            page_sets.resize(take_n, None);
+            detail
+                .set_video_ids
+                .extend(page_sets.into_iter().take(take_n));
+            next_token = page.continuation;
+        }
+
+        if detail.tracks.len() > max_tracks {
+            detail.tracks.truncate(max_tracks);
+            detail.set_video_ids.truncate(max_tracks);
+        }
+        detail.continuation = None;
+        if !detail.tracks.is_empty() {
+            self.cache_complete_playlist(id, &detail);
+        }
+        Ok(detail)
+    }
+
     /// Reads an uncached playlist (or `"LM"` Liked Music) following continuation pages up to `max_tracks`.
     pub fn get_playlist_full(
         &self,
@@ -430,7 +602,7 @@ impl<T: HttpTransport> YtmClient<T> {
                 "playlist id cannot be empty".to_string(),
             ));
         }
-        let is_liked = trimmed == "LM" || trimmed == "FEmusic_liked_videos";
+        let is_liked = Self::is_liked_playlist_id(trimmed);
         let browse_id = if is_liked {
             "FEmusic_liked_videos".to_string()
         } else {
@@ -447,42 +619,32 @@ impl<T: HttpTransport> YtmClient<T> {
             &root,
         );
         let mut seen_tokens: HashSet<String> = HashSet::new();
-        let mut next_token = extract_playlist_continuation(&root);
+        let mut next_token = detail.continuation.take();
 
         while let Some(token) = next_token.take() {
             if detail.tracks.len() >= max_tracks || !seen_tokens.insert(token.clone()) {
                 break;
             }
-            let cont_url = format!(
-                "{BROWSE_URL}&ctoken={}",
-                percent_encode_query_component(&token)
-            );
-            let cont_payload = json!({
-                "context": self.innertube_context(),
-                "continuation": token,
-            });
-            let page = self.post_innertube(&cont_url, &cont_payload)?;
-            let parsed_page = parse_playlist_detail(trimmed, "", &page);
-            if parsed_page.tracks.is_empty() {
+            let page = self.get_playlist_continuation(id, &token)?;
+            if page.tracks.is_empty() {
                 break;
             }
             let remaining = max_tracks.saturating_sub(detail.tracks.len());
-            let take_n = parsed_page.tracks.len().min(remaining);
-            detail
-                .tracks
-                .extend(parsed_page.tracks.into_iter().take(take_n));
-            let mut page_sets = parsed_page.set_video_ids;
+            let take_n = page.tracks.len().min(remaining);
+            detail.tracks.extend(page.tracks.into_iter().take(take_n));
+            let mut page_sets = page.set_video_ids;
             page_sets.resize(take_n, None);
             detail
                 .set_video_ids
                 .extend(page_sets.into_iter().take(take_n));
-            next_token = extract_playlist_continuation(&page);
+            next_token = page.continuation;
         }
 
         if detail.tracks.len() > max_tracks {
             detail.tracks.truncate(max_tracks);
             detail.set_video_ids.truncate(max_tracks);
         }
+        detail.continuation = None;
         Ok(detail)
     }
 
@@ -1722,26 +1884,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
     }
 
     fn get_liked_songs(&self) -> Result<PlaylistDetail, SourceError> {
-        self.require_auth()?;
-        let cache_key = format!("liked_songs:{}", self.auth_epoch.load(Ordering::Relaxed));
-        if let Some(cached) = self.cache.get_json::<PlaylistDetail>("library", &cache_key) {
-            debug!("liked songs cache hit");
-            return Ok(cached);
-        }
-
-        let payload = json!({
-            "context": self.innertube_context(),
-            "browseId": "FEmusic_liked_videos",
-        });
-        let root = self.post_innertube(BROWSE_URL, &payload)?;
-        let detail = parse_playlist_detail("LM", "Liked Songs", &root);
-        if let Err(err) = self
-            .cache
-            .put_json("library", &cache_key, LIBRARY_CACHE_TTL, &detail)
-        {
-            warn!("failed to cache liked songs: {err}");
-        }
-        Ok(detail)
+        self.fetch_playlist_complete(&PlaylistId("LM".to_string()), DEFAULT_MAX_PLAYLIST_TRACKS)
     }
 
     fn get_history(&self) -> Result<Vec<TrackSummary>, SourceError> {
@@ -1858,46 +2001,7 @@ impl<T: HttpTransport> MusicSource for YtmClient<T> {
     }
 
     fn get_playlist(&self, id: &PlaylistId) -> Result<PlaylistDetail, SourceError> {
-        let trimmed = id.0.trim();
-        if trimmed.is_empty() {
-            return Err(SourceError::InvalidInput(
-                "playlist id cannot be empty".to_string(),
-            ));
-        }
-        let browse_id = normalize_playlist_browse_id(trimmed);
-        let cache_key = format!(
-            "{}:{}:{browse_id}",
-            self.auth_scope(),
-            self.auth_epoch.load(Ordering::Relaxed)
-        );
-        if let Some(mut cached) = self
-            .cache
-            .get_json::<PlaylistDetail>("playlists", &cache_key)
-        {
-            debug!("playlist cache hit for `{browse_id}`");
-            cached.id = PlaylistId(trimmed.to_string());
-            return Ok(cached);
-        }
-
-        let payload = json!({
-            "context": self.innertube_context(),
-            "browseId": browse_id,
-        });
-        let root = if trimmed == "LM" {
-            self.post_innertube(BROWSE_URL, &payload)?
-        } else {
-            self.post_innertube_public(BROWSE_URL, &payload)?
-        };
-        let detail = parse_playlist_detail(trimmed, "Playlist", &root);
-        if !detail.tracks.is_empty() {
-            if let Err(err) =
-                self.cache
-                    .put_json("playlists", &cache_key, LIBRARY_CACHE_TTL, &detail)
-            {
-                warn!("failed to cache playlist metadata: {err}");
-            }
-        }
-        Ok(detail)
+        self.fetch_playlist_complete(id, DEFAULT_MAX_PLAYLIST_TRACKS)
     }
 
     fn get_radio_queue(&self, seed_track: &TrackId) -> Result<Vec<TrackSummary>, SourceError> {
@@ -4257,43 +4361,94 @@ fn json_has_key(val: &Value, key: &str) -> bool {
     }
 }
 
-fn extract_playlist_continuation(root: &Value) -> Option<String> {
-    fn scan(val: &Value) -> Option<String> {
-        match val {
-            Value::Object(map) => {
-                if let Some(tok) = map
-                    .get("nextContinuationData")
-                    .and_then(|d| d.get("continuation"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(tok.to_string());
-                }
-                if let Some(tok) = map
-                    .get("continuationItemRenderer")
-                    .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(tok.to_string());
-                }
-                for child in map.values() {
-                    if let Some(tok) = scan(child) {
-                        return Some(tok);
-                    }
-                }
-                None
+fn find_first_object_by_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+    match val {
+        Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
             }
-            Value::Array(arr) => arr.iter().find_map(scan),
-            _ => None,
+            for child in map.values() {
+                if let Some(found) = find_first_object_by_key(child, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr.iter().find_map(|c| find_first_object_by_key(c, key)),
+        _ => None,
+    }
+}
+
+fn extract_continuation_item_token(items: &Value) -> Option<String> {
+    items.as_array()?.iter().find_map(|item| {
+        item.get("continuationItemRenderer")
+            .and_then(|c| c.pointer("/continuationEndpoint/continuationCommand/token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn extract_shelf_own_continuation(shelf: &Value) -> Option<String> {
+    extract_shelf_continuation_token(shelf).or_else(|| {
+        shelf
+            .get("contents")
+            .and_then(extract_continuation_item_token)
+    })
+}
+
+fn find_playlist_tracks_container(root: &Value) -> Option<&Value> {
+    if let Some(actions) = root
+        .get("onResponseReceivedActions")
+        .and_then(Value::as_array)
+    {
+        for action in actions {
+            if let Some(items) = action.pointer("/appendContinuationItemsAction/continuationItems")
+            {
+                return Some(items);
+            }
         }
     }
+    if let Some(cont) = root
+        .pointer("/continuationContents/musicPlaylistShelfContinuation")
+        .or_else(|| root.pointer("/continuationContents/musicShelfContinuation"))
+    {
+        return Some(cont);
+    }
+    find_first_object_by_key(root, "musicPlaylistShelfRenderer")
+        .or_else(|| find_first_object_by_key(root, "musicShelfRenderer"))
+}
 
-    extract_section_list_continuation(root)
-        .or_else(|| extract_shelf_continuation_token(root))
-        .or_else(|| scan(root))
+fn extract_playlist_continuation(root: &Value) -> Option<String> {
+    // 1. Continuation response using `onResponseReceivedActions`.
+    if let Some(actions) = root
+        .get("onResponseReceivedActions")
+        .and_then(Value::as_array)
+    {
+        for action in actions {
+            if let Some(items) = action.pointer("/appendContinuationItemsAction/continuationItems")
+            {
+                return extract_continuation_item_token(items);
+            }
+        }
+    }
+    // 2. Continuation response using `continuationContents`.
+    if let Some(cont) = root
+        .pointer("/continuationContents/musicPlaylistShelfContinuation")
+        .or_else(|| root.pointer("/continuationContents/musicShelfContinuation"))
+    {
+        return extract_shelf_own_continuation(cont);
+    }
+    // 3. Initial browse response: inspect ONLY the playlist tracks shelf so we never
+    //    mistake an outer `sectionListRenderer` "Suggestions" continuation for more tracks.
+    if let Some(shelf) = find_first_object_by_key(root, "musicPlaylistShelfRenderer") {
+        return extract_shelf_own_continuation(shelf);
+    }
+    if let Some(shelf) = find_first_object_by_key(root, "musicShelfRenderer") {
+        return extract_shelf_own_continuation(shelf);
+    }
+    None
 }
 
 fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) -> PlaylistDetail {
@@ -4315,8 +4470,9 @@ fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) 
             || json_has_key(root, "musicPlaylistEditHeaderRenderer")
             || json_has_key(root, "playlistEditEndpoint"));
 
+    let tracks_scope = find_playlist_tracks_container(root).unwrap_or(root);
     let mut raw_items = Vec::new();
-    walk_list_items(root, &mut raw_items);
+    walk_list_items(tracks_scope, &mut raw_items);
     let mut tracks = Vec::new();
     let mut set_video_ids = Vec::new();
     let mut dummy_albums = Vec::new();
@@ -4335,6 +4491,8 @@ fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) 
         }
     }
 
+    let continuation = extract_playlist_continuation(root);
+
     PlaylistDetail {
         id: PlaylistId(playlist_id.to_string()),
         title,
@@ -4343,6 +4501,7 @@ fn parse_playlist_detail(playlist_id: &str, fallback_title: &str, root: &Value) 
         tracks,
         set_video_ids,
         owned,
+        continuation,
     }
 }
 
@@ -5762,14 +5921,18 @@ mod tests {
 
         let captured = client.transport.captured();
         assert_eq!(captured.len(), 6);
-        assert!(captured[1]
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Authorization" && v.starts_with("SAPISIDHASH ")));
-        assert!(captured[1]
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Cookie" && v.contains("SAPISID=SAPI_VAL")));
+        assert!(
+            captured[1]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v.starts_with("SAPISIDHASH "))
+        );
+        assert!(
+            captured[1]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Cookie" && v.contains("SAPISID=SAPI_VAL"))
+        );
         assert!(captured[5].url.contains("/like/like"));
 
         let _ = fs::remove_dir_all(&cache_dir);
@@ -7629,10 +7792,12 @@ mod tests {
         let body1: Value = serde_json::from_str(&captured[1].body).expect("json 1");
         assert_eq!(body1["context"]["client"]["hl"], "vi");
         assert_eq!(body1["context"]["client"]["gl"], "VN");
-        assert!(captured[1]
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Accept-Language" && v == "vi-VN,vi;q=0.9"));
+        assert!(
+            captured[1]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "Accept-Language" && v == "vi-VN,vi;q=0.9")
+        );
 
         let _ = fs::remove_dir_all(&cache_dir);
     }
@@ -7844,9 +8009,11 @@ mod tests {
         assert_eq!(next.continuation.as_deref(), Some("HOME_TOKEN_2"));
 
         let captured = client.transport.captured();
-        assert!(captured[1]
-            .url
-            .contains("ctoken=HOME%2BTOKEN%2F1%3D&continuation=HOME%2BTOKEN%2F1%3D&type=next"));
+        assert!(
+            captured[1]
+                .url
+                .contains("ctoken=HOME%2BTOKEN%2F1%3D&continuation=HOME%2BTOKEN%2F1%3D&type=next")
+        );
 
         let _ = fs::remove_dir_all(&cache_dir);
     }
@@ -8285,10 +8452,12 @@ mod tests {
         let captured = client.transport.captured();
         assert_eq!(captured.len(), 3);
         let brand_req = &captured[1];
-        assert!(brand_req
-            .headers
-            .iter()
-            .any(|(k, v)| k == "X-Goog-PageId" && v == "109876543210987654321"));
+        assert!(
+            brand_req
+                .headers
+                .iter()
+                .any(|(k, v)| k == "X-Goog-PageId" && v == "109876543210987654321")
+        );
         let brand_body: Value = serde_json::from_str(&brand_req.body).expect("json");
         assert_eq!(
             brand_body["context"]["user"]["onBehalfOfUser"].as_str(),
@@ -8296,10 +8465,12 @@ mod tests {
         );
 
         let primary_req = &captured[2];
-        assert!(!primary_req
-            .headers
-            .iter()
-            .any(|(k, _)| k == "X-Goog-PageId"));
+        assert!(
+            !primary_req
+                .headers
+                .iter()
+                .any(|(k, _)| k == "X-Goog-PageId")
+        );
         let primary_body: Value = serde_json::from_str(&primary_req.body).expect("json");
         assert!(primary_body["context"].get("user").is_none());
 
@@ -8375,19 +8546,25 @@ mod tests {
         assert!(captured[0].headers.iter().any(|(k, v)| k == "Authorization"
             && v.contains("SAPISIDHASH ")
             && v.contains("SAPISID3PHASH ")));
-        assert!(captured[0]
-            .headers
-            .iter()
-            .any(|(k, _)| k == "X-Goog-PageId"));
+        assert!(
+            captured[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k == "X-Goog-PageId")
+        );
         assert!(!captured[1].headers.iter().any(|(k, _)| k == "Cookie"));
-        assert!(!captured[1]
-            .headers
-            .iter()
-            .any(|(k, _)| k == "Authorization"));
-        assert!(!captured[1]
-            .headers
-            .iter()
-            .any(|(k, _)| k == "X-Goog-PageId"));
+        assert!(
+            !captured[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k == "Authorization")
+        );
+        assert!(
+            !captured[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k == "X-Goog-PageId")
+        );
         let retry_body: Value = serde_json::from_str(&captured[1].body).expect("retry json");
         assert!(retry_body["context"].get("user").is_none());
 
@@ -8886,5 +9063,217 @@ mod tests {
 
         let _ = fs::remove_dir_all(&cache_dir);
         let _ = fs::remove_dir_all(&cache_dir2);
+    }
+
+    fn make_playlist_item(index: usize) -> Value {
+        json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": {
+                    "videoId": format!("VID_{index:04}"),
+                    "playlistSetVideoId": format!("SET_{index:04}")
+                },
+                "flexColumns": [
+                    {
+                        "musicResponsiveListItemFlexColumnRenderer": {
+                            "text": { "runs": [{ "text": format!("Track {index}") }] }
+                        }
+                    },
+                    {
+                        "musicResponsiveListItemFlexColumnRenderer": {
+                            "text": { "runs": [{ "text": format!("Artist {index}") }] }
+                        }
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn get_playlist_paginates_past_100_tracks_and_caches_complete_list() {
+        let mut page1_contents: Vec<Value> = (0..100).map(make_playlist_item).collect();
+        page1_contents.push(json!({
+            "continuationItemRenderer": {
+                "continuationEndpoint": {
+                    "continuationCommand": { "token": "TOK_PAGE_2" }
+                }
+            }
+        }));
+        let page1 = json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Big Playlist" }] }
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{ "musicPlaylistShelfRenderer": { "contents": page1_contents } }],
+                            "continuations": [{
+                                "nextContinuationData": { "continuation": "DECOY_SUGGESTIONS_TOKEN" }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut page2_items: Vec<Value> = (100..200).map(make_playlist_item).collect();
+        page2_items.push(json!({
+            "continuationItemRenderer": {
+                "continuationEndpoint": {
+                    "continuationCommand": { "token": "TOK_PAGE_3" }
+                }
+            }
+        }));
+        let page2 = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": page2_items
+                }
+            }]
+        });
+
+        let page3_items: Vec<Value> = (200..250).map(make_playlist_item).collect();
+        let page3 = json!({
+            "continuationContents": {
+                "musicPlaylistShelfContinuation": {
+                    "contents": page3_items
+                }
+            }
+        });
+
+        let cache_dir = temp_cache_dir("ytm-playlist-paginate-250");
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: page1.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: page2.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: page3.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let pid = PlaylistId("PL_BIG".to_string());
+
+        let full = client.get_playlist(&pid).expect("full playlist");
+        assert_eq!(full.tracks.len(), 250);
+        assert_eq!(full.set_video_ids.len(), 250);
+        assert_eq!(full.tracks[0].id.0, "VID_0000");
+        assert_eq!(full.tracks[100].id.0, "VID_0100");
+        assert_eq!(full.tracks[249].id.0, "VID_0249");
+        assert_eq!(full.continuation, None);
+        assert_eq!(client.network_requests(), 3);
+
+        // Second call must hit the v2 disk cache with zero extra requests.
+        let cached = client.get_playlist(&pid).expect("cached playlist");
+        assert_eq!(cached.tracks.len(), 250);
+        assert_eq!(client.network_requests(), 3);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn get_liked_songs_paginates_past_100_tracks() {
+        let mut page1_contents: Vec<Value> = (0..100).map(make_playlist_item).collect();
+        page1_contents.push(json!({
+            "continuationItemRenderer": {
+                "continuationEndpoint": {
+                    "continuationCommand": { "token": "LM_PAGE_2" }
+                }
+            }
+        }));
+        let page1 = json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Liked Songs" }] }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{ "musicPlaylistShelfRenderer": { "contents": page1_contents } }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let page2_items: Vec<Value> = (100..135).map(make_playlist_item).collect();
+        let page2 = json!({
+            "onResponseReceivedActions": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": page2_items
+                }
+            }]
+        });
+
+        let cache_dir = temp_cache_dir("ytm-liked-paginate-135");
+        let transport = MockTransport::with_posts(vec![
+            HttpResponse {
+                status: 200,
+                body: page1.to_string(),
+            },
+            HttpResponse {
+                status: 200,
+                body: page2.to_string(),
+            },
+        ]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        client.set_auth_cookies(AuthCookies::from_netscape_text(
+            ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tTEST_SAPISID\n",
+        ));
+
+        let liked = client.get_liked_songs().expect("liked songs full");
+        assert_eq!(liked.id.0, "LM");
+        assert_eq!(liked.tracks.len(), 135);
+        assert_eq!(liked.tracks[134].id.0, "VID_0134");
+        assert_eq!(liked.continuation, None);
+        assert_eq!(client.network_requests(), 2);
+
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn short_playlist_ignores_outer_section_list_suggestions_continuation() {
+        let items: Vec<Value> = (0..15).map(make_playlist_item).collect();
+        let page1 = json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Short List" }] }
+                }
+            },
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{ "musicPlaylistShelfRenderer": { "contents": items } }],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "DECOY_SUGGESTIONS_TOKEN" }
+                    }]
+                }
+            }
+        });
+        let cache_dir = temp_cache_dir("ytm-playlist-short-decoy");
+        let transport = MockTransport::with_posts(vec![HttpResponse {
+            status: 200,
+            body: page1.to_string(),
+        }]);
+        let client = YtmClient::with_transport(transport, &cache_dir, Duration::ZERO);
+        let detail = client
+            .get_playlist_first_page(&PlaylistId("PL_SHORT".to_string()))
+            .expect("short playlist");
+        assert_eq!(detail.tracks.len(), 15);
+        assert_eq!(detail.continuation, None);
+        assert_eq!(client.network_requests(), 1);
+
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

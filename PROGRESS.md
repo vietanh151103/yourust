@@ -939,3 +939,27 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `MISSING_LINKS=0` (đủ 9 đường dẫn tương đối trong `README.md` tồn tại trên đĩa).
   - `STALE_MATCHES=0` (không còn `2.0.9`, `libmpv`, `yt-dlp`, `yourust-egui`).
 - **Chưa làm:** Chưa commit, chưa `git push`, không chạm `PROMPTS.md`.
+
+### EGUI-63 · Sửa lỗi playlist và Liked Songs chỉ tải/phát tối đa 100 bài (`continuation` pagination + streaming `Resp::CollectionMore`) — Xong
+- **Nguyên nhân gốc:** YouTube Music trả tối đa 100 bài/trang. Trước đây `YtmClient::get_playlist` và `YtmClient::get_liked_songs` chỉ gửi 1 request `BROWSE_URL` (không đi theo `continuation`), và `backend.rs` (`Req::Playlist`) bỏ qua trường `stream` rồi trả cứng `more: false`. `run_download_batch` cũng gọi `get_playlist` một trang.
+- **Đã triển khai:**
+  - `crates/yourust-source/src/model.rs`, `crates/yourust-source/src/lib.rs`: thêm `continuation: Option<String>` vào `PlaylistDetail`, thêm và export `PlaylistPage`.
+  - `crates/yourust-source/src/ytm.rs`:
+    - Thêm `DEFAULT_MAX_PLAYLIST_TRACKS = 10_000`.
+    - Sửa `extract_playlist_continuation` chỉ lấy continuation token từ container track (`onResponseReceivedActions` → `appendContinuationItemsAction`, `continuationContents.musicPlaylistShelfContinuation`/`musicShelfContinuation`, hoặc `musicPlaylistShelfRenderer`/`musicShelfRenderer`), tránh bắt nhầm token gợi ý ngoài `sectionListRenderer`.
+    - Scope `walk_list_items` trong `parse_playlist_detail` vào container track (fallback về `root` nếu fixture test tối giản).
+    - Chuyển cache playlist/Liked Songs sang prefix `v2:` (tránh trả lại cache 100 bài cũ từ `v3.0.0`).
+    - Thêm `get_playlist_first_page`, `get_playlist_continuation`, `cache_complete_playlist` và dùng chung cho `MusicSource::get_playlist`, `MusicSource::get_liked_songs`, `get_playlist_full`.
+    - Thêm 3 unit test: `get_playlist_paginates_past_100_tracks_and_caches_complete_list` (250 bài, 3 trang, có token decoy, kiểm tra cache hit), `get_liked_songs_paginates_past_100_tracks` (135 bài), `short_playlist_ignores_outer_section_list_suggestions_continuation` (15 bài, token decoy).
+  - `crates/yourust/src/backend.rs`:
+    - Tách helper `stream_playlist_pages` và nối `Req::Playlist { id, load, stream }`: khi `stream == true`, gửi `Resp::Collection { more: true }` ngay sau trang đầu rồi stream từng trang `Resp::CollectionMore` (chỉ cache `v2:` khi hoàn tất đủ, báo `failed: true` nếu lỗi giữa chừng); khi `stream == false`, tải trọn bộ.
+    - Cập nhật `run_download_batch` hỗ trợ `"LM"` / `LIBRARY_SONGS` qua `get_liked_songs()`.
+    - Xóa cảnh báo `field stream is never read`.
+    - Thêm 2 unit test: `stream_playlist_pages_emits_all_250_tracks_and_caches_when_complete` và `stream_playlist_pages_reports_failure_without_caching_partial_list`.
+- **Kiểm tra (offline, `C19\VietAnh`, Windows GNU toolchain):**
+  - `rustfmt --edition 2024 --config skip_children=true` trên 4 tệp đã sửa: exit code `0`.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`1m 15s`).
+  - `cargo test --workspace --exclude yourust --offline`: **`162 passed; 0 failed; 1 ignored`** (`yourust-lyrics` 43, `yourust-platform` 25, `yourust-setup` 6, `yourust-source` **78 + 1 ignored**, `yourust-translit` 10).
+  - `cargo test -p yourust --offline -- backend::tests ui::lists ui::collections`: **`57 passed; 0 failed; 0 ignored`** (`0.01s`, pass cả 2 test `stream_playlist_pages_*` mới).
+  - `cargo build -p yourust --offline`: thành công (`5m 01s`, `99` cảnh báo cũ — giảm từ `100`, `0` cảnh báo mới).
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 5 tệp (`crates/yourust-source/src/{model,lib,ytm}.rs`, `crates/yourust/src/backend.rs`, `PROGRESS.md`; bỏ qua `PROMPTS.md`) và `git push origin main` để chạy GitHub Actions CI.

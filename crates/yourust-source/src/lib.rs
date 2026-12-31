@@ -16,25 +16,25 @@ pub use http::UreqTransport;
 #[cfg(windows)]
 pub use http::WinHttpTransport;
 pub use http::{
-    parse_content_range_total, DefaultHttpTransport, HttpBytesResponse, HttpFullResponse,
-    HttpResponse, HttpStreamMeta, HttpTransport,
+    DefaultHttpTransport, HttpBytesResponse, HttpFullResponse, HttpResponse, HttpStreamMeta,
+    HttpTransport, parse_content_range_total,
 };
 pub use model::{
-    select_thumbnail, AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary,
-    ArtistDetail, ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
+    AccountChannel, AccountInfo, AlbumDetail, AlbumId, AlbumRef, AlbumSummary, ArtistDetail,
+    ArtistDetailExtras, ArtistId, ArtistRef, ArtistReleaseBrowse, ArtistReleasesPage,
     ArtistSummary, FeedChip, HomeFeed, HomeSection, LikeStatus, MoodGroup, MoodItem, MoodPage,
-    PlaylistDetail, PlaylistId, PlaylistSummary, SearchPage, SearchResults, SearchScope,
-    SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit, TrackDetail,
-    TrackId, TrackRating, TrackSummary,
+    PlaylistDetail, PlaylistId, PlaylistPage, PlaylistSummary, SearchPage, SearchResults,
+    SearchScope, SearchSuggestionTerm, SearchSuggestions, Thumbnail, TrackCounterpart, TrackCredit,
+    TrackDetail, TrackId, TrackRating, TrackSummary, select_thumbnail,
 };
 pub use rate_limit::RateLimiter;
 use std::collections::HashSet;
 pub use stream::{
-    parse_innertube_player_response, select_hls_media_variant, AudioFmp4Stream, DirectStream,
-    InnerTubeStreamClient, ResolvedVideo, StreamMediaKind, VideoFmp4Stream,
+    AudioFmp4Stream, DirectStream, InnerTubeStreamClient, ResolvedVideo, StreamMediaKind,
+    VideoFmp4Stream, parse_innertube_player_response, select_hls_media_variant,
 };
 use thiserror::Error;
-pub use ytm::{parse_counterpart_from_next, pick_best_music_video_candidate, YtmClient};
+pub use ytm::{YtmClient, parse_counterpart_from_next, pick_best_music_video_candidate};
 
 /// Errors raised by a [`MusicSource`] implementation.
 #[derive(Debug, Error)]
@@ -135,7 +135,7 @@ pub trait MusicSource: Send + Sync {
 
     /// Creates a new private playlist with an optional initial list of video IDs.
     fn create_playlist(&self, title: &str, video_ids: &[String])
-        -> Result<PlaylistId, SourceError>;
+    -> Result<PlaylistId, SourceError>;
 
     /// Updates a playlist's title, description, and optional privacy status.
     fn edit_playlist(

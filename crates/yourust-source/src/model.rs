@@ -200,6 +200,18 @@ pub struct PlaylistDetail {
     pub set_video_ids: Vec<Option<String>>,
     #[serde(default)]
     pub owned: bool,
+    #[serde(default)]
+    pub continuation: Option<String>,
+}
+
+/// Single continuation page of tracks for a playlist or Liked Songs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PlaylistPage {
+    pub tracks: Vec<TrackSummary>,
+    #[serde(default)]
+    pub set_video_ids: Vec<Option<String>>,
+    #[serde(default)]
+    pub continuation: Option<String>,
 }
 
 /// Filter chip shown at the top of the Home feed (`FEmusic_home`).
