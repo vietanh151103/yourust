@@ -316,11 +316,11 @@ impl App {
                                                                 Duplicates::Ask,
                                                             );
                                                         }
-                                                        ticks.on.insert(id.clone());
+                                                        ticks.set(id);
                                                     }
                                                     Tick::On if ticks.held => {}
                                                     Tick::On => {
-                                                        ticks.on.remove(id);
+                                                        ticks.unset(id);
                                                         self.untick(id.clone(), &tracks[0]);
                                                     }
                                                     Tick::Stays => {}
@@ -1191,7 +1191,7 @@ pub(super) enum Membership {
 }
 
 /// A playlist row's box.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tick {
     Off,
     On,
@@ -1210,11 +1210,24 @@ impl Ticks {
         }
     }
 
+    pub fn set(&mut self, id: &str) {
+        let key = super::collections::canonical_playlist_id(id);
+        if !key.is_empty() {
+            self.on.insert(key.to_owned());
+        }
+    }
+
+    pub fn unset(&mut self, id: &str) {
+        let key = super::collections::canonical_playlist_id(id);
+        self.on.remove(key);
+        self.on.remove(id);
+    }
+
     /// Playlist `id` has the song after all (an untick undone or refused): ticked again.
     /// Only where unticks take songs out, one song's, YouTube having said which have it.
     pub fn put_back(&mut self, id: &str) {
         if self.known == Membership::Known {
-            self.on.insert(id.to_owned());
+            self.set(id);
         }
     }
 
@@ -1226,7 +1239,9 @@ impl Ticks {
         }
         match ids {
             Some(ids) => {
-                self.on.extend(ids);
+                for id in ids {
+                    self.set(&id);
+                }
                 self.known = Membership::Known;
             }
             None => self.known = Membership::AddOnly,
@@ -1234,7 +1249,9 @@ impl Ticks {
     }
 
     fn tick(&self, id: &str) -> Tick {
-        match (self.on.contains(id), self.known) {
+        let key = super::collections::canonical_playlist_id(id);
+        let contains = self.on.contains(key) || self.on.contains(id);
+        match (contains, self.known) {
             (true, Membership::Known) => Tick::On,
             (true, _) => Tick::Stays,
             (false, Membership::Asking) => Tick::Unknown,
@@ -1767,5 +1784,24 @@ mod tests {
         assert_eq!(next.count, 105);
         assert_eq!(next.kept_id(), None);
         assert!(confirmations.is_empty());
+    }
+
+    #[test]
+    fn ticks_matches_playlist_ids_with_or_without_vl_prefix() {
+        use super::{Membership, Tick, Ticks};
+        use std::collections::HashSet;
+
+        let mut ticks = Ticks::new(Membership::Asking);
+        ticks.answered(Some(HashSet::from(["PL123".to_owned()])));
+        assert_eq!(ticks.tick("VLPL123"), Tick::On);
+        assert_eq!(ticks.tick("PL123"), Tick::On);
+        assert_eq!(ticks.tick("VLPL999"), Tick::Off);
+
+        ticks.unset("VLPL123");
+        assert_eq!(ticks.tick("PL123"), Tick::Off);
+        assert_eq!(ticks.tick("VLPL123"), Tick::Off);
+
+        ticks.put_back("PL123");
+        assert_eq!(ticks.tick("VLPL123"), Tick::On);
     }
 }

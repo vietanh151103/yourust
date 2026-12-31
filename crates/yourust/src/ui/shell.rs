@@ -1145,7 +1145,12 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                let takes = matches!(&c.target, Target::Playlist(id) if id.starts_with("PL") || id == "LM");
+                let takes = matches!(
+                    &c.target,
+                    Target::Playlist(id)
+                        if super::collections::is_addable_playlist_id(id)
+                            || super::collections::canonical_playlist_id(id) == "LM"
+                );
                 let over = if takes { row_drag::target(ui, &mut app.row_drag, rect) } else { None };
                 if let (Some(row_drag::Over::Dropped(t)), Target::Playlist(id)) = (&over, &c.target) {
                     dropped = Some((id.clone(), t.clone()));
@@ -1227,7 +1232,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                 }
             }
             match dropped {
-                Some((id, t)) if id == "LM" => {
+                Some((id, t)) if super::collections::canonical_playlist_id(&id) == "LM" => {
                     app.actions.push(Action::Like(t, true));
                     app.toast(crate::tr!("status-added-liked"));
                 }

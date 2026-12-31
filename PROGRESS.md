@@ -1057,3 +1057,46 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
     - `Build & Test (macOS)`: **SUCCESS** (`7m33s`)
   - Cục bộ (trước commit): `cargo metadata --locked` (`LOCKED_EXIT=0`), `build-deb.sh` (`CR=0`, `Git Bash -n` `EXIT=0`), `ci.yml` không đổi.
 - **Chưa làm:** Chưa commit/push cập nhật `PROGRESS.md` này, chưa phát hành tag `v3.0.3` (chờ bạn quyết định). Không chạm `PROMPTS.md`.
+
+### EGUI-70 · Phát hành **YouRust v3.0.3** (sửa lỗi `glutin` Wayland/X11 trên Ubuntu) — Xong
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý nâng version `3.0.3`, cập nhật `CHANGELOG.md`/`README.md`, tạo `dist/RELEASE-NOTES-v3.0.3.md`, commit (bỏ qua `PROMPTS.md`), tạo tag `v3.0.3`, `git push origin main v3.0.3`, theo dõi workflow Release và cập nhật mô tả release kèm SHA-256 thật của `.deb`.
+- **Commit & tag:** `9e1f0e7` (`Release YouRust v3.0.3: fix Linux Wayland/X11 glutin startup`, tag `v3.0.3`, đã push `0fecafd..9e1f0e7 main -> main` và `* [new tag] v3.0.3 -> v3.0.3`). Chỉ commit 6 tệp phát hành (`CHANGELOG.md`, `Cargo.lock`, `Cargo.toml`, `PROGRESS.md`, `README.md`, `installer/yourust.iss`), không chạm `PROMPTS.md` hay `.gitignore`.
+- **Kết quả GitHub Actions Release run `52977061453` (`https://github.com/vietanh151103/yourust/actions/runs/52977061453`):** **`conclusion: success` (4/4 job xanh):**
+  - `Release Build (Linux x64)`: **SUCCESS** (`5m10s`)
+  - `Release Build (Windows x64)`: **SUCCESS** (`8m21s`)
+  - `Release Build (macOS arm64)`: **SUCCESS** (`6m32s`)
+  - `Publish GitHub Release`: **SUCCESS** (`25s`)
+- **GitHub Release đã xuất bản & cập nhật mô tả từ `dist/RELEASE-NOTES-v3.0.3.md`:** `https://github.com/vietanh151103/yourust/releases/tag/v3.0.3` (13 assets):
+  - Windows x64: `YouRust-Setup-x64.exe` (`11.175.319 B` ≈ `10,66 MiB`), `yourust-win-x64.zip` (`12.361.870 B` ≈ `11,79 MiB`) + `.sha256.txt`
+  - Linux x64: `yourust_3.0.3_amd64.deb` (`11.599.778 B` ≈ `11,06 MiB`, SHA-256: `0ddb2fd5b0926609836de0c114e4ebaf1282c760769dd9c78f3ddc4b7b0848bd`), `yourust-linux-x64.tar.gz` (`14.714.529 B` ≈ `14,03 MiB`) + `.sha256.txt`
+  - macOS arm64: `YouRust-macOS-arm64.dmg` (`13.327.761 B` ≈ `12,71 MiB`), `yourust-macos-arm64.tar.gz` (`12.381.392 B` ≈ `11,81 MiB`) + `.sha256.txt`
+  - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
+- **Chưa làm:** Chưa commit/push mục `EGUI-70` trong `PROGRESS.md`. Chờ kiểm thử cài/mở GUI thực tế `yourust_3.0.3_amd64.deb` trên Ubuntu desktop.
+
+### EGUI-71 · Sửa lỗi không hiện playlist import từ Spotify trong dialog Add to Playlist — Xong
+- **Quyền đã được cấp (2027-01-01):** Chủ dự án đồng ý cài Visual Studio 2022 Build Tools (`--scope machine`). Khi kiểm tra bằng `winget list` và `vswhere`, máy **đã cài sẵn** Visual Studio Build Tools 2022 `17.14.47` (machine-wide tại `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`) — không cần cài lại. Lỗi `link.exe not found` trước đó là do môi trường sandbox không thấy đường dẫn VS Build Tools.
+- **Nguyên nhân gốc đã xác minh:**
+  1. `YtmClient::get_library_playlists()` (`FEmusic_liked_playlists`) giữ nguyên `browseId` có tiền tố `VL` (ví dụ `VLPL...`), `map_playlist_card` đưa thẳng vào `Target::Playlist(id)`, trong khi `playlists_to_add_to` (`crates/yourust/src/ui/collections.rs`) lọc cứng `id.starts_with("PL")` và không fallback `sidebar_cache`.
+  2. Các điểm đối chiếu ID playlist khác (`Ticks`, sidebar drag-drop, `Transfer::row_for_playlist`) chưa chuẩn hóa tiền tố `VL` giữa `PL...` (`create_playlist` / `get_add_to_playlist`) và `VLPL...`.
+  3. Sau import/sync chưa chèn lạc quan playlist mới (kể cả các part tách `> 5000` bài) vào `library.playlists`/`sidebar_cache`, và `transfer/sync.rs::sync_once` (hoặc import lỗi dở sau khi tạo part 1) chưa đánh dấu refresh `library`/`liked`.
+- **Đã triển khai (0 crate mới, không chạm `PROMPTS.md`/`.gitignore`):**
+  - `crates/yourust/src/ui/collections.rs`: thêm `canonical_playlist_id`, `is_addable_playlist_id`, `filter_playlists_to_add_to`, `merge_library_playlists`, `App::upsert_library_playlists`; cập nhật `playlists_to_add_to` (fallback `sidebar_cache`) và `pinned_first` (so sánh theo ID chuẩn hóa). Loại các ID hệ thống/chỉ đọc (`LM`, `SE`, `LL`, `WL`, `FE*`, `RD*`, `OLAK*`, `MPSP*`, `MPREb_*`, rỗng) và nhận `PL*`, `VLPL*` cùng các prefix playlist hợp lệ khác.
+  - `crates/yourust/src/ui/dialogs.rs`: thêm `#[derive(Debug)]` cho `enum Tick`, thêm `Ticks::set`/`unset` và chuẩn hóa ID bằng `canonical_playlist_id` trong `put_back`, `answered`, `tick`.
+  - `crates/yourust/src/ui/responses.rs`: cập nhật `sidebar_cache` khi `Resp::Library` có `!playlists_failed`; đổi `ticks.on.remove(&id)` sang `ticks.unset(&id)`.
+  - `crates/yourust/src/ui/shell.rs`: dùng `is_addable_playlist_id`/`canonical_playlist_id` khi kiểm tra đích kéo thả vào sidebar và nhánh `LM`.
+  - `crates/yourust/src/ui/actions.rs`: gọi `request_library()` trong `Action::AddToPlaylist` nếu `self.library.is_none()`.
+  - `crates/yourust/src/transfer/mod.rs`: thêm `library_dirty`/`liked_dirty` (`AtomicBool`) cùng `mark_*_dirty`/`take_*_dirty`, đánh dấu `mark_library_dirty()` ngay sau mỗi `create_playlist` (kể cả từng part tách `> 5000` bài).
+  - `crates/yourust/src/transfer/sync.rs`: chuẩn hóa tiền tố `VL` trong `row_for_playlist`; đánh dấu `library_dirty`/`liked_dirty` sau khi `sync_once` thêm/xóa bài hoặc tạo overflow part.
+  - `crates/yourust/src/ui/transfer.rs`: thêm `imported_playlist_cards`; trong `poll` luôn đọc và xử lý `take_library_dirty`/`take_liked_dirty` trước nhánh `phase == app.xfer.seen`, chèn lạc quan playlist mới (kể cả các part tách `Title (1)`, `Title (2)`) khi `Phase::Done`, và gọi refresh trước nhánh `start_next`.
+  - **Unit test đã thêm:**
+    - `ui::collections::tests::playlists_to_add_to_accepts_valid_non_pl_prefixes_and_excludes_system_lists`
+    - `ui::collections::tests::merge_library_playlists_prepends_new_parts_without_duplicating_canonical_ids`
+    - `ui::dialogs::tests::ticks_matches_playlist_ids_with_or_without_vl_prefix`
+    - `ui::transfer::tests::imported_playlist_cards_handles_single_and_split_parts`
+- **Kiểm tra:**
+  - `rustfmt --edition 2024 --config skip_children=true --check` trên các tệp đã sửa: **`EXIT=0`**.
+  - `cargo test -p yourust --offline -- ui::collections ui::dialogs ui::transfer transfer::sync` (ngoài sandbox, dùng VS Build Tools 2022 `17.14.47` sẵn có): **`test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 733 filtered out; finished in 0.09s`** (90 warnings cũ, 0 lỗi).
+
+### EGUI-72 · Phát hành **YouRust v3.0.4** (sửa lỗi không hiện playlist import từ Spotify trong Add to Playlist) — Đang thực hiện
+- **Quyền đã được cấp (2027-01-01):** Chủ dự án yêu cầu commit, push và phát hành luôn bản `v3.0.4` (bỏ qua `PROMPTS.md` và `.gitignore`).
+- **Đã chuẩn bị:** nâng version `3.0.3` → `3.0.4` ở `Cargo.toml`, `installer/yourust.iss`, `README.md`, `CHANGELOG.md` và đồng bộ `Cargo.lock`.

@@ -413,11 +413,18 @@ impl Transfer {
 
     pub fn row_for_playlist(&self, id: &str, api: &Api) -> Option<Row> {
         let scope = api.account_scope()?;
+        let target = id.trim().strip_prefix("VL").unwrap_or(id.trim());
         self.rows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|row| row.account == scope && row.parts.iter().any(|p| p == id))
+            .find(|row| {
+                row.account == scope
+                    && row
+                        .parts
+                        .iter()
+                        .any(|p| p.trim().strip_prefix("VL").unwrap_or(p.trim()) == target)
+            })
             .cloned()
     }
 
@@ -838,6 +845,7 @@ impl Transfer {
             crate::tr!("transfer-error-account-changed")
         );
 
+        let mut created_part = false;
         if !unique_new_ids.is_empty() {
             match &mut link.dest {
                 LinkDest::Playlists { title, ids: parts } => {
@@ -888,6 +896,7 @@ impl Transfer {
                             .context("playlist create worker panicked")?
                             .with_context(|| crate::tr!("transfer-error-create"))?;
                             parts.push(new_id);
+                            created_part = true;
                             remaining_room = PLAYLIST_PART_LIMIT.saturating_sub(overflow.len());
                         }
                     }
@@ -937,7 +946,17 @@ impl Transfer {
         link.last_added = unique_new_ids.len();
         link.last_removed = removed_count;
         link.last_checked = Some(unix_now());
+        let refresh_library = created_part
+            || (matches!(link.dest, LinkDest::Playlists { .. })
+                && (link.last_added > 0 || link.last_removed > 0));
+        let refresh_liked = link.dest == LinkDest::Liked && link.last_added > 0;
         self.upsert_link(link);
+        if refresh_library {
+            self.mark_library_dirty();
+        }
+        if refresh_liked {
+            self.mark_liked_dirty();
+        }
         Ok(())
     }
 }

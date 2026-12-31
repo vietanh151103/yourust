@@ -223,6 +223,8 @@ pub struct Transfer {
     scheduled: AtomicBool,
     notices: Mutex<Vec<String>>,
     checking: Mutex<Option<String>>,
+    library_dirty: AtomicBool,
+    liked_dirty: AtomicBool,
     account_gen: AtomicU64,
     cancelled: AtomicBool,
     pinned: Mutex<Option<(Arc<Api>, u64)>>,
@@ -252,6 +254,8 @@ impl Transfer {
             scheduled: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
             checking: Mutex::new(None),
+            library_dirty: AtomicBool::new(false),
+            liked_dirty: AtomicBool::new(false),
             account_gen: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             pinned: Mutex::new(None),
@@ -272,6 +276,22 @@ impl Transfer {
 
     pub(super) fn wake_ui(&self) {
         (self.wake)();
+    }
+
+    pub(super) fn mark_library_dirty(&self) {
+        self.library_dirty.store(true, Ordering::Release);
+    }
+
+    pub(super) fn mark_liked_dirty(&self) {
+        self.liked_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn take_library_dirty(&self) -> bool {
+        self.library_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_liked_dirty(&self) -> bool {
+        self.liked_dirty.swap(false, Ordering::AcqRel)
     }
 
     /// Directory used exclusively by the isolated Spotify WebView2 sign-in window.
@@ -1124,6 +1144,7 @@ impl Transfer {
                         j.added = base + initial_len;
                         j.saving.0 = j.added;
                     });
+                    self.mark_library_dirty();
                     self.persist_progress();
                     self.wake_ui();
                     created_id

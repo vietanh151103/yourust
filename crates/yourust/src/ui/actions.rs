@@ -480,6 +480,9 @@ impl App {
                 if !self.logged_in {
                     return self.toast(crate::tr!("status-sign-in-edit"));
                 }
+                if self.library.is_none() {
+                    self.request_library();
+                }
                 // One song: YouTube Music says which playlists have it, to tick them.
                 let ticks = match &tracks[..] {
                     [t] => {

@@ -3121,6 +3121,39 @@ fn synced_card(app: &mut App, ui: &mut Ui, row: &Row, collapsed: bool, fade: f32
     }
 }
 
+fn imported_playlist_cards(
+    dest: &Dest,
+    playlists: &[String],
+    cover: &[Thumb],
+) -> Vec<crate::model::Card> {
+    let Dest::Playlist(title) = dest else {
+        return Vec::new();
+    };
+    if playlists.is_empty() {
+        return Vec::new();
+    }
+    playlists
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let part_title = if playlists.len() > 1 {
+                format!("{title} ({})", i + 1)
+            } else {
+                title.clone()
+            };
+            crate::model::Card {
+                title: part_title,
+                subtitle: String::new(),
+                thumbs: cover.to_vec(),
+                target: Target::Playlist(id.clone()),
+                round: false,
+                links: Vec::new(),
+                album: None,
+            }
+        })
+        .collect()
+}
+
 /// Once a frame: tell the user when the transfer needs them or finished.
 pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     if app.logged_in {
@@ -3129,6 +3162,8 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
     for notice in app.transfer.take_notices() {
         app.toast(notice);
     }
+    let mut refresh_library = app.transfer.take_library_dirty();
+    let mut refresh_liked = app.transfer.take_liked_dirty();
     // Dev hook: YTM_TRANSFER_LINK=<link> fills in the playlist link.
     if !app.xfer.dev
         && app.xfer.link.is_empty()
@@ -3164,9 +3199,20 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
         }
     }
     if phase == app.xfer.seen {
+        if refresh_library {
+            app.request_library();
+        }
+        if refresh_liked {
+            app.request_liked(true);
+        }
         return;
     }
     if let Some(result) = completed {
+        app.upsert_library_playlists(imported_playlist_cards(
+            &result.dest,
+            &result.summary.playlists,
+            &result.cover,
+        ));
         app.xfer.completed.push(result);
     }
     app.xfer.done_at = (phase == Some(Phase::Done)).then_some(now);
@@ -3180,14 +3226,20 @@ pub fn poll(app: &mut App, ctx: &egui::Context, now: f64) {
         }
         Some(Phase::Done) => {
             // Liked Music and the sidebar's playlists changed.
-            app.request_library();
-            app.request_liked(true);
+            refresh_library = true;
+            refresh_liked = true;
             if !on_page {
                 app.toast(crate::tr!("transfer-complete-notice", name = name.as_str()));
             }
         }
         Some(Phase::Failed(_)) if !on_page => app.toast(crate::tr!("transfer-failed-notice")),
         _ => {}
+    }
+    if refresh_library {
+        app.request_library();
+    }
+    if refresh_liked {
+        app.request_liked(true);
     }
     if phase == Some(Phase::Done) && !app.xfer.pending.is_empty() {
         if app.logged_in && app.backend.api().epoch() == app.xfer.batch_epoch {
@@ -3358,5 +3410,34 @@ mod tests {
             batch_transfer(&playlist),
             (Source::Playlist(_), Dest::Playlist(_))
         ));
+    }
+
+    #[test]
+    fn imported_playlist_cards_handles_single_and_split_parts() {
+        let single = super::imported_playlist_cards(
+            &Dest::Playlist("Road Trip".into()),
+            &["PL_ONE".into()],
+            &[],
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].title, "Road Trip");
+        assert_eq!(single[0].target, Target::Playlist("PL_ONE".into()));
+
+        let split = super::imported_playlist_cards(
+            &Dest::Playlist("Big Mix".into()),
+            &["PL_P1".into(), "PL_P2".into()],
+            &[],
+        );
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].title, "Big Mix (1)");
+        assert_eq!(split[0].target, Target::Playlist("PL_P1".into()));
+        assert_eq!(split[1].title, "Big Mix (2)");
+        assert_eq!(split[1].target, Target::Playlist("PL_P2".into()));
+
+        let liked = super::imported_playlist_cards(&Dest::Liked, &["PL_IGNORED".into()], &[]);
+        assert!(liked.is_empty());
+
+        let empty = super::imported_playlist_cards(&Dest::Playlist("Empty".into()), &[], &[]);
+        assert!(empty.is_empty());
     }
 }

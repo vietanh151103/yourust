@@ -479,6 +479,9 @@ impl App {
                     Target::Album(id) => Some(id.as_str()),
                     _ => None,
                 }));
+                if !l.playlists_failed {
+                    self.sidebar_cache = (!l.playlists.is_empty()).then(|| l.playlists.clone());
+                }
                 self.library = Some(l);
                 for id in edited {
                     self.sync_card_count(&id);
@@ -1078,7 +1081,7 @@ impl App {
                 if let Some(Dialog::PickPlaylist { tracks, ticks, .. }) = &mut self.dialog
                     && tracks.iter().any(|t| video_ids.contains(&t.id))
                 {
-                    ticks.on.remove(&id);
+                    ticks.unset(&id);
                 }
                 // Shown as added: out again, and a reload makes sure of the rest.
                 self.lists.add_failed(&id, &video_ids);

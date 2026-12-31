@@ -2,6 +2,20 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [3.0.4] - 2027-01-01
+
+### Fixed
+- **Spotify-imported playlists missing in Add to Playlist (`EGUI-71`):**
+  - Normalized playlist IDs by stripping leading `VL` browse prefixes (`canonical_playlist_id`, `is_addable_playlist_id`), so `playlists_to_add_to` no longer hides `VLPL...` or valid non-`PL` playlist IDs (including split parts when importing `> 5,000` tracks) while still excluding system/read-only IDs (`LM`, `SE`, `LL`, `WL`, `FE*`, `RD*`, `OLAK*`, `MPSP*`, `MPREb_*`, empty).
+  - Kept `pinned_first`, `Ticks` (`set`/`unset`/`put_back`/`answered`/`tick`), sidebar drag-and-drop targets, and Spotify sync badge matching (`row_for_playlist`) consistent across bare and `VL`-prefixed IDs.
+  - Added optimistic insertion (`upsert_library_playlists` + `imported_playlist_cards`), `sidebar_cache` fallback/updates, and dirty flags (`library_dirty`/`liked_dirty`) across import and background sync so newly created playlists appear immediately in the sidebar and Add to Playlist dialog.
+  - Added unit tests covering non-`PL` prefixes, split parts, deduplication, and `VL`-prefix matching (`21 passed; 0 failed`).
+
+### Downloads
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/YouRust-Setup-x64.exe) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/YouRust-Setup-x64.sha256.txt)), [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-win-x64.zip) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-win-x64.zip.sha256.txt)).
+- **Linux x64:** [yourust_3.0.4_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust_3.0.4_amd64.deb) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust_3.0.4_amd64.deb.sha256.txt)), [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-linux-x64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-linux-x64.tar.gz.sha256.txt)).
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/YouRust-macOS-arm64.dmg) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/YouRust-macOS-arm64.dmg.sha256.txt)), [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-macos-arm64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-macos-arm64.tar.gz.sha256.txt)).
+
 ## [3.0.3] - 2026-12-31
 
 ### Fixed

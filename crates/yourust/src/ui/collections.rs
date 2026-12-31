@@ -246,14 +246,28 @@ impl App {
 
     /// The listener's playlists songs can be added to, pinned ones first, that `query` matches.
     pub(super) fn playlists_to_add_to(&self, query: &str) -> Vec<Card> {
-        let cards = self.library.as_ref().map_or(&[][..], |l| &l.playlists[..]);
-        pinned_first(&self.pinned, cards, 0..cards.len())
-            .into_iter()
-            .map(|i| &cards[i])
-            .filter(|c| matches!(&c.target, Target::Playlist(id) if id.starts_with("PL")))
-            .filter(|c| query.trim().is_empty() || super::find::has_words(&c.title, query))
-            .cloned()
-            .collect()
+        let cards = self
+            .library
+            .as_ref()
+            .map(|l| l.playlists.as_slice())
+            .or(self.sidebar_cache.as_deref())
+            .unwrap_or_default();
+        filter_playlists_to_add_to(&self.pinned, cards, query)
+    }
+
+    /// Inserts newly created/imported playlist cards into the in-memory library (or sidebar
+    /// cache before the library loads) so dialogs and sidebar reflect them immediately.
+    pub(super) fn upsert_library_playlists(&mut self, incoming: Vec<Card>) {
+        if incoming.is_empty() {
+            return;
+        }
+        if let Some(lib) = self.library.as_mut() {
+            merge_library_playlists(&mut lib.playlists, incoming);
+            self.sidebar_cache = (!lib.playlists.is_empty()).then(|| lib.playlists.clone());
+        } else {
+            let cards = self.sidebar_cache.get_or_insert_with(Vec::new);
+            merge_library_playlists(cards, incoming);
+        }
     }
 
     /// The sidebar's and Library's playlist cards ("Suko • 4 tracks") count what YouTube
@@ -813,6 +827,69 @@ fn with_count(subtitle: &str, n: u64) -> Option<String> {
     Some(parts.join(" • "))
 }
 
+/// Normalizes a YouTube Music playlist ID by trimming whitespace and stripping a leading `"VL"`
+/// browse prefix so IDs from `FEmusic_liked_playlists` (`VLPL...`) match IDs from
+/// `playlist/create` and `get_add_to_playlist` (`PL...`).
+pub(super) fn canonical_playlist_id(id: &str) -> &str {
+    let trimmed = id.trim();
+    trimmed.strip_prefix("VL").unwrap_or(trimmed)
+}
+
+/// Returns `true` when `id` denotes a user-editable playlist that songs can be added to.
+///
+/// Accepts both bare (`PL...`) and browse-prefixed (`VLPL...`) IDs as well as valid non-`PL`
+/// playlist IDs while excluding known system, radio, album, and read-only browse IDs.
+pub(super) fn is_addable_playlist_id(id: &str) -> bool {
+    let bare = canonical_playlist_id(id);
+    !bare.is_empty()
+        && !matches!(bare, "LM" | "SE" | "LL" | "WL")
+        && !bare.starts_with("FE")
+        && !bare.starts_with("RD")
+        && !bare.starts_with("OLAK")
+        && !bare.starts_with("MPSP")
+        && !bare.starts_with("MPREb_")
+}
+
+/// Filters and orders playlist cards suitable for the Add to Playlist dialog.
+pub(super) fn filter_playlists_to_add_to(
+    pinned: &[String],
+    cards: &[Card],
+    query: &str,
+) -> Vec<Card> {
+    pinned_first(pinned, cards, 0..cards.len())
+        .into_iter()
+        .map(|i| &cards[i])
+        .filter(|c| matches!(&c.target, Target::Playlist(id) if is_addable_playlist_id(id)))
+        .filter(|c| query.trim().is_empty() || super::find::has_words(&c.title, query))
+        .cloned()
+        .collect()
+}
+
+/// Prepends `incoming` playlist cards that are not already present in `existing`
+/// (compared by [`canonical_playlist_id`]), preserving the order of `incoming`.
+pub(super) fn merge_library_playlists(existing: &mut Vec<Card>, incoming: Vec<Card>) {
+    let mut seen: HashSet<String> = existing
+        .iter()
+        .filter_map(|c| match &c.target {
+            Target::Playlist(id) => Some(canonical_playlist_id(id).to_owned()),
+            _ => None,
+        })
+        .collect();
+    let to_prepend: Vec<Card> = incoming
+        .into_iter()
+        .filter(|c| match &c.target {
+            Target::Playlist(id) => {
+                let key = canonical_playlist_id(id);
+                !key.is_empty() && seen.insert(key.to_owned())
+            }
+            _ => false,
+        })
+        .collect();
+    if !to_prepend.is_empty() {
+        existing.splice(0..0, to_prepend);
+    }
+}
+
 /// The playlist cards `order`ed (indices into `cards`), the `pinned` ones first in the
 /// order they're pinned in.
 pub(super) fn pinned_first(
@@ -821,7 +898,10 @@ pub(super) fn pinned_first(
     order: impl IntoIterator<Item = usize>,
 ) -> Vec<usize> {
     let rank = |i: usize| match &cards[i].target {
-        Target::Playlist(id) => pinned.iter().position(|p| p == id),
+        Target::Playlist(id) => {
+            let key = canonical_playlist_id(id);
+            pinned.iter().position(|p| canonical_playlist_id(p) == key)
+        }
         _ => None,
     };
     let mut order: Vec<usize> = order.into_iter().collect();
@@ -1117,5 +1197,124 @@ mod tests {
         assert!(same_rows(&c, &c.tracks));
         assert!(!same_rows(&c, &c.tracks[1..]));
         assert!(!same_rows(&c, &[track("y"), track("x"), track("x")]));
+    }
+
+    #[test]
+    fn playlists_to_add_to_accepts_valid_non_pl_prefixes_and_excludes_system_lists() {
+        let pl_card = |id: &str, title: &str| Card {
+            title: title.into(),
+            subtitle: String::new(),
+            thumbs: Vec::new(),
+            target: Target::Playlist(id.into()),
+            round: false,
+            links: Vec::new(),
+            album: None,
+        };
+        let cards = vec![
+            pl_card("PL123", "Classic PL"),
+            pl_card("VLPL456", "Spotify Import"),
+            pl_card("VL_SPOTIFY_1", "Spotify Part 1"),
+            pl_card("SP_PART_2", "Spotify Part 2"),
+            pl_card("UU789", "Uploads Mix"),
+            pl_card("custom-list", "Custom List"),
+            pl_card("LM", "Liked Music"),
+            pl_card("VLLM", "Liked Music VL"),
+            pl_card("SE", "Saved Episodes"),
+            pl_card("VLSE", "Saved Episodes VL"),
+            pl_card("LL", "Likes LL"),
+            pl_card("VLLL", "Likes VLLL"),
+            pl_card("WL", "Watch Later"),
+            pl_card("VLWL", "Watch Later VL"),
+            pl_card("FEmusic_liked_videos", "Library Songs"),
+            pl_card("RDCLAK5uy_abc", "Supermix"),
+            pl_card("VLRDCLAK5uy_abc", "Supermix VL"),
+            pl_card("RDTMAK5uy_xyz", "Archive Mix"),
+            pl_card("OLAK5uy_alb", "Album Playlist"),
+            pl_card("VLOLAK5uy_alb", "Album Playlist VL"),
+            pl_card("MPSP123", "Podcast Show"),
+            pl_card("MPREb_123", "Album Browse"),
+            pl_card("", "Empty"),
+            pl_card("VL", "Empty VL"),
+            pl_card("   ", "Blank"),
+            Card {
+                title: "Actual Album".into(),
+                subtitle: String::new(),
+                thumbs: Vec::new(),
+                target: Target::Album("MPREb_999".into()),
+                round: false,
+                links: Vec::new(),
+                album: None,
+            },
+        ];
+
+        // Pinned using bare IDs should still match VL-prefixed cards and non-PL IDs.
+        let pinned = vec!["PL456".to_owned(), "SP_PART_2".to_owned()];
+        let all = super::filter_playlists_to_add_to(&pinned, &cards, "");
+        let ids: Vec<&str> = all
+            .iter()
+            .filter_map(|c| match &c.target {
+                Target::Playlist(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "VLPL456",
+                "SP_PART_2",
+                "PL123",
+                "VL_SPOTIFY_1",
+                "UU789",
+                "custom-list",
+            ]
+        );
+
+        // Whitespace query returns all valid playlists.
+        assert_eq!(
+            super::filter_playlists_to_add_to(&pinned, &cards, "   ").len(),
+            6
+        );
+
+        // Case-insensitive multi-word query filters properly.
+        let filtered = super::filter_playlists_to_add_to(&pinned, &cards, "spotify part");
+        let filtered_ids: Vec<&str> = filtered
+            .iter()
+            .filter_map(|c| match &c.target {
+                Target::Playlist(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(filtered_ids, vec!["SP_PART_2", "VL_SPOTIFY_1"]);
+
+        // Non-matching query yields empty result.
+        assert!(super::filter_playlists_to_add_to(&pinned, &cards, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn merge_library_playlists_prepends_new_parts_without_duplicating_canonical_ids() {
+        let pl_card = |id: &str, title: &str| Card {
+            title: title.into(),
+            subtitle: String::new(),
+            thumbs: Vec::new(),
+            target: Target::Playlist(id.into()),
+            round: false,
+            links: Vec::new(),
+            album: None,
+        };
+        let mut existing = vec![pl_card("VLPL_OLD", "Old"), pl_card("VLPL_PART1", "Mix (1)")];
+        let incoming = vec![
+            pl_card("PL_PART1", "Mix (1)"),
+            pl_card("PL_PART2", "Mix (2)"),
+            pl_card("SP_NEW", "New"),
+        ];
+        super::merge_library_playlists(&mut existing, incoming);
+        let ids: Vec<&str> = existing
+            .iter()
+            .filter_map(|c| match &c.target {
+                Target::Playlist(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["PL_PART2", "SP_NEW", "VLPL_OLD", "VLPL_PART1"]);
     }
 }
