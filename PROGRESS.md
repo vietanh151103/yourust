@@ -992,7 +992,9 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
 - **Chưa làm:** Chưa commit/push mục `EGUI-65` trong `PROGRESS.md`. Không chạm `PROMPTS.md`. Chưa bình luận hay đóng issue `#1` (chờ bạn duyệt).
 
-### EGUI-66 · Chuẩn hóa đóng gói Linux (`.deb`, `.desktop`, icon `512×512`, `postinst`/`postrm`) & nâng cấp `release.yml` — Xong một phần (chờ môi trường GNU/Linux kiểm chứng)
+### EGUI-66 · Chuẩn hóa đóng gói Linux (`.deb`, `.desktop`, icon `512×512`, `postinst`/`postrm`) & nâng cấp `release.yml` — Xong
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 10 tệp `EGUI-66` (bỏ qua `PROMPTS.md`), `git push origin main` và chạy `workflow_dispatch` trên `release.yml` để kiểm chứng `build-linux`.
+- **Commit & push:** `8a555e2` (`Add Linux .deb packaging, desktop integration, and release smoke-checks`, `43a0713..8a555e2 main -> main`). Giữ nguyên `A  PROMPTS.md`.
 - **Không thêm crate ngoài mới**, không sửa `[dependencies]`, **`Cargo.lock` và `.github/workflows/ci.yml` hoàn toàn không đổi**.
 - **Đã tạo mới (chuẩn LF, 0 byte CR):**
   - `.gitattributes`: ép `eol=lf` cho `*.sh` và `packaging/linux/**`.
@@ -1004,13 +1006,24 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `crates/yourust/src/main.rs`: thêm `cli_info_output` hỗ trợ `--version`/`-V` và `--help`/`-h` (kèm 3 unit test `cli_tests`) phục vụ smoke-check headless trên Linux.
   - `.github/workflows/release.yml` (chỉ job `build-linux`, giữ nguyên `build-windows`, `build-macos`, `publish`): cài thêm `desktop-file-utils`, thêm bước kiểm tra `ldd` + `./target/release/yourust --version`, gọi `packaging/linux/build-deb.sh`, thêm bước `desktop-file-validate` + `dpkg-deb --info/--contents` + `apt-get install` + `/usr/bin/yourust --version` + `apt-get remove --purge` kiểm tra gỡ sạch.
   - `README.md`: cập nhật hướng dẫn cài/gỡ sạch `.deb` trên Ubuntu (`sudo apt remove yourust` / `sudo apt remove --purge yourust`, ghi chú `~/.config/yourust` và `~/.local/share/yourust`) và cách tự đóng gói `.deb` (song ngữ Anh – Việt).
-- **Kiểm tra thực tế:**
-  - LF check (`node`): tất cả 5 tệp mới có `CR=0`.
-  - YAML check tĩnh (`node`): `.github/workflows/release.yml` (`tabs=0`, `badRun=0`, `292` dòng) và `.github/workflows/ci.yml` (`tabs=0`, `badRun=0`, `93` dòng).
-  - Shell syntax (`Git Bash -n`, chạy ngoài sandbox vì sandbox chặn MSYS `NtCreateDirectoryObject 0xC0000022`): `BUILD_DEB_EXIT=0`, `POSTINST_EXIT=0`, `POSTRM_EXIT=0`.
-  - `rustfmt --edition 2024 --check crates/yourust/src/main.rs`: `RUSTFMT_EXIT=0`.
-  - `git diff --stat .github/workflows/ci.yml Cargo.lock`: rỗng (không đổi).
-- **Chưa kiểm tra được cục bộ (trung thực):**
-  - `cargo check -p yourust --offline --locked`, `cargo clippy`, `cargo test -p yourust --offline -- cli_tests`: thất bại do máy Windows hiện tại thiếu `gcc.exe` và `dlltool.exe` trong `PATH` của toolchain `stable-x86_64-pc-windows-gnu` (trước đó chạy ở máy `C19\VietAnh`).
-  - Đóng gói `.deb` cục bộ: không chạy được do Windows không truy cập được WSL (`wsl -l`: `Wsl/E_ACCESSDENIED`). Cần chạy GitHub Actions (`ubuntu-latest`) để xác nhận toàn bộ `ldd`, `--version`, build `.deb` và `apt-get install` / `purge`.
-- **Chưa làm:** Chưa `git commit`, chưa `git push`, không chạm `PROMPTS.md`.
+- **Kiểm tra thực tế trên GitHub Actions:**
+  - **CI (`52967858778`):** `https://github.com/vietanh151103/yourust/actions/runs/52967858778`
+    - `Build & Test (Linux)`: **SUCCESS** (`4m38s`)
+    - `Build & Test (Windows)`: **SUCCESS** (`10m38s`)
+    - `Build & Test (macOS)`: **CANCELLED** (`steps: 0`, hết thời gian chờ runner 15m — không phải lỗi code)
+  - **Release (`workflow_dispatch`, `52967889873`):** `https://github.com/vietanh151103/yourust/actions/runs/52967889873` — **`conclusion: success` (3/3 OS build xanh, `Publish` bỏ qua đúng thiết kế vì không phải tag `v*`)**:
+    - `Release Build (Linux x64)`: **SUCCESS** (`7m54s`)
+      - `ldd target/release/yourust`: `0` thư viện `not found`
+      - `./target/release/yourust --version`: `yourust 3.0.1`
+      - `Built dist/yourust_3.0.1_amd64.deb` (SHA-256: `ef5d3705b52d15487a271c993802e8843ae61ff91123932cb8108e11cab72c7a`, `Installed-Size: 32084`, binary `32.741.272 B`, `.desktop` `354 B`, icon `512×512` `59.064 B`)
+      - `desktop-file-validate`, `apt-get install`, `/usr/bin/yourust --version` (`yourust 3.0.1`), `apt-get remove --purge` (đã xóa sạch `/usr/bin/yourust`, `/usr/share/applications/yourust.desktop`, `/usr/share/icons/hicolor/512x512/apps/yourust.png`): **PASS 100%**
+    - `Release Build (Windows x64)`: **SUCCESS** (`9m8s`)
+    - `Release Build (macOS arm64)`: **SUCCESS** (`5m21s`)
+- **Kiểm tra tĩnh cục bộ (trước commit):** LF (`CR=0` trên 5 tệp mới), YAML tĩnh (`tabs=0`, `badRun=0`), `Git Bash -n` (`EXIT=0`), `rustfmt --edition 2024 --check crates/yourust/src/main.rs` (`EXIT=0`).
+- **Chưa làm:** Chưa commit/push cập nhật `PROGRESS.md` này, chưa tạo release tag mới (nếu muốn thay asset `.deb` trên GitHub Releases cần phát hành tag mới như `v3.0.2`). Không chạm `PROMPTS.md`.
+
+### EGUI-67 · Chuẩn bị phát hành **v3.0.2** (đóng gói Linux .deb chuẩn mới) — Xong (chưa commit/push, chờ duyệt)
+- **Đã làm:** nâng version 3.0.1 → 3.0.2 (Cargo.toml, installer/yourust.iss, Cargo.lock chỉ đổi 6 dòng crate nội bộ qua cargo update --workspace --offline, 0 crate ngoài mới); cập nhật liên kết/lệnh pt install trong README.md (3.0.1 còn 0 chỗ); thêm mục ## [3.0.2] - 2026-12-31 vào CHANGELOG.md; tạo dist/RELEASE-NOTES-v3.0.2.md (gitignored, song ngữ Việt – Anh, không ghi checksum trước khi build).
+- **Kiểm tra:** git diff --stat Cargo.lock: 6 dòng; README.md 0 chỗ 3.0.1. Chưa chạy cargo build/test do máy hiện tại thiếu gcc/dlltool (xem EGUI-66); sẽ do GitHub Actions xác nhận khi push tag.
+- **Chưa làm:** chưa commit, chưa tạo tag 3.0.2, chưa push. Không chạm PROMPTS.md.
+

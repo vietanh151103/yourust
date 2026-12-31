@@ -2,6 +2,24 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [3.0.2] - 2026-12-31
+
+### Added
+- **Standard Linux `.deb` packaging (`EGUI-66`):**
+  - New `packaging/linux/` with `build-deb.sh` (`amd64` / `arm64`, auto `Installed-Size`, copyright file, SHA-256 output), `yourust.desktop` (`Exec=yourust %u`, `Icon=yourust`, `StartupWMClass=yourust`, `Categories=AudioVideo;Audio;Player;`) and `postinst` / `postrm` scripts that refresh `desktop-database` and the icon cache, so `sudo apt remove --purge yourust` leaves nothing behind and the app shows up (and can be removed) in the Ubuntu App Center.
+  - Icon is now installed at `/usr/share/icons/hicolor/512x512/apps/yourust.png` (previously the 512x512 PNG was misfiled under `256x256`).
+  - Runtime dependencies audited against `ci.yml` and `Cargo.lock`: added `libfontconfig1`, `libx11-6`, `libxcb1`, `libxcb-render0`, `libxcb-shape0`, `libxcb-xfixes0`, `libgl1`, `libegl1`, `libstdc++6`, `libgcc-s1`, `libc6` (plus `Recommends`), so a fresh Ubuntu install no longer fails to launch because of a missing `.so`.
+  - `[package.metadata.deb]` for `cargo-deb`, `.gitattributes` forcing LF for packaging scripts, and `yourust --version` / `--help` for headless smoke checks.
+- **Linux release smoke-checks in CI (`release.yml` `build-linux`):** `ldd` fails the build on any missing shared library, `--version` must print `yourust <version>`, then the built `.deb` is validated (`desktop-file-validate`, `dpkg-deb --info/--contents`), installed with `apt`, run, and purged, asserting the binary, `.desktop` and icon are removed. Verified green in run `52967889873`.
+
+### Changed
+- README: install / uninstall (`apt remove --purge`) instructions for Ubuntu and how to build the `.deb` locally.
+
+### Downloads
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/YouRust-Setup-x64.exe) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/YouRust-Setup-x64.sha256.txt)), [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust-win-x64.zip) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust-win-x64.zip.sha256.txt)).
+- **Linux x64:** [yourust_3.0.2_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust_3.0.2_amd64.deb) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust_3.0.2_amd64.deb.sha256.txt)), [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust-linux-x64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust-linux-x64.tar.gz.sha256.txt)).
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/YouRust-macOS-arm64.dmg) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/YouRust-macOS-arm64.dmg.sha256.txt)), [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust-macos-arm64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.2/yourust-macos-arm64.tar.gz.sha256.txt)).
+
 ## [3.0.1] - 2026-12-31
 
 ### Fixed

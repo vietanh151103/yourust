@@ -5886,7 +5886,7 @@ dependencies = [
 
 [[package]]
 name = "yourust"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "anyhow",
  "audioadapter-buffers",
@@ -5936,7 +5936,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-lyrics"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "log",
  "miniz_oxide 0.9.1",
@@ -5951,7 +5951,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-platform"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "log",
  "serde_json",
@@ -5963,7 +5963,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-setup"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "miniz_oxide 0.9.1",
  "windows 0.58.0",
@@ -5972,7 +5972,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-source"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "log",
  "rquickjs",
@@ -5985,7 +5985,7 @@ dependencies = [
 
 [[package]]
 name = "yourust-translit"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "any_ascii",
  "lindera",
