@@ -76,7 +76,14 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
   ```bash
   sudo apt install ./yourust_3.0.1_amd64.deb
   ```
-  Installs `/usr/bin/yourust`, icon, and `.desktop` entry (including the `yourust://` URL handler).
+  Installs `/usr/bin/yourust`, icon (`hicolor/512x512`), and `.desktop` launcher (including the `yourust://` URL handler), integrates with Ubuntu App Center / `apt`, and refreshes the desktop and icon caches automatically.
+- **Uninstall / clean purge:**
+  ```bash
+  sudo apt remove yourust
+  # Clean purge (removes package metadata and refreshes desktop/icon cache):
+  sudo apt remove --purge yourust
+  ```
+  Optional per-user config and data live in `~/.config/yourust` and `~/.local/share/yourust` (remove manually if desired).
 - **Portable tarball (`.tar.gz`):**
   ```bash
   tar -xzf yourust-linux-x64.tar.gz
@@ -108,8 +115,13 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
   sudo apt-get install -y \
     libasound2-dev libdbus-1-dev libgtk-3-dev libxkbcommon-dev \
     libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-    libwayland-dev pkg-config nasm
+    libwayland-dev desktop-file-utils pkg-config nasm
   cargo build --release --locked -p yourust
+
+  # Build a local .deb package (amd64 / arm64) + SHA-256:
+  bash packaging/linux/build-deb.sh
+  # Or with cargo-deb:
+  cargo deb -p yourust
   ```
 - **macOS:**
   ```bash
@@ -183,7 +195,14 @@ Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/
   ```bash
   sudo apt install ./yourust_3.0.1_amd64.deb
   ```
-  Cài `/usr/bin/yourust`, biểu tượng và tệp `.desktop` (hỗ trợ liên kết `yourust://`).
+  Cài `/usr/bin/yourust`, biểu tượng (`hicolor/512x512`), tệp `.desktop` (hỗ trợ liên kết `yourust://`), hiển thị trong Ubuntu App Center / `apt` và tự cập nhật desktop/icon cache.
+- **Gỡ cài đặt sạch:**
+  ```bash
+  sudo apt remove yourust
+  # Gỡ sạch (xóa metadata gói và cập nhật lại desktop/icon cache):
+  sudo apt remove --purge yourust
+  ```
+  Cấu hình và dữ liệu người dùng (nếu có) nằm tại `~/.config/yourust` và `~/.local/share/yourust` (có thể tự xóa nếu muốn).
 - **Bản portable (`.tar.gz`):**
   ```bash
   tar -xzf yourust-linux-x64.tar.gz
@@ -215,8 +234,13 @@ Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/
   sudo apt-get install -y \
     libasound2-dev libdbus-1-dev libgtk-3-dev libxkbcommon-dev \
     libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-    libwayland-dev pkg-config nasm
+    libwayland-dev desktop-file-utils pkg-config nasm
   cargo build --release --locked -p yourust
+
+  # Đóng gói .deb cục bộ (amd64 / arm64) kèm SHA-256:
+  bash packaging/linux/build-deb.sh
+  # Hoặc dùng cargo-deb:
+  cargo deb -p yourust
   ```
 - **macOS:**
   ```bash

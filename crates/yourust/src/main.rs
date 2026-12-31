@@ -131,7 +131,34 @@ fn parse_exit_after() -> Option<Duration> {
     None
 }
 
+fn cli_info_output(args: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--exit-after" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg == "--version" || arg == "-V" {
+            return Some(format!("yourust {}\n", env!("CARGO_PKG_VERSION")));
+        }
+        if arg == "--help" || arg == "-h" {
+            return Some(format!(
+                "YouRust {}\nUsage: yourust [OPTIONS] [URL]\n\nOptions:\n  -V, --version           Print version information and exit\n  -h, --help              Print this help message and exit\n  --exit-after <SECONDS>  Exit automatically after the given duration\n",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+    }
+    None
+}
+
 fn main() -> eframe::Result {
+    if let Some(info) = cli_info_output(std::env::args().skip(1)) {
+        print!("{info}");
+        return Ok(());
+    }
     let exit_after = parse_exit_after();
     if exit_after.is_none() {
         if let Some((link, msg)) = deeplink::from_args() {
@@ -375,4 +402,38 @@ pub fn data_dir() -> std::path::PathBuf {
     directories::ProjectDirs::from("", "", "yourust")
         .map(|d| d.data_dir().to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("data"))
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::cli_info_output;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn prints_version_for_long_and_short_flags() {
+        let expected = format!("yourust {}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            cli_info_output(args(&["--version"])),
+            Some(expected.clone())
+        );
+        assert_eq!(cli_info_output(args(&["-V"])), Some(expected));
+    }
+
+    #[test]
+    fn prints_help_for_long_and_short_flags() {
+        let long = cli_info_output(args(&["--help"])).expect("help output");
+        let short = cli_info_output(args(&["-h"])).expect("short help output");
+        assert!(long.contains("Usage: yourust"));
+        assert_eq!(long, short);
+    }
+
+    #[test]
+    fn ignores_non_info_arguments_and_double_dash() {
+        assert_eq!(cli_info_output(args(&["--exit-after", "3"])), None);
+        assert_eq!(cli_info_output(args(&["yourust://jam/ABC123"])), None);
+        assert_eq!(cli_info_output(args(&["--", "--version"])), None);
+    }
 }

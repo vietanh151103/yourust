@@ -976,3 +976,41 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo check -p yourust --offline --locked`: exit code `0` (`14.13s`).
   - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`41.72s`).
 - **Chưa làm:** Chưa commit, chưa tạo tag `v3.0.1`, chưa `git push`. Không chạm `PROMPTS.md`.
+
+### EGUI-65 · Phát hành **YouRust v3.0.1** đa nền tảng & cập nhật release notes — Xong
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 6 tệp bản `v3.0.1` (`Cargo.toml`, `Cargo.lock`, `installer/yourust.iss`, `CHANGELOG.md`, `README.md`, `PROGRESS.md`; bỏ qua `PROMPTS.md`), tạo tag `v3.0.1`, `git push origin main v3.0.1`, theo dõi workflow Release bằng `gh` CLI và cập nhật mô tả release từ `dist/RELEASE-NOTES-v3.0.1.md`.
+- **Commit & tag:** `43a0713` (`Release YouRust v3.0.1: fix playlists and Liked Songs past 100 tracks`, tag `v3.0.1`, đã push `4ca069d..43a0713 main -> main` và `* [new tag] v3.0.1 -> v3.0.1`). Giữ nguyên trạng thái `A  PROMPTS.md`.
+- **Kết quả GitHub Actions Release run `52960564839` (`https://github.com/vietanh151103/yourust/actions/runs/52960564839`):** **`conclusion: success` (4/4 job xanh):**
+  - `Release Build (Linux x64)`: **SUCCESS** (`6m0s`)
+  - `Release Build (macOS arm64)`: **SUCCESS** (`10m34s`)
+  - `Release Build (Windows x64)`: **SUCCESS** (`13m42s`)
+  - `Publish GitHub Release`: **SUCCESS** (`23s`)
+- **GitHub Release đã xuất bản & cập nhật mô tả từ `dist/RELEASE-NOTES-v3.0.1.md`:** `https://github.com/vietanh151103/yourust/releases/tag/v3.0.1` (13 assets):
+  - Windows x64: `YouRust-Setup-x64.exe` (`11.177.618 B` ≈ `10,66 MiB`), `yourust-win-x64.zip` (`12.359.845 B` ≈ `11,79 MiB`) + `.sha256.txt`
+  - Linux x64: `yourust_3.0.1_amd64.deb` (`11.519.678 B` ≈ `10,99 MiB`), `yourust-linux-x64.tar.gz` (`14.592.026 B` ≈ `13,92 MiB`) + `.sha256.txt`
+  - macOS arm64: `YouRust-macOS-arm64.dmg` (`13.327.932 B` ≈ `12,71 MiB`), `yourust-macos-arm64.tar.gz` (`12.380.762 B` ≈ `11,81 MiB`) + `.sha256.txt`
+  - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
+- **Chưa làm:** Chưa commit/push mục `EGUI-65` trong `PROGRESS.md`. Không chạm `PROMPTS.md`. Chưa bình luận hay đóng issue `#1` (chờ bạn duyệt).
+
+### EGUI-66 · Chuẩn hóa đóng gói Linux (`.deb`, `.desktop`, icon `512×512`, `postinst`/`postrm`) & nâng cấp `release.yml` — Xong một phần (chờ môi trường GNU/Linux kiểm chứng)
+- **Không thêm crate ngoài mới**, không sửa `[dependencies]`, **`Cargo.lock` và `.github/workflows/ci.yml` hoàn toàn không đổi**.
+- **Đã tạo mới (chuẩn LF, 0 byte CR):**
+  - `.gitattributes`: ép `eol=lf` cho `*.sh` và `packaging/linux/**`.
+  - `packaging/linux/yourust.desktop`: `Exec=yourust %u`, `Icon=yourust`, `StartupWMClass=yourust`, `Categories=AudioVideo;Audio;Player;`, `MimeType=x-scheme-handler/yourust;`, `StartupNotify=true`.
+  - `packaging/linux/debian/postinst` & `packaging/linux/debian/postrm`: cập nhật `update-desktop-database` và `gtk-update-icon-cache` khi cài/nâng cấp/gỡ/`purge`.
+  - `packaging/linux/build-deb.sh`: script đóng gói `.deb` hỗ trợ `--binary`, `--out-dir`, `--arch amd64|arm64`, `--version`, tự tạo `Installed-Size`, `usr/share/doc/yourust/copyright`, cài icon `512×512` vào `/usr/share/icons/hicolor/512x512/apps/yourust.png` (sửa lỗi cũ đặt icon `512×512` vào `256×256`), khai báo runtime deps rà soát từ `ci.yml` + `Cargo.lock` (`libasound2t64 | libasound2`, `libdbus-1-3`, `libgtk-3-0t64 | libgtk-3-0`, `libfontconfig1`, `libxkbcommon0`, `libwayland-client0`, `libx11-6`, `libxcb1`, `libxcb-render0`, `libxcb-shape0`, `libxcb-xfixes0`, `libgl1`, `libegl1`, `libstdc++6`, `libgcc-s1`, `libc6` + `Recommends`) và xuất `.sha256.txt`.
+- **Đã chỉnh sửa:**
+  - `crates/yourust/Cargo.toml`: bổ sung `[package.metadata.deb]` tương thích `cargo-deb`.
+  - `crates/yourust/src/main.rs`: thêm `cli_info_output` hỗ trợ `--version`/`-V` và `--help`/`-h` (kèm 3 unit test `cli_tests`) phục vụ smoke-check headless trên Linux.
+  - `.github/workflows/release.yml` (chỉ job `build-linux`, giữ nguyên `build-windows`, `build-macos`, `publish`): cài thêm `desktop-file-utils`, thêm bước kiểm tra `ldd` + `./target/release/yourust --version`, gọi `packaging/linux/build-deb.sh`, thêm bước `desktop-file-validate` + `dpkg-deb --info/--contents` + `apt-get install` + `/usr/bin/yourust --version` + `apt-get remove --purge` kiểm tra gỡ sạch.
+  - `README.md`: cập nhật hướng dẫn cài/gỡ sạch `.deb` trên Ubuntu (`sudo apt remove yourust` / `sudo apt remove --purge yourust`, ghi chú `~/.config/yourust` và `~/.local/share/yourust`) và cách tự đóng gói `.deb` (song ngữ Anh – Việt).
+- **Kiểm tra thực tế:**
+  - LF check (`node`): tất cả 5 tệp mới có `CR=0`.
+  - YAML check tĩnh (`node`): `.github/workflows/release.yml` (`tabs=0`, `badRun=0`, `292` dòng) và `.github/workflows/ci.yml` (`tabs=0`, `badRun=0`, `93` dòng).
+  - Shell syntax (`Git Bash -n`, chạy ngoài sandbox vì sandbox chặn MSYS `NtCreateDirectoryObject 0xC0000022`): `BUILD_DEB_EXIT=0`, `POSTINST_EXIT=0`, `POSTRM_EXIT=0`.
+  - `rustfmt --edition 2024 --check crates/yourust/src/main.rs`: `RUSTFMT_EXIT=0`.
+  - `git diff --stat .github/workflows/ci.yml Cargo.lock`: rỗng (không đổi).
+- **Chưa kiểm tra được cục bộ (trung thực):**
+  - `cargo check -p yourust --offline --locked`, `cargo clippy`, `cargo test -p yourust --offline -- cli_tests`: thất bại do máy Windows hiện tại thiếu `gcc.exe` và `dlltool.exe` trong `PATH` của toolchain `stable-x86_64-pc-windows-gnu` (trước đó chạy ở máy `C19\VietAnh`).
+  - Đóng gói `.deb` cục bộ: không chạy được do Windows không truy cập được WSL (`wsl -l`: `Wsl/E_ACCESSDENIED`). Cần chạy GitHub Actions (`ubuntu-latest`) để xác nhận toàn bộ `ldd`, `--version`, build `.deb` và `apt-get install` / `purge`.
+- **Chưa làm:** Chưa `git commit`, chưa `git push`, không chạm `PROMPTS.md`.

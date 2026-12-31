@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=YouRust
+GenericName=Music Player
+Comment=Lightweight native music player (not affiliated with YouTube or Google)
+Exec=yourust %u
+Icon=yourust
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;audio;player;streaming;lyrics;
+MimeType=x-scheme-handler/yourust;
+StartupNotify=true
+StartupWMClass=yourust
