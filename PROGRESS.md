@@ -1042,14 +1042,18 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
 - **Chưa làm:** Chưa commit/push mục `EGUI-68` trong `PROGRESS.md`. Không chạm `PROMPTS.md`. Chưa kiểm thử GUI thực tế của `.deb` trên Ubuntu desktop vật lý.
 
-### EGUI-69 · Sửa lỗi `glutin: provided native window is not supported` trên Ubuntu (`eframe` `wayland`/`x11`) — Xong (chưa commit/push, chờ duyệt)
+### EGUI-69 · Sửa lỗi `glutin: provided native window is not supported` trên Ubuntu (`eframe` `wayland`/`x11`) — Xong
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 4 tệp `EGUI-69` (bỏ qua `PROMPTS.md`), `git push origin main` và theo dõi CI Linux/Windows/macOS.
+- **Commit & push:** `0fecafd` (`Enable wayland and x11 features on eframe to fix Linux GUI startup`, `4b72c19..0fecafd main -> main`). Giữ nguyên `A  PROMPTS.md`.
 - **Nguyên nhân gốc (từ log chạy thực tế `yourust 3.0.2` trên Ubuntu):** `crates/yourust/Cargo.toml` đặt `eframe` với `default-features = false` nhưng thiếu hai feature `"wayland"` và `"x11"`, khiến `glutin` không biên dịch backend `wayland` hay `x11`/`glx` (chỉ có `glutin_egl_sys` / `glutin_wgl_sys`).
 - **Đã sửa:**
   - `crates/yourust/Cargo.toml`: bật `"wayland", "x11"` cho `eframe`, chuyển `libwayland-egl1, libwayland-cursor0` từ `recommends` lên `depends` trong `[package.metadata.deb]`.
   - `packaging/linux/build-deb.sh`: đồng bộ `Depends:` và `Recommends:` theo `[package.metadata.deb]` (giữ chuẩn LF `CR=0`).
   - `Cargo.lock`: cập nhật tối thiểu qua `cargo metadata --format-version 1` (`glutin` giờ phụ thuộc `glutin_glx_sys`, `wayland-sys`, `x11-dl`), chỉ thêm 9 gói phụ thuộc bắc cầu chuẩn từ crates.io: `glutin_glx_sys v0.6.1`, `wl-clipboard-rs v0.9.5` (từ `arboard` trên Wayland), `os_pipe v1.2.4`, `tree_magic_mini v3.2.2`, `nom v8.0.0`, `petgraph v0.8.3`, `fixedbitset v0.5.9`, `hashbrown v0.15.5`, `foldhash v0.1.5`.
 - **Kiểm tra:**
-  - `cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-gnu`: `LOCKED_EXIT=0`.
-  - `packaging/linux/build-deb.sh`: `CR=0`, `Git Bash -n` → `BUILD_DEB_BASH_EXIT=0`.
-  - `git diff --stat .github/workflows/ci.yml`: rỗng (không đổi).
-- **Chưa kiểm tra được cục bộ:** chưa build/test Rust cục bộ do máy Windows hiện tại thiếu `gcc`/`dlltool` (sẽ xác nhận qua GitHub Actions khi push). Chưa commit/push, chưa đụng `PROMPTS.md`.
+  - **CI (`52974249395`):** `https://github.com/vietanh151103/yourust/actions/runs/52974249395` — **`conclusion: success` (3/3 hệ điều hành xanh trọn bộ):**
+    - `Build & Test (Linux)`: **SUCCESS** (`6m27s`)
+    - `Build & Test (Windows)`: **SUCCESS** (`8m28s`)
+    - `Build & Test (macOS)`: **SUCCESS** (`7m33s`)
+  - Cục bộ (trước commit): `cargo metadata --locked` (`LOCKED_EXIT=0`), `build-deb.sh` (`CR=0`, `Git Bash -n` `EXIT=0`), `ci.yml` không đổi.
+- **Chưa làm:** Chưa commit/push cập nhật `PROGRESS.md` này, chưa phát hành tag `v3.0.3` (chờ bạn quyết định). Không chạm `PROMPTS.md`.

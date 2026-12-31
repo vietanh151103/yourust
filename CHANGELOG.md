@@ -2,6 +2,19 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [3.0.3] - 2026-12-31
+
+### Fixed
+- **Linux GUI startup on Wayland & X11 (`EGUI-69`):**
+  - Enabled `eframe`'s `wayland` and `x11` features in `crates/yourust/Cargo.toml` (`glutin` now includes `wayland-sys`, `x11-dl`, and `glutin_glx_sys`, plus Wayland clipboard support via `wl-clipboard-rs`), fixing `Error: Glutin(NotSupported("provided native window is not supported"))` when launching on Ubuntu desktop.
+  - Promoted `libwayland-egl1` and `libwayland-cursor0` from `Recommends` to `Depends` in `packaging/linux/build-deb.sh` and `[package.metadata.deb]`.
+  - Verified green across Linux, Windows, and macOS in CI run `52974249395`.
+
+### Downloads
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/YouRust-Setup-x64.exe) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/YouRust-Setup-x64.sha256.txt)), [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust-win-x64.zip) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust-win-x64.zip.sha256.txt)).
+- **Linux x64:** [yourust_3.0.3_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust_3.0.3_amd64.deb) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust_3.0.3_amd64.deb.sha256.txt)), [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust-linux-x64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust-linux-x64.tar.gz.sha256.txt)).
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/YouRust-macOS-arm64.dmg) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/YouRust-macOS-arm64.dmg.sha256.txt)), [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust-macos-arm64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.3/yourust-macos-arm64.tar.gz.sha256.txt)).
+
 ## [3.0.2] - 2026-12-31
 
 ### Added
