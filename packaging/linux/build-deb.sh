@@ -148,8 +148,8 @@ Section: sound
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libasound2t64 | libasound2, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, libfontconfig1, libxkbcommon0, libwayland-client0, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libgl1, libegl1, libstdc++6, libgcc-s1, libc6
-Recommends: libwayland-cursor0, libwayland-egl1, libvulkan1, libxkbcommon-x11-0, xdg-utils
+Depends: libasound2t64 | libasound2, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, libfontconfig1, libxkbcommon0, libwayland-client0, libwayland-egl1, libwayland-cursor0, libx11-6, libxcb1, libxcb-render0, libxcb-shape0, libxcb-xfixes0, libgl1, libegl1, libstdc++6, libgcc-s1, libc6
+Recommends: libvulkan1, libxkbcommon-x11-0, xdg-utils
 Homepage: https://github.com/vietanh151103/yourust
 Maintainer: YouRust <https://github.com/vietanh151103/yourust>
 Description: Lightweight native music player for Linux
