@@ -2,11 +2,11 @@
 
 <img src="crates/yourust/assets/icon/icon.png" width="72" height="72" alt="YouRust app icon">
 
-**YouRust 3.0.0 · Windows x64 · Linux x64 · macOS arm64** · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v3.0.0) · [SHA256SUMS.txt](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/SHA256SUMS.txt)
+**YouRust 3.0.1 · Windows x64 · Linux x64 · macOS arm64** · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v3.0.1) · [SHA256SUMS.txt](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/SHA256SUMS.txt)
 
-- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/YouRust-Setup-x64.exe) · [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-win-x64.zip)
-- **Linux x64:** [yourust_3.0.0_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust_3.0.0_amd64.deb) · [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-linux-x64.tar.gz)
-- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/YouRust-macOS-arm64.dmg) · [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/yourust-macos-arm64.tar.gz)
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/YouRust-Setup-x64.exe) · [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-win-x64.zip)
+- **Linux x64:** [yourust_3.0.1_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust_3.0.1_amd64.deb) · [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-linux-x64.tar.gz)
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/YouRust-macOS-arm64.dmg) · [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-macos-arm64.tar.gz)
 
 **English** ([read below](#english)) · **Tiếng Việt** ([đọc bên dưới](#tiếng-việt)) · [Screenshots / Ảnh chụp](#screenshots)
 
@@ -65,7 +65,7 @@
 
 ### Installation by OS
 
-Download the latest release from [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (direct links for `v3.0.0` at the top of this README). Verify downloads against [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/SHA256SUMS.txt) or the matching `.sha256.txt` asset.
+Download the latest release from [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (direct links for `v3.0.1` at the top of this README). Verify downloads against [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/SHA256SUMS.txt) or the matching `.sha256.txt` asset.
 
 #### Windows x64
 - **Installer (recommended):** Download and run **`YouRust-Setup-x64.exe`** (Inno Setup). Default per-user install path is `%LOCALAPPDATA%\Programs\YouRust`; choose all-users during setup for a system-wide install. Check for updates in **Settings → About → Updates** (SHA-256 verified before install).
@@ -74,7 +74,7 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
 #### Linux x64
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  sudo apt install ./yourust_3.0.0_amd64.deb
+  sudo apt install ./yourust_3.0.1_amd64.deb
   ```
   Installs `/usr/bin/yourust`, icon, and `.desktop` entry (including the `yourust://` URL handler).
 - **Portable tarball (`.tar.gz`):**
@@ -92,7 +92,7 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
   xattr -dr com.apple.quarantine /Applications/YouRust.app
   ```
 
-### Known Limitations on Linux & macOS (v3.0.0)
+### Known Limitations on Linux & macOS (v3.0.x)
 
 - **Session storage:** Credentials on Linux and macOS are currently stored in an owner-only (`0o600`) private file (`session.dat`) rather than Secret Service / macOS Keychain.
 - **Interactive sign-in:** Embedded Google and Spotify WebView login (WebView2) is Windows-only. On Linux/macOS, use manual cookie import where supported.
@@ -172,7 +172,7 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
 
 ### Cài đặt theo hệ điều hành
 
-Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (link trực tiếp `v3.0.0` ở đầu README). Có thể kiểm tra toàn vẹn bằng [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.0/SHA256SUMS.txt) hoặc tệp `.sha256.txt` đi kèm.
+Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (link trực tiếp `v3.0.1` ở đầu README). Có thể kiểm tra toàn vẹn bằng [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/SHA256SUMS.txt) hoặc tệp `.sha256.txt` đi kèm.
 
 #### Windows x64
 - **Bộ cài Inno Setup (khuyên dùng):** Tải và chạy **`YouRust-Setup-x64.exe`**. Thư mục mặc định cho tài khoản hiện tại là `%LOCALAPPDATA%\Programs\YouRust` (hoặc chọn cài cho mọi người dùng). Kiểm tra cập nhật tại **Cài đặt → Giới thiệu → Cập nhật** (có xác minh SHA-256).
@@ -181,7 +181,7 @@ Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/
 #### Linux x64
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  sudo apt install ./yourust_3.0.0_amd64.deb
+  sudo apt install ./yourust_3.0.1_amd64.deb
   ```
   Cài `/usr/bin/yourust`, biểu tượng và tệp `.desktop` (hỗ trợ liên kết `yourust://`).
 - **Bản portable (`.tar.gz`):**
@@ -199,7 +199,7 @@ Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/
   xattr -dr com.apple.quarantine /Applications/YouRust.app
   ```
 
-### Giới hạn hiện tại trên Linux & macOS (v3.0.0)
+### Giới hạn hiện tại trên Linux & macOS (v3.0.x)
 
 - **Lưu phiên đăng nhập:** Trên Linux và macOS hiện lưu phiên trong tệp riêng quyền chỉ chủ sở hữu (`0o600`, `session.dat`), chưa tích hợp Secret Service / macOS Keychain.
 - **Đăng nhập WebView:** Cửa sổ đăng nhập Google/Spotify bằng WebView2 hiện chỉ có trên Windows. Trên Linux/macOS dùng phương án nhập cookie thủ công nếu cần.

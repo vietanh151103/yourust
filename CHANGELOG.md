@@ -2,6 +2,23 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [3.0.1] - 2026-12-31
+
+### Fixed
+- **Playlists & Liked Songs past 100 tracks (`EGUI-63`, fixes [#1](https://github.com/vietanh151103/yourust/issues/1)):**
+  - Added safe continuation pagination in `yourust-source` (`get_playlist_first_page`, `get_playlist_continuation`, `cache_complete_playlist`, `DEFAULT_MAX_PLAYLIST_TRACKS = 10_000`), scoping track parsing and continuation extraction to the playlist tracks shelf so outer `sectionListRenderer` suggestion tokens are ignored.
+  - Switched playlist and Liked Songs disk caches to `v2:` keys so stale 100-track caches from `v3.0.0` are never reused.
+  - Wired streaming `Resp::Collection { more: true }` + `Resp::CollectionMore` in `crates/yourust/src/backend.rs` so playback can start immediately on page 1 while remaining pages stream into the queue; errors mid-stream report `failed: true` without caching partial data.
+  - Updated `DownloadMany` so offline batch downloads fetch complete playlists and Liked Songs past 100 tracks.
+
+### Contributors
+- Thanks to **[@IamConfussion](https://github.com/IamConfussion)** for reporting [#1](https://github.com/vietanh151103/yourust/issues/1).
+
+### Downloads
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/YouRust-Setup-x64.exe) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/YouRust-Setup-x64.sha256.txt)), [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-win-x64.zip) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-win-x64.zip.sha256.txt)).
+- **Linux x64:** [yourust_3.0.1_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust_3.0.1_amd64.deb) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust_3.0.1_amd64.deb.sha256.txt)), [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-linux-x64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-linux-x64.tar.gz.sha256.txt)).
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/YouRust-macOS-arm64.dmg) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/YouRust-macOS-arm64.dmg.sha256.txt)), [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-macos-arm64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.1/yourust-macos-arm64.tar.gz.sha256.txt)).
+
 ## [3.0.0] - 2026-12-30
 
 ### Added

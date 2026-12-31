@@ -962,4 +962,17 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `cargo test --workspace --exclude yourust --offline`: **`162 passed; 0 failed; 1 ignored`** (`yourust-lyrics` 43, `yourust-platform` 25, `yourust-setup` 6, `yourust-source` **78 + 1 ignored**, `yourust-translit` 10).
   - `cargo test -p yourust --offline -- backend::tests ui::lists ui::collections`: **`57 passed; 0 failed; 0 ignored`** (`0.01s`, pass cả 2 test `stream_playlist_pages_*` mới).
   - `cargo build -p yourust --offline`: thành công (`5m 01s`, `99` cảnh báo cũ — giảm từ `100`, `0` cảnh báo mới).
-- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 5 tệp (`crates/yourust-source/src/{model,lib,ytm}.rs`, `crates/yourust/src/backend.rs`, `PROGRESS.md`; bỏ qua `PROMPTS.md`) và `git push origin main` để chạy GitHub Actions CI.
+- **Quyền đã được cấp (2026-12-31):** Chủ dự án đồng ý commit cục bộ 5 tệp (`crates/yourust-source/src/{model,lib,ytm}.rs`, `crates/yourust/src/backend.rs`, `PROGRESS.md`; bỏ qua `PROMPTS.md`) và `git push origin main` để chạy GitHub Actions CI. Commit `4ca069d`, CI run `52955800452` **PASS 3/3 OS** (Linux `5m22s`, macOS `6m29s`, Windows `9m51s`).
+
+### EGUI-64 · Nâng version lên `3.0.1`, tạo `dist/RELEASE-NOTES-v3.0.1.md` & ghi công contributor `@IamConfussion` — Xong (chưa commit/push)
+- **Không thêm crate ngoài mới** (chỉ cập nhật version các crate nội bộ `3.0.0` → `3.0.1` trong `Cargo.lock`).
+- **Đã triển khai:**
+  - `Cargo.toml` & `installer/yourust.iss`: nâng version lên **`3.0.1`**.
+  - `CHANGELOG.md`: thêm `## [3.0.1] - 2026-12-31` mô tả bản sửa lỗi playlist/Liked Songs >100 bài (sửa `#1`), link tải dự kiến cho 3 OS và ghi công **[@IamConfussion](https://github.com/IamConfussion)**.
+  - `README.md`: cập nhật liên kết tải, lệnh `apt install ./yourust_3.0.1_amd64.deb` và tiêu đề `v3.0.x` (giữ nguyên 2 chỗ nhắc lịch sử `v3.0.0` của engine đa nền tảng).
+  - `dist/RELEASE-NOTES-v3.0.1.md` (gitignored): file mô tả phát hành song ngữ Việt – Anh ghi công **[@IamConfussion](https://github.com/IamConfussion)** (`#1`), không bịa checksum trước khi build release.
+- **Kiểm tra (offline, `C19\VietAnh`, Windows GNU toolchain):**
+  - `cargo check -p yourust --offline`: exit code `0` (`99` cảnh báo cũ, `0` cảnh báo mới).
+  - `cargo check -p yourust --offline --locked`: exit code `0` (`14.13s`).
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings`: **`0` lỗi, `0` cảnh báo** (`41.72s`).
+- **Chưa làm:** Chưa commit, chưa tạo tag `v3.0.1`, chưa `git push`. Không chạm `PROMPTS.md`.
