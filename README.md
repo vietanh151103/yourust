@@ -2,11 +2,11 @@
 
 <img src="crates/yourust/assets/icon/icon.png" width="72" height="72" alt="YouRust app icon">
 
-**YouRust 3.0.4 · Windows x64 · Linux x64 · macOS arm64** · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v3.0.4) · [SHA256SUMS.txt](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/SHA256SUMS.txt)
+**YouRust 3.0.5 · Windows x64 · Linux x64 · macOS arm64** · [Release notes / Ghi chú phát hành](https://github.com/vietanh151103/yourust/releases/tag/v3.0.5) · [SHA256SUMS.txt](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/SHA256SUMS.txt)
 
-- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/YouRust-Setup-x64.exe) · [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-win-x64.zip)
-- **Linux x64:** [yourust_3.0.4_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust_3.0.4_amd64.deb) · [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-linux-x64.tar.gz)
-- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/YouRust-macOS-arm64.dmg) · [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/yourust-macos-arm64.tar.gz)
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/YouRust-Setup-x64.exe) · [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-win-x64.zip)
+- **Linux x64:** [yourust_3.0.5_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust_3.0.5_amd64.deb) · [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-linux-x64.tar.gz)
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/YouRust-macOS-arm64.dmg) · [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-macos-arm64.tar.gz)
 
 **English** ([read below](#english)) · **Tiếng Việt** ([đọc bên dưới](#tiếng-việt)) · [Screenshots / Ảnh chụp](#screenshots)
 
@@ -65,7 +65,7 @@
 
 ### Installation by OS
 
-Download the latest release from [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (direct links for `v3.0.4` at the top of this README). Verify downloads against [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/SHA256SUMS.txt) or the matching `.sha256.txt` asset.
+Download the latest release from [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (direct links for `v3.0.5` at the top of this README). Verify downloads against [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/SHA256SUMS.txt) or the matching `.sha256.txt` asset.
 
 #### Windows x64
 - **Installer (recommended):** Download and run **`YouRust-Setup-x64.exe`** (Inno Setup). Default per-user install path is `%LOCALAPPDATA%\Programs\YouRust`; choose all-users during setup for a system-wide install. Check for updates in **Settings → About → Updates** (SHA-256 verified before install).
@@ -74,7 +74,7 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
 #### Linux x64
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  sudo apt install ./yourust_3.0.4_amd64.deb
+  sudo apt install ./yourust_3.0.5_amd64.deb
   ```
   Installs `/usr/bin/yourust`, icon (`hicolor/512x512`), and `.desktop` launcher (including the `yourust://` URL handler), integrates with Ubuntu App Center / `apt`, and refreshes the desktop and icon caches automatically.
 - **Uninstall / clean purge:**
@@ -184,7 +184,7 @@ Download the latest release from [GitHub Releases](https://github.com/vietanh151
 
 ### Cài đặt theo hệ điều hành
 
-Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (link trực tiếp `v3.0.4` ở đầu README). Có thể kiểm tra toàn vẹn bằng [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.4/SHA256SUMS.txt) hoặc tệp `.sha256.txt` đi kèm.
+Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/vietanh151103/yourust/releases/latest) (link trực tiếp `v3.0.5` ở đầu README). Có thể kiểm tra toàn vẹn bằng [`SHA256SUMS.txt`](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/SHA256SUMS.txt) hoặc tệp `.sha256.txt` đi kèm.
 
 #### Windows x64
 - **Bộ cài Inno Setup (khuyên dùng):** Tải và chạy **`YouRust-Setup-x64.exe`**. Thư mục mặc định cho tài khoản hiện tại là `%LOCALAPPDATA%\Programs\YouRust` (hoặc chọn cài cho mọi người dùng). Kiểm tra cập nhật tại **Cài đặt → Giới thiệu → Cập nhật** (có xác minh SHA-256).
@@ -193,7 +193,7 @@ Tải bản phát hành mới nhất tại [GitHub Releases](https://github.com/
 #### Linux x64
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  sudo apt install ./yourust_3.0.4_amd64.deb
+  sudo apt install ./yourust_3.0.5_amd64.deb
   ```
   Cài `/usr/bin/yourust`, biểu tượng (`hicolor/512x512`), tệp `.desktop` (hỗ trợ liên kết `yourust://`), hiển thị trong Ubuntu App Center / `apt` và tự cập nhật desktop/icon cache.
 - **Gỡ cài đặt sạch:**

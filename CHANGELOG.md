@@ -2,6 +2,20 @@
 
 All notable changes to **YouRust** are documented in this file.
 
+## [3.0.5] - 2027-01-01
+
+### Fixed
+- **Video frame stutter & permanent delay when switching from Song to Video (`EGUI-73`):**
+  - Restored Windows Media Foundation (`MfH264Decoder`) as the primary H.264 decoder on Windows in `crates/yourust/src/video/mod.rs` (falling back to `OpenH264Decoder` only on MFT init failure; Linux/macOS continue using `OpenH264Decoder`), and logged the active decoder (`video fmp4-h264 decoder=...`).
+  - Removed the 16-entry `MAX_PENDING_PTS` truncation on the MFT decode path so buffered DPB timestamps are never dropped and shifted into the future, scoped mid-stream IDR DPB draining (`needs_idr_drain()`) to `OpenH264` only, and restored `SEEK_BACK = 0.5`.
+  - Cleared stale previous-track PCM immediately via `output.reset_stream(generation, at, false)` in `CrossPlatformAudioEngine::play()` (`crates/yourust/src/audio/engine.rs`) so hot Song ↔ Video swaps (which skip `AudioCmd::Stop`) cannot advance `position_ms` ahead of `at` and snap backward once the replacement stream opens.
+  - Added `ActiveTrack::start_ms` and synced `status.set_position(track.start_ms)` when `DirectHttp`/local initial seek fails (falling back to `0:00`) so audio/video clocks stay aligned.
+
+### Downloads
+- **Windows x64:** [YouRust-Setup-x64.exe](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/YouRust-Setup-x64.exe) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/YouRust-Setup-x64.sha256.txt)), [yourust-win-x64.zip](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-win-x64.zip) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-win-x64.zip.sha256.txt)).
+- **Linux x64:** [yourust_3.0.5_amd64.deb](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust_3.0.5_amd64.deb) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust_3.0.5_amd64.deb.sha256.txt)), [yourust-linux-x64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-linux-x64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-linux-x64.tar.gz.sha256.txt)).
+- **macOS (Apple Silicon arm64):** [YouRust-macOS-arm64.dmg](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/YouRust-macOS-arm64.dmg) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/YouRust-macOS-arm64.dmg.sha256.txt)), [yourust-macos-arm64.tar.gz](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-macos-arm64.tar.gz) ([SHA-256](https://github.com/vietanh151103/yourust/releases/download/v3.0.5/yourust-macos-arm64.tar.gz.sha256.txt)).
+
 ## [3.0.4] - 2027-01-01
 
 ### Fixed
