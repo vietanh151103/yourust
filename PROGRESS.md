@@ -5,8 +5,8 @@
 > **Quy tắc giữ gọn:** khi mục `Nhật ký gần đây` vượt quá ~10 mục, chuyển các mục cũ sang `docs/progress-archive.md` và cập nhật bảng chặng bên dưới.
 
 ## Tổng quan hiện tại
-- **Phiên bản phát hành mới nhất:** `v3.0.4` (commit `fec4ac8`, Release run `53015029309` xanh 4/4 job: Windows x64, Linux x64, macOS arm64, Publish).
-- **Release notes `v3.0.4`:** [`dist/RELEASE-NOTES-v3.0.4.md`](dist/RELEASE-NOTES-v3.0.4.md) (gitignored).
+- **Phiên bản phát hành mới nhất:** `v3.0.5` (commit `b3ca124`, Release run `53142215869` xanh 4/4 job: Windows x64, Linux x64, macOS arm64, Publish; CI run `53142211308` xanh 3/3 OS).
+- **Release notes `v3.0.5`:** [`dist/RELEASE-NOTES-v3.0.5.md`](dist/RELEASE-NOTES-v3.0.5.md) (gitignored).
 - **Kiến trúc workspace (6 crate):** `yourust` (`eframe`/`egui 0.37.0` + `wgpu 30.0.1`), `yourust-source`, `yourust-lyrics`, `yourust-translit`, `yourust-platform`, `yourust-setup`.
 - **Môi trường build Windows trên máy hiện tại:** Visual Studio Build Tools 2022 `17.14.47` **đã cài sẵn** machine-wide tại `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`. Sandbox không thấy bản cài này nên cần chạy `cargo build` / `cargo test` với `BypassSandbox: true`.
 - **Lưu ý Git:** luôn bỏ qua `PROMPTS.md` (đang staged) và không chạm `.gitignore` khi commit.
@@ -24,6 +24,7 @@
 | EGUI-71 | Sửa lỗi không hiện playlist import từ Spotify trong dialog Add to Playlist (`VL` prefix + refresh/optimistic sync) | Xong | `21 passed; 0 failed` |
 | EGUI-72 | Phát hành **`v3.0.4`** đa nền tảng | Xong | Commit `fec4ac8`, Release `53015029309` xanh 4/4 |
 | EGUI-73 | Sửa giật khung hình & delay khi chuyển từ Bài hát sang Video (ưu tiên `MfH264Decoder` trên Windows, sửa `pending` PTS & clock race `Start::Swap`) | Xong | `73 passed; 0 failed`, clippy sạch |
+| EGUI-74 | Phát hành **`v3.0.5`** đa nền tảng | Xong | Commit `b3ca124`, Release `53142215869` xanh 4/4, CI `53142211308` xanh 3/3 |
 
 Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 
@@ -33,7 +34,7 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 ## Quyết định (đang còn hiệu lực)
 - **Tên & nhận diện:** app là **YouRust**, crate/binary là `yourust`. Không dùng logo/nhãn YouTube/Google trong giao diện.
 - **UI/UX:** `crates/yourust` chuyển thể nguyên bản UI/UX từ `grapedjuice/ytm-rs` (`GPL-3.0-only`, giữ `LICENSE` & ghi công ở `README.md`) trên `eframe`/`egui 0.37.0` + `wgpu 30.0.1`.
-- **Engine đa nền tảng (`v3.0.x`):** dùng `rodio` + `symphonia` + `rusty-opus` + `rubato` + `openh264` (kèm Media Foundation fallback trên Windows) và Parallel Seek-Aware Stream Buffer 4 worker. Đã gỡ hoàn toàn `libmpv-2.dll` và `yt-dlp.exe`.
+- **Engine đa nền tảng (`v3.0.x`):** audio dùng `rodio` + `symphonia` + `rusty-opus` + `rubato` và Parallel Seek-Aware Stream Buffer 4 worker; video H.264 ưu tiên Windows Media Foundation (`MfH264Decoder`) trên Windows (fallback `openh264`) và dùng `openh264` trên Linux/macOS (`EGUI-73`). Đã gỡ hoàn toàn `libmpv-2.dll` và `yt-dlp.exe`.
 - **Đăng nhập & bí mật:** dùng cửa sổ WebView2 riêng của app (lưu bằng Credential Manager/DPAPI trên Windows, file `0o600` trên Unix); không đọc cookie từ kho trình duyệt, không lưu mật khẩu/cookie thô.
 - **Dịch & phiên âm lời:** phiên âm offline (`yourust-translit`, gồm pinyin Trung, RR Hàn, Romaji Nhật); dịch qua endpoint công khai không gửi cookie và có cache.
 - **Tải offline:** ngoại lệ theo yêu cầu chủ dự án (`EGUI-38`) hỗ trợ tải M4A AAC + sidecar `.lrc`/`.txt` phát trực tiếp không cần mạng.
@@ -43,7 +44,7 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 ## Dịch vụ và quyền đã được cấp
 - Đã duyệt trước đó (chi tiết ngày cấp trong `docs/progress-archive.md`):
   - **YouTube / YouTube Music:** phát/kiểm tra stream, đăng nhập WebView2 riêng, đọc log `yourust.log` cục bộ.
-  - **GitHub & Releases API (`vietanh151103/yourust`):** kiểm tra tự cập nhật, `git push`, gắn tag và phát hành đến `v3.0.4`.
+  - **GitHub & Releases API (`vietanh151103/yourust`):** kiểm tra tự cập nhật, `git push`, gắn tag và phát hành đến `v3.0.5`.
   - **Cloudflare Workers (`yourust-jam-relay`):** triển khai relay Cùng nghe (gồm route `/join`).
   - **Discord Desktop:** kiểm tra trạng thái Rich Presence thử nghiệm.
   - **Spotify Web API (PKCE):** luồng Import & Auto-Sync do người dùng tự cấu hình Client ID.
@@ -91,3 +92,21 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - `crates/yourust/src/video/mod.rs`: khôi phục ưu tiên `MfH264Decoder` trước trên Windows (fallback `OpenH264` nếu MFT init lỗi), giữ trọn `pending` PTS không cắt ngưỡng 16 cho MFT, chỉ dùng `has_idr_slice` `drain_all` cho `OpenH264`, khôi phục `SEEK_BACK = 0.5`, ghi log `video fmp4-h264 decoder=...`, và thêm test `video_decoder_prefers_media_foundation_on_windows`.
   - `crates/yourust/src/audio/engine.rs`: gọi `output.reset_stream(generation, at, false)` ngay trong `CrossPlatformAudioEngine::play()` để chặn xung đột đồng hồ bài cũ; thêm `ActiveTrack::start_ms` cập nhật đúng `status.set_position(track.start_ms)` khi `decoder.seek(at)` thất bại ở `DirectHttp`/local.
 - **Kiểm tra:** `rustfmt --edition 2024 --check` (`EXIT=0`); `cargo test -p yourust --offline -- video:: audio::`: **`73 passed; 0 failed; 0 ignored` (`0.81s`)**; `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings` sạch; `cargo build -p yourust --offline` thành công (0 cảnh báo mới trên `video/mod.rs` và `audio/engine.rs`).
+
+### EGUI-74 · Phát hành **YouRust v3.0.5** (sửa giật khung hình & delay khi chuyển từ Bài hát sang Video) — Xong
+- **Commit & tag:** `f575fae` (`EGUI-73`) + `b3ca124` (bump 5 tệp phát hành: `Cargo.toml`, `Cargo.lock` 6 dòng workspace, `CHANGELOG.md`, `README.md`, `installer/yourust.iss`, không dính `PROMPTS.md`), tag `v3.0.5`, đã push lên `origin`.
+- **Kiểm tra cục bộ (`--offline --locked`):**
+  - `rustfmt --edition 2024 --check` trên `video/mod.rs` và `audio/engine.rs`: `EXIT=0`.
+  - `cargo clippy --workspace --exclude yourust --all-targets --offline --locked -- -D warnings`: sạch, 0 cảnh báo.
+  - Crate backend: `yourust-lyrics` **`43/43`**, `yourust-platform` **`25/25`**, `yourust-setup` **`6/6`**, `yourust-source` **`78 passed; 0 failed; 1 ignored`**, `yourust-translit` **`10/10`** khi tách `YOURUST_IPADIC_DIR` (chạy không tách trên máy này lỗi `respects_cantonese_disable_japanese_romaji_and_any_ascii_fallback` do `%LOCALAPPDATA%\yourust\cache\lindera-ipadic` có sẵn tách `ひらがな` → `"hira ga na"`).
+  - `yourust` bộ test mục tiêu CI: **`202 passed; 0 failed; 1 ignored` (`4.38s`)**.
+  - `yourust` chạy đơn luồng (`downloads::tests::index_lifecycle_register_query_relist_cleanup_and_delete` + `ui::collections ui::dialogs ui::transfer transfer::sync cli_tests`): **`25 passed; 0 failed` (`0.04s`)**.
+  - `yourust` full không lọc: `742 passed; 3 failed; 10 ignored` (1 race song song `downloads::tests` trên `YTM_DATA_DIR`, và 2 meta-test UI có sẵn ngoài CI: `ui::palette::tests::sections_are_in_settings`, `ui::settings_file::tests::every_preference_is_one_the_app_saves`).
+  - `.\target\debug\yourust.exe --version` → `yourust 3.0.5`.
+- **Release run `53142215869`:** xanh 4/4 job (Linux `6m17s`, macOS `7m41s`, Windows `8m45s`, Publish `23s`).
+- **CI run `53142211308` (`main`):** xanh 3/3 OS (Linux `4m34s`, macOS `6m17s`, Windows `9m16s`).
+- **Release:** `https://github.com/vietanh151103/yourust/releases/tag/v3.0.5` (13 assets, đã cập nhật release notes song ngữ Việt–Anh từ `dist/RELEASE-NOTES-v3.0.5.md`):
+  - Windows x64: `YouRust-Setup-x64.exe` (`11.181.732 B`, SHA-256 `8f7aaa459fc5ba5b1d9aa428acc55edb342dced7ae310e4e39fe53b98c5af543`), `yourust-win-x64.zip` (`12.363.639 B`, SHA-256 `274d46b480ac7d557b753bbf655956be016a5a1db2499ac769bb068fd3209019`) + 2 `.sha256.txt`
+  - Linux x64: `yourust_3.0.5_amd64.deb` (`11.609.942 B`, SHA-256 `9509d6778830d75096480464826e752c6a98a0a6bd50a895c447c2fc844ba61c`), `yourust-linux-x64.tar.gz` (`14.718.419 B`, SHA-256 `92be5315945e611ff1f62b082070a9d956d49d23fbdf67512368379a50248e44`) + 2 `.sha256.txt`
+  - macOS arm64: `YouRust-macOS-arm64.dmg` (`13.334.881 B`, SHA-256 `6d35061f366a4c205c35b89c985494d1361d21df3e8eb327444f1e9ec36e7672`), `yourust-macos-arm64.tar.gz` (`12.384.985 B`, SHA-256 `bc2008b38a1e98bbd711b8097277d00e60bfe9830048561123fa52bab075a593`) + 2 `.sha256.txt`
+  - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
