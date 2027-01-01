@@ -23,6 +23,7 @@
 | EGUI-70 | Phát hành **`v3.0.3`** đa nền tảng | Xong | Commit `9e1f0e7`, Release `52977061453` xanh 4/4 |
 | EGUI-71 | Sửa lỗi không hiện playlist import từ Spotify trong dialog Add to Playlist (`VL` prefix + refresh/optimistic sync) | Xong | `21 passed; 0 failed` |
 | EGUI-72 | Phát hành **`v3.0.4`** đa nền tảng | Xong | Commit `fec4ac8`, Release `53015029309` xanh 4/4 |
+| EGUI-73 | Sửa giật khung hình & delay khi chuyển từ Bài hát sang Video (ưu tiên `MfH264Decoder` trên Windows, sửa `pending` PTS & clock race `Start::Swap`) | Xong | `73 passed; 0 failed`, clippy sạch |
 
 Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
 
@@ -80,3 +81,13 @@ Trạng thái: Chưa làm / Đang làm / Xong / Xong một phần / BLOCKED
   - Linux x64: `yourust_3.0.4_amd64.deb` (`11.608.890 B`, SHA-256 `175d1ce97b3e82516211d168c43f5a9c4fb90379f96d0c9285c615f0f8d840a8`), `yourust-linux-x64.tar.gz` (`14.717.245 B`) + `.sha256.txt`
   - macOS arm64: `YouRust-macOS-arm64.dmg` (`13.332.330 B`), `yourust-macos-arm64.tar.gz` (`12.382.626 B`) + `.sha256.txt`
   - Tổng hợp: `SHA256SUMS.txt` (`538 B`)
+
+### EGUI-73 · Sửa lỗi giật khung hình & delay khi chuyển từ Bài hát sang Video — Xong
+- **Nguyên nhân gốc (đối chiếu log `v2.3.1` vs `git diff` `2fa4f4a`):**
+  1. Từ `v3.0.0` (`2fa4f4a`), `VideoH264Decoder::new()` chạy `OpenH264Decoder` trước cả trên Windows thay vì `MfH264Decoder`, khiến luồng YouTube H.264 High Profile có B-frames (`720p`/`1080p`) bị giật khung hoặc lỗi giữa chừng GOP.
+  2. Giới hạn cắt `MAX_PENDING_PTS = 16` trên min-heap `pending` ném mất PTS cũ nhất khi bộ giải mã đệm/bỏ khung, khiến khung ảnh sau bị gán PTS tương lai → `take_due()` giữ hình gây delay kéo dài; đồng thời gọi `MFT_MESSAGE_COMMAND_DRAIN` trên MFT ở mỗi IDR (~5s).
+  3. Khi chuyển Song ↔ Video (`Start::Swap` bỏ `AudioCmd::Stop`), `CrossPlatformAudioEngine::play()` không xóa `PcmQueue` ngay khiến PCM bài cũ tiếp tục đẩy `position_ms` vượt lên trước rồi giật lùi khi `open_track()` gọi `reset_stream`; kết hợp `SEEK_BACK` bị siết xuống `0.25s` gây flush decoder video ngay lúc vừa bật. Ngoài ra `DirectHttp` bỏ qua lỗi `decoder.seek(at)` làm lệch `track_ms`.
+- **Đã sửa (0 crate mới):**
+  - `crates/yourust/src/video/mod.rs`: khôi phục ưu tiên `MfH264Decoder` trước trên Windows (fallback `OpenH264` nếu MFT init lỗi), giữ trọn `pending` PTS không cắt ngưỡng 16 cho MFT, chỉ dùng `has_idr_slice` `drain_all` cho `OpenH264`, khôi phục `SEEK_BACK = 0.5`, ghi log `video fmp4-h264 decoder=...`, và thêm test `video_decoder_prefers_media_foundation_on_windows`.
+  - `crates/yourust/src/audio/engine.rs`: gọi `output.reset_stream(generation, at, false)` ngay trong `CrossPlatformAudioEngine::play()` để chặn xung đột đồng hồ bài cũ; thêm `ActiveTrack::start_ms` cập nhật đúng `status.set_position(track.start_ms)` khi `decoder.seek(at)` thất bại ở `DirectHttp`/local.
+- **Kiểm tra:** `rustfmt --edition 2024 --check` (`EXIT=0`); `cargo test -p yourust --offline -- video:: audio::`: **`73 passed; 0 failed; 0 ignored` (`0.81s`)**; `cargo clippy --workspace --exclude yourust --all-targets --offline -- -D warnings` sạch; `cargo build -p yourust --offline` thành công (0 cảnh báo mới trên `video/mod.rs` và `audio/engine.rs`).

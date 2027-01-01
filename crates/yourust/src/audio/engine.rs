@@ -163,6 +163,11 @@ impl CrossPlatformAudioEngine {
         self.shared.active_gen.store(generation, Ordering::Release);
         self.shared.seek_seq.fetch_add(1, Ordering::Release);
         self.shared.paused.store(false, Ordering::Relaxed);
+        // Clear any leftover PCM from the previous track immediately so hot Song <-> Video
+        // swaps (which skip `AudioCmd::Stop`) cannot keep advancing `position_ms` ahead of
+        // `at` while `open_track` resolves the replacement stream.
+        self.output
+            .reset_stream(generation, at.as_millis() as u64, false);
         let _ = self.cmd_tx.send(EngineCmd::Play {
             generation,
             video_id,
@@ -250,6 +255,7 @@ struct ActiveTrack {
     title: String,
     kind: TrackKind,
     decoder: UnifiedAudioDecoder,
+    start_ms: u64,
     seek_skip_frames: usize,
     started_audio: bool,
     tried_clients: Vec<&'static str>,
@@ -339,7 +345,8 @@ fn stream_worker_loop(
                                 wake_ui();
                             }
                             let playing_now = !shared.paused.load(Ordering::Relaxed);
-                            output.reset_stream(generation, at.as_millis() as u64, playing_now);
+                            status.set_position(track.start_ms);
+                            output.reset_stream(generation, track.start_ms, playing_now);
                             active = Some(track);
                         }
                         Ok(None) => continue,
@@ -671,6 +678,7 @@ fn open_track(
                     user_agent: ua,
                 },
                 decoder,
+                start_ms: at.as_millis() as u64,
                 seek_skip_frames: (skip_secs * f64::from(out_rate)).round() as usize,
                 started_audio: false,
                 tried_clients: vec!["HLS"],
@@ -693,11 +701,21 @@ fn open_track(
         let mut decoder = UnifiedAudioDecoder::open(Box::new(buf), ext.as_deref(), out_rate)
             .map_err(|e| format!("HTTP audio decoder init failed: {e}"))?;
         let mut skip_frames = 0usize;
-        if at.as_secs_f64() > 0.05
-            && let Ok(actual) = decoder.seek(at)
-        {
-            skip_frames =
-                ((at.as_secs_f64() - actual).max(0.0) * f64::from(out_rate)).round() as usize;
+        let mut start_ms = at.as_millis() as u64;
+        if at.as_secs_f64() > 0.05 {
+            match decoder.seek(at) {
+                Ok(actual) => {
+                    skip_frames = ((at.as_secs_f64() - actual).max(0.0) * f64::from(out_rate))
+                        .round() as usize;
+                }
+                Err(err) => {
+                    debug!(
+                        "initial HTTP audio seek to {:.2}s failed ({err}); starting from 0:00",
+                        at.as_secs_f64()
+                    );
+                    start_ms = 0;
+                }
+            }
         }
         let known_duration_ms = decoder.duration_ms();
         return Ok(Some(ActiveTrack {
@@ -708,6 +726,7 @@ fn open_track(
                 client_name: "HTTP",
             },
             decoder,
+            start_ms,
             seek_skip_frames: skip_frames,
             started_audio: false,
             tried_clients: vec!["HTTP"],
@@ -869,6 +888,7 @@ fn open_track(
                 user_agent: direct.user_agent,
             },
             decoder,
+            start_ms: at.as_millis() as u64,
             seek_skip_frames: (skip_secs * f64::from(out_rate)).round() as usize,
             started_audio: false,
             tried_clients: vec![direct.client_name],
@@ -895,10 +915,21 @@ fn open_track(
     let mut decoder = UnifiedAudioDecoder::open(Box::new(buf), hint_ext.as_deref(), out_rate)
         .map_err(|e| format!("direct stream decoder init failed: {e}"))?;
     let mut skip_frames = 0usize;
-    if at.as_secs_f64() > 0.05
-        && let Ok(actual) = decoder.seek(at)
-    {
-        skip_frames = ((at.as_secs_f64() - actual).max(0.0) * f64::from(out_rate)).round() as usize;
+    let mut start_ms = at.as_millis() as u64;
+    if at.as_secs_f64() > 0.05 {
+        match decoder.seek(at) {
+            Ok(actual) => {
+                skip_frames =
+                    ((at.as_secs_f64() - actual).max(0.0) * f64::from(out_rate)).round() as usize;
+            }
+            Err(err) => {
+                debug!(
+                    "initial direct stream seek to {:.2}s failed ({err}); starting from 0:00",
+                    at.as_secs_f64()
+                );
+                start_ms = 0;
+            }
+        }
     }
     let known_duration_ms = decoder.duration_ms();
     Ok(Some(ActiveTrack {
@@ -909,6 +940,7 @@ fn open_track(
             client_name: direct.client_name,
         },
         decoder,
+        start_ms,
         seek_skip_frames: skip_frames,
         started_audio: false,
         tried_clients: vec![direct.client_name],
@@ -954,6 +986,7 @@ fn open_from_fmp4_index(
         title: title.to_string(),
         kind: TrackKind::DashFmp4 { index },
         decoder,
+        start_ms: at.as_millis() as u64,
         seek_skip_frames: (skip_secs * f64::from(out_rate)).round() as usize,
         started_audio: false,
         tried_clients: vec![client_name],
@@ -1128,10 +1161,21 @@ fn open_local_file(
     )
     .map_err(|e| format!("local decode init failed: {e}"))?;
     let mut skip_frames = 0usize;
-    if at.as_secs_f64() > 0.05
-        && let Ok(actual) = decoder.seek(at)
-    {
-        skip_frames = ((at.as_secs_f64() - actual).max(0.0) * f64::from(out_rate)).round() as usize;
+    let mut start_ms = at.as_millis() as u64;
+    if at.as_secs_f64() > 0.05 {
+        match decoder.seek(at) {
+            Ok(actual) => {
+                skip_frames =
+                    ((at.as_secs_f64() - actual).max(0.0) * f64::from(out_rate)).round() as usize;
+            }
+            Err(err) => {
+                debug!(
+                    "initial local seek to {:.2}s failed ({err}); starting from 0:00",
+                    at.as_secs_f64()
+                );
+                start_ms = 0;
+            }
+        }
     }
     let known_duration_ms = decoder.duration_ms();
     let bitrate_bps = known_duration_ms
@@ -1144,6 +1188,7 @@ fn open_local_file(
         title: title.to_string(),
         kind: TrackKind::LocalFile,
         decoder,
+        start_ms,
         seek_skip_frames: skip_frames,
         started_audio: false,
         tried_clients: vec!["LOCAL"],

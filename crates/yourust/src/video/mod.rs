@@ -1,7 +1,6 @@
 //! Music videos as moving pictures: fragmented MP4 H.264 fetched in byte ranges and
-//! decoded uniformly across Windows, Linux, and macOS via `openh264` (with optional Windows
-//! Media Foundation fallback on unsupported High-Profile bitstreams), synced directly to
-//! `AudioStatus::position_smooth()`.
+//! decoded via Windows Media Foundation (`mf_h264`) on Windows and `openh264` on Linux/macOS
+//! (with automatic cross-fallback on Windows), synced directly to `AudioStatus::position_smooth()`.
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +27,8 @@ const READY: usize = 12;
 /// Decoded this far behind the clock, a frame is skipped without YUV->RGB conversion.
 const LATE: f64 = 0.05;
 /// The clock this far before what is waiting to show counts as a seek back.
-const SEEK_BACK: f64 = 0.25;
-/// Maximum unmatched PTS values retained across DPB reordering.
+const SEEK_BACK: f64 = 0.5;
+/// Maximum unmatched PTS values retained across DPB reordering in `OpenH264`.
 const MAX_PENDING_PTS: usize = 16;
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 const DEFAULT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -689,39 +688,46 @@ fn i420_planes_to_image(
 }
 
 enum VideoH264Decoder {
-    OpenH264(OpenH264Decoder),
     #[cfg(windows)]
-    MfFallback(MfH264Decoder),
+    Mf(MfH264Decoder),
+    OpenH264(OpenH264Decoder),
 }
 
 impl VideoH264Decoder {
     fn new(params: Vec<u8>, hint_w: u32, hint_h: u32) -> Result<Self> {
-        match OpenH264Decoder::new(params.clone()) {
-            Ok(dec) => Ok(Self::OpenH264(dec)),
-            Err(err) => {
-                #[cfg(windows)]
-                {
+        #[cfg(windows)]
+        {
+            match MfH264Decoder::new(params.clone(), hint_w, hint_h) {
+                Ok(dec) => return Ok(Self::Mf(dec)),
+                Err(err) => {
                     log::warn!(
-                        "OpenH264 init failed ({err}); falling back to Windows Media Foundation"
+                        "Windows Media Foundation H.264 init failed ({err}); falling back to OpenH264"
                     );
-                    return Ok(Self::MfFallback(MfH264Decoder::new(
-                        params, hint_w, hint_h,
-                    )?));
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = (hint_w, hint_h);
-                    Err(err)
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = (hint_w, hint_h);
+        Ok(Self::OpenH264(OpenH264Decoder::new(params)?))
+    }
+
+    fn backend_name(&self) -> &'static str {
+        match self {
+            #[cfg(windows)]
+            Self::Mf(_) => "mf-h264",
+            Self::OpenH264(_) => "openh264",
+        }
+    }
+
+    fn needs_idr_drain(&self) -> bool {
+        matches!(self, Self::OpenH264(_))
     }
 
     fn flush(&mut self) -> Result<()> {
         match self {
-            Self::OpenH264(d) => d.flush(),
             #[cfg(windows)]
-            Self::MfFallback(d) => d.flush(),
+            Self::Mf(d) => d.flush(),
+            Self::OpenH264(d) => d.flush(),
         }
     }
 
@@ -734,6 +740,19 @@ impl VideoH264Decoder {
         out: &mut Vec<Frame>,
     ) -> Result<()> {
         match self {
+            #[cfg(windows)]
+            Self::Mf(dec) => dec.drain_all(&mut |yuv| {
+                let Some(Pts(pts)) = pending.pop() else {
+                    return;
+                };
+                *last_out = pts;
+                let clock = status.position_smooth().as_secs_f64();
+                if pts < clock - LATE {
+                    return;
+                }
+                let image = nv12_or_i420_to_image(yuv, colors);
+                out.push(Frame { pts, image });
+            }),
             Self::OpenH264(dec) => dec.drain_all(&mut |f| {
                 let Some(Pts(pts)) = pending.pop() else {
                     return;
@@ -744,19 +763,6 @@ impl VideoH264Decoder {
                     return;
                 }
                 let image = i420_planes_to_image(f.y, f.u, f.v, f.strides, f.size, colors);
-                out.push(Frame { pts, image });
-            }),
-            #[cfg(windows)]
-            Self::MfFallback(dec) => dec.drain_all(&mut |yuv| {
-                let Some(Pts(pts)) = pending.pop() else {
-                    return;
-                };
-                *last_out = pts;
-                let clock = status.position_smooth().as_secs_f64();
-                if pts < clock - LATE {
-                    return;
-                }
-                let image = nv12_or_i420_to_image(yuv, colors);
                 out.push(Frame { pts, image });
             }),
         }
@@ -775,14 +781,33 @@ impl VideoH264Decoder {
         last_out: &mut f64,
         out: &mut Vec<Frame>,
     ) -> Result<()> {
-        while pending.len() >= MAX_PENDING_PTS {
-            let _ = pending.pop();
-        }
-        pending.push(Pts(pts_secs));
-
         let mut decode_err: Option<anyhow::Error> = None;
         match self {
+            #[cfg(windows)]
+            Self::Mf(dec) => {
+                // Keep every in-flight PTS intact for MFT's DPB: truncating `pending` while
+                // MFT still holds older frames would stamp emitted frames with future PTS and
+                // cause permanent video delay.
+                pending.push(Pts(pts_secs));
+                dec.decode(annex_b_sample, pts_secs, &mut |yuv| {
+                    // Pop strict ascending presentation PTS from the min-heap (not MFT's
+                    // FIFO GetSampleTime, which preserves decode order across B-frames).
+                    let pts = pending.pop().map(|p| p.0).unwrap_or(pts_secs);
+                    *last_out = pts;
+                    let clock = status.position_smooth().as_secs_f64();
+                    if pts < clock - LATE {
+                        return;
+                    }
+                    let image = nv12_or_i420_to_image(yuv, colors);
+                    out.push(Frame { pts, image });
+                })?;
+                return Ok(());
+            }
             Self::OpenH264(dec) => {
+                while pending.len() >= MAX_PENDING_PTS {
+                    let _ = pending.pop();
+                }
+                pending.push(Pts(pts_secs));
                 if let Err(err) = dec.decode(annex_b_sample, &mut |f| {
                     let pts = pending.pop().map(|p| p.0).unwrap_or(pts_secs);
                     *last_out = pts;
@@ -795,20 +820,6 @@ impl VideoH264Decoder {
                 }) {
                     decode_err = Some(err);
                 }
-            }
-            #[cfg(windows)]
-            Self::MfFallback(dec) => {
-                dec.decode(annex_b_sample, pts_secs, &mut |yuv| {
-                    let pts = pending.pop().map(|p| p.0).unwrap_or(pts_secs);
-                    *last_out = pts;
-                    let clock = status.position_smooth().as_secs_f64();
-                    if pts < clock - LATE {
-                        return;
-                    }
-                    let image = nv12_or_i420_to_image(yuv, colors);
-                    out.push(Frame { pts, image });
-                })?;
-                return Ok(());
             }
         }
 
@@ -829,7 +840,7 @@ impl VideoH264Decoder {
                     let image = nv12_or_i420_to_image(yuv, colors);
                     out.push(Frame { pts, image });
                 })?;
-                *self = Self::MfFallback(mf);
+                *self = Self::Mf(mf);
                 return Ok(());
             }
             #[cfg(not(windows))]
@@ -1304,6 +1315,7 @@ fn run_fmp4(initial_stream: &VideoStream, status: &AudioStatus, shared: &Shared)
     };
 
     let mut decoder = VideoH264Decoder::new(track.params.clone(), stream.width, stream.height)?;
+    log::info!("video fmp4-h264 decoder={}", decoder.backend_name());
     let mut next = fragment_at(&fragments, status.position_smooth().as_secs_f64());
     let mut pending: BinaryHeap<Pts> = BinaryHeap::new();
     let mut last_out = fragments[next].start;
@@ -1404,9 +1416,13 @@ fn run_fmp4(initial_stream: &VideoStream, status: &AudioStatus, shared: &Shared)
                     if sample.pts < clock - LATE && disposable(data, track.nal_len) {
                         continue;
                     }
-                    // Drain DPB before any IDR keyframe so orphaned PTS entries never accumulate
-                    // across GOP boundaries in OpenH264 (`Flush::NoFlush`).
-                    if has_idr_slice(data, track.nal_len) && !pending.is_empty() {
+                    // Drain DPB before any IDR keyframe only on OpenH264 (`Flush::NoFlush`) so
+                    // orphaned PTS entries never accumulate across GOP boundaries; Windows MFT
+                    // streams continuously across GOPs without mid-stream `COMMAND_DRAIN`.
+                    if decoder.needs_idr_drain()
+                        && has_idr_slice(data, track.nal_len)
+                        && !pending.is_empty()
+                    {
                         decoded_batch.clear();
                         let _ = decoder.drain_all(
                             track.colors,
@@ -1887,12 +1903,21 @@ mod tests {
         ];
         // Forward seek
         assert_eq!(seek_target(&frags, 0, 11.0, 0.0), Some(2));
-        // Small backward seek (> 0.25s)
-        assert_eq!(seek_target(&frags, 1, 4.6, 5.0), Some(0));
+        // Backward seek (> SEEK_BACK = 0.5s)
+        assert_eq!(seek_target(&frags, 1, 4.4, 5.0), Some(0));
         // Backward seek from past EOF (`current >= fragments.len()`)
         assert_eq!(seek_target(&frags, 3, 2.0, 14.0), Some(0));
-        // Tiny backward jitter stays put
-        assert_eq!(seek_target(&frags, 1, 4.9, 5.0), None);
+        // Small backward jitter (<= SEEK_BACK = 0.5s) stays put
+        assert_eq!(seek_target(&frags, 1, 4.7, 5.0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn video_decoder_prefers_media_foundation_on_windows() {
+        let dec = VideoH264Decoder::new(Vec::new(), 640, 360)
+            .expect("Windows should initialize Media Foundation H.264 decoder");
+        assert_eq!(dec.backend_name(), "mf-h264");
+        assert!(!dec.needs_idr_drain());
     }
 
     #[test]
